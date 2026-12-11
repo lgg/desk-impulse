@@ -6,14 +6,22 @@ use std::{
     path::{Path, PathBuf},
 };
 pub const MAX_CONFIG: u64 = 32 * 1024 * 1024;
-fn read_bytes(path:&Path)->Result<Vec<u8>>{
+fn read_bytes(path: &Path) -> Result<Vec<u8>> {
     use std::io::Read;
-    let file=fs::File::open(path)?;let metadata=file.metadata()?;
-    ensure!(metadata.is_file()&&metadata.len()<=MAX_CONFIG,"Settings must be a regular file no larger than 32 MiB");
-    let mut bytes=Vec::new();file.take(MAX_CONFIG+1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64<=MAX_CONFIG,"Settings file too large");Ok(bytes)
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.len() <= MAX_CONFIG,
+        "Settings must be a regular file no larger than 32 MiB"
+    );
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= MAX_CONFIG, "Settings file too large");
+    Ok(bytes)
 }
-pub fn read(path:&Path)->Result<Settings>{decode(&read_bytes(path)?)}
+pub fn read(path: &Path) -> Result<Settings> {
+    decode(&read_bytes(path)?)
+}
 pub fn backup_path(path: &Path) -> PathBuf {
     path.with_extension("json.bak")
 }
@@ -49,14 +57,28 @@ pub fn save(path: &Path, s: &Settings, replace: impl Fn(&Path, &Path) -> Result<
         }
     }
     let _cleanup = Cleanup(tmp.clone());
-    let written=write_bounded_json(std::io::BufWriter::with_capacity(64*1024,&mut file),s,MAX_CONFIG).and_then(|_|{file.sync_all()?;Ok(())});
-    drop(file);written?;
-    if let Some(previous)=read_bytes(path).ok().filter(|bytes|decode(bytes).is_ok()) {
+    let written = write_bounded_json(
+        std::io::BufWriter::with_capacity(64 * 1024, &mut file),
+        s,
+        MAX_CONFIG,
+    )
+    .and_then(|_| {
+        file.sync_all()?;
+        Ok(())
+    });
+    drop(file);
+    written?;
+    if let Some(previous) = read_bytes(path).ok().filter(|bytes| decode(bytes).is_ok()) {
         let b = backup_path(path);
         let bt = path.with_extension(format!("bak.{}.{nonce}.tmp", std::process::id()));
         let _backup_cleanup = Cleanup(bt.clone());
-        let mut backup=fs::OpenOptions::new().write(true).create_new(true).open(&bt)?;
-        let written=backup.write_all(&previous).and_then(|_|backup.sync_all());drop(backup);written?;
+        let mut backup = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&bt)?;
+        let written = backup.write_all(&previous).and_then(|_| backup.sync_all());
+        drop(backup);
+        written?;
         replace(&bt, &b)?;
     }
     replace(&tmp, path)

@@ -1210,15 +1210,46 @@ mod shutdown_tests {
     }
 }
 
-#[cfg(test)]mod concurrent_stress_tests{
+#[cfg(test)]
+mod concurrent_stress_tests {
     use super::*;
-    #[test]fn concurrent_producers_cannot_overflow_mailbox_or_lose_completion(){
-        let bus=EventBus::default();let barrier=Arc::new(std::sync::Barrier::new(5));let mut threads=Vec::new();
-        for producer in 0..4{let bus=bus.clone();let barrier=barrier.clone();threads.push(std::thread::spawn(move||{barrier.wait();for n in 0..2500{bus.send(Event::Outcome(format!("{producer}-{n}"),Outcome::success("done"))).unwrap();bus.send(Event::Status(n.to_string())).unwrap();}}));}
-        barrier.wait();let settings=Arc::new(Settings::default());bus.send(Event::Applied(settings.clone())).unwrap();
-        for thread in threads{thread.join().unwrap();}
-        let(mut outcomes,mut statuses,mut completion)=(0,0,false);
-        while let Ok(event)=bus.try_recv(){match event{Event::Outcome(..)=>outcomes+=1,Event::Status(_)=>statuses+=1,Event::Applied(s)=>completion=Arc::ptr_eq(&s,&settings),_=>panic!("Unexpected event")}}
-        assert_eq!(outcomes,MAX_OUTCOMES);assert_eq!(statuses,1);assert!(completion);
+    #[test]
+    fn concurrent_producers_cannot_overflow_mailbox_or_lose_completion() {
+        let bus = EventBus::default();
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let mut threads = Vec::new();
+        for producer in 0..4 {
+            let bus = bus.clone();
+            let barrier = barrier.clone();
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                for n in 0..2500 {
+                    bus.send(Event::Outcome(
+                        format!("{producer}-{n}"),
+                        Outcome::success("done"),
+                    ))
+                    .unwrap();
+                    bus.send(Event::Status(n.to_string())).unwrap();
+                }
+            }));
+        }
+        barrier.wait();
+        let settings = Arc::new(Settings::default());
+        bus.send(Event::Applied(settings.clone())).unwrap();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let (mut outcomes, mut statuses, mut completion) = (0, 0, false);
+        while let Ok(event) = bus.try_recv() {
+            match event {
+                Event::Outcome(..) => outcomes += 1,
+                Event::Status(_) => statuses += 1,
+                Event::Applied(s) => completion = Arc::ptr_eq(&s, &settings),
+                _ => panic!("Unexpected event"),
+            }
+        }
+        assert_eq!(outcomes, MAX_OUTCOMES);
+        assert_eq!(statuses, 1);
+        assert!(completion);
     }
 }
