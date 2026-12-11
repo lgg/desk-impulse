@@ -2,7 +2,7 @@
 
 ## Automated checks
 
-The single Windows x64 workflow requires a tracked Cargo.lock, checks immutable source revision and formatting, then runs, strict Clippy with -D warnings, workspace tests (including native Win32 hotkey and window identity checks), JavaScript syntax and browser operation tests, locked release build and executable self-test. A portable ZIP, SHA256 and tested source tree identifier are produced only after checks pass. Publication reuses the tested artifact and rejects a tree mismatch, avoiding a second compilation.
+The single Windows x64 workflow requires a tracked Cargo.lock, checks immutable source revision and formatting, then runs strict Clippy with -D warnings, workspace tests (including native Win32 hotkey and window identity checks), JavaScript syntax and browser operation tests, locked release build and executable self-test. A portable ZIP, SHA256 and tested source tree identifier are produced only after checks pass. Publication reuses the tested artifact and rejects a tree mismatch, avoiding a second compilation.
 
 This document does not assert that any run has passed. The authoritative evidence is the linked GitHub Actions run and the published artifact.
 
@@ -54,4 +54,6 @@ Sixth post-release audit: exercise export to an existing unrelated file (includi
 
 Seventh post-release audit: stress repeated HWND creation/destruction and cache rollover; ensure old session pins cannot select a newly observed window. Verify queued invocation expiration after slow context resolution, CLI invalid ID handling, and actual v0.1.3 version alignment. Test on a physical Windows machine before claiming real resource or responsiveness guarantees.
 
-Targeted reliability pass (v0.1.4): simulate a tab switching during window lookup, substituted tab ID, an incomplete inventory containing a candidate, display-discovery resize, restored normal bounds and rejected final geometry. Tests exercise the actual browser dispatcher and loopback inventory path. The final manual validation may be dispatched on the audit branch; publishing still requires the exact tested source tree. No physical Windows acceptance is implied.
+Targeted reliability pass (v0.1.4): simulate a tab switching during window lookup, substituted tab ID, an incomplete inventory containing a candidate, display-discovery resize, restored normal bounds and rejected final geometry. Tests exercise the actual browser dispatcher and loopback inventory path. The final manual validation may be dispatched on master or the audit branch; publishing still requires the exact tested source tree. No physical Windows acceptance is implied.
+
+For the explicitly requested deferred-CI audit cycle, merge commits may skip CI and remain unpublished. After the last audit, dispatch Windows x64 Portable on master with publish=false; once that exact tree passes, dispatch publish=true to reuse the artifact without rebuilding. Do not treat an untested merged candidate as a release.

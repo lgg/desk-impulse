@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish tested master artifact (false validates the audit branch)
+        description: Publish tested master artifact (false validates master or the audit branch)
         type: boolean
         default: false
 permissions:
@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   check-build:
-    if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/v0.1.2-audit') || (github.event_name == 'workflow_dispatch' && !inputs.publish && github.ref == 'refs/heads/fix/v0.1.2-audit')
+    if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/v0.1.2-audit') || (github.event_name == 'workflow_dispatch' && !inputs.publish && (github.ref == 'refs/heads/fix/v0.1.2-audit' || github.ref == 'refs/heads/master'))
     runs-on: windows-2022
     timeout-minutes: 45
     permissions:
@@ -138,8 +138,12 @@ jobs:
           $tree = (git rev-parse 'HEAD^{tree}').Trim()
           git merge-base --is-ancestor $sha origin/master
           if ($LASTEXITCODE -ne 0) { throw 'Release target is not in master' }
-          $runs = gh run list --workflow windows.yml --branch fix/v0.1.2-audit --limit 30 --json databaseId,conclusion,event | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $runs = @()
+          foreach ($branch in @('fix/v0.1.2-audit', 'master')) {
+            $branchRuns = gh run list --workflow windows.yml --branch $branch --limit 30 --json databaseId,conclusion,event | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $runs += @($branchRuns)
+          }
           $matched = $false
           foreach ($run in $runs | Where-Object { $_.conclusion -eq 'success' -and $_.event -in @('pull_request', 'workflow_dispatch') }) {
             Remove-Item dist -Recurse -Force -ErrorAction SilentlyContinue
