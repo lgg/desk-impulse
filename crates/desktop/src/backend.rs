@@ -1299,6 +1299,36 @@ mod browser_partial_undo_tests {
         assert!(!change.matched);
         let unchanged = bridge::BrowserLayoutChange { bounds, ..change };
         assert!(BrowserUndo::from_change(tab, original, &unchanged).is_none());
+
+        let native_before = Window {
+            id: WindowId {
+                handle: 10,
+                pid: 1,
+                started: 2,
+                generation: 3,
+            },
+            rect: bounds,
+            display: "display".into(),
+            ..Default::default()
+        };
+        let native_after = Window {
+            rect: Rect { x: 50, ..bounds },
+            ..native_before.clone()
+        };
+        let native = NativeUndo::from_change(native_before, native_after).unwrap();
+        let mut platform = Windows::default();
+        platform.commit_undo(
+            vec![],
+            vec![
+                UndoEntry::Native(Box::new(native)),
+                UndoEntry::Browser(Box::new(entry)),
+            ],
+        );
+        platform.commit_undo(vec![], vec![]);
+        let batch = platform.undo.as_ref().unwrap();
+        assert_eq!(batch.entries.len(), 2);
+        assert!(matches!(&batch.entries[0], UndoEntry::Native(_)));
+        assert!(matches!(&batch.entries[1], UndoEntry::Browser(_)));
     }
 }
 
