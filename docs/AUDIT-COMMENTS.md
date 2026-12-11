@@ -95,3 +95,7 @@ The historical v0.1.8 candidate passed hosted CI 48872513254 (127 tests) and pub
 ## v0.1.10 checked-snapshot audit
 
 The v0.1.9 release passed 135 automated tests (48879469306) and publication 48880783191. This audit consolidates both native enumeration paths into a checked scanner, propagates failure in selection and launch decisions, resolves all layout coordinates using the same display inventory used by the execution guard, and verifies preserved native state geometry instead of bypassing geometry checks. Four regression cases added. No check suppression. CI deferred by request; physical Windows acceptance remains open.
+
+## v0.1.11 Terminal owner-receipt implementation
+
+The v0.1.10 release passed 139 automated tests and exact-artifact publication. The remaining standard Terminal launch case is implemented using its own console-session root owner rather than choosing an HWND from candidate windows. The helper reports a versioned nonce-bound receipt; the parent independently verifies owner and live identity, excludes pre-existing HWNDs and never guesses after failure. The helper is bundled, bounded and cannot accept remote commands. Custom arguments and explicit paths retain direct identity correlation. A temporary tab is an explicit design tradeoff, and unsupported or non-closing profiles are documented. Final hosted CI and actual interactive acceptance remain outstanding; no test suppression added.
