@@ -14,11 +14,11 @@ Open Snippets, create a named multiline entry, then Bind shortcut. In Actions re
 
 Choose a launch recipe or enter an executable, each argument separately, and an optional working directory. Select always-new, focus-only, focus-or-launch or toggle. Elevated launches request Windows UAC; no bypass or general privileged helper is installed. Windows may block activation/placement of elevated or unrelated windows; the application reports failures rather than silently manipulating another window. Terminal's process delegation may make a newly opened window ambiguous.
 
-Refresh windows for the picker. Specific-window bindings are session-scoped, including process start and window generation; Durable exact match explicitly uses executable/title/elevation and refuses ambiguous matches. Smart placement uses invocation cursor/foreground context, the work area and verified native geometry.
+Refresh windows for the picker. Specific-window bindings are session-scoped, including process start and window generation; Durable exact match explicitly uses executable/title/elevation and refuses ambiguous matches. Smart placement uses invocation cursor/foreground context, the work area and verified native geometry. If the cursor display cannot be determined, cursor-targeted placement fails; an explicit display target uses the work-area center.
 
 ## Browser
 
-Default handler opens HTTP(S) URLs without changing Windows association or routing. For exact matching, install the unpacked Chrome companion from browser/chrome and register its exact ID in Settings; reload the extension. See browser/chrome/README.md. Choose profile, URL policy, optional pinned session tab, and fallback. If Chrome is not connected, advanced actions return an error. Browser placement addresses the exact Chrome window ID through the extension; a unique display-coordinate mapping and verified bounds are required. No native HWND is inferred. Ambiguous placement reports partial.
+Default handler opens HTTP(S) URLs without changing Windows association or routing. For exact matching, install the unpacked Chrome companion from browser/chrome and register its exact ID in Settings; reload the extension. See browser/chrome/README.md. Choose profile, URL policy, optional pinned session tab, and fallback. If Chrome is not connected, or discovery contains an unreadable or invalid endpoint descriptor, advanced actions return an error instead of choosing a potentially incorrect profile. Browser placement addresses the exact Chrome window ID through the extension; a unique display-coordinate mapping and verified bounds are required. No native HWND is inferred. Ambiguous placement reports partial.
 
 ## Layouts and displays
 
