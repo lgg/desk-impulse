@@ -143,14 +143,17 @@ fn window_placement_partial(w: &Window) -> Outcome {
     }
     out
 }
+fn placement_cursor(ctx: &InvocationContext, area: Rect) -> [i32; 2] {
+    if ctx.cursor_display.is_some() && area.contains(ctx.cursor) {
+        ctx.cursor
+    } else {
+        [area.x + area.w / 2, area.y + area.h / 2]
+    }
+}
 fn move_near(w: &Window, p: &Placement, ctx: &InvocationContext, c: &Control<'_>) -> Result<()> {
     let d = target(&p.display, ctx, Some(w))?;
     let size = p.size.unwrap_or([w.rect.w, w.rect.h]);
-    let cursor = if d.work.contains(ctx.cursor) {
-        ctx.cursor
-    } else {
-        [d.work.x + d.work.w / 2, d.work.y + d.work.h / 2]
-    };
+    let cursor = placement_cursor(ctx, d.work);
     win::place(
         &w.id,
         geometry::near_cursor(d.work, cursor, size, p.center),
@@ -508,7 +511,7 @@ impl Windows {
                             bridge::BrowserPlacement {
                                 displays: &ds,
                                 target: target_id.as_deref(),
-                                cursor: ctx.cursor,
+                                cursor: ctx.cursor_display.as_ref().map(|_| ctx.cursor),
                                 size: p.size,
                                 center: p.center,
                             },
@@ -804,5 +807,21 @@ mod layout_status_tests {
         assert_eq!(layout_status(1, 1), Status::Partial);
         assert_eq!(layout_status(0, 1), Status::Failed);
         assert_eq!(layout_status(1, 0), Status::Success);
+    }
+}
+
+#[cfg(test)]
+mod cursor_placement_tests {
+    use super::*;
+    #[test]
+    fn missing_cursor_does_not_anchor_at_zero() {
+        let area = Rect {
+            x: 0,
+            y: 0,
+            w: 1000,
+            h: 800,
+        };
+        let ctx = InvocationContext::default();
+        assert_eq!(placement_cursor(&ctx, area), [500, 400]);
     }
 }

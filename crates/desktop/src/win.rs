@@ -407,6 +407,25 @@ extern "system" fn lifecycle_event(
     }
     signal_for_window(hwnd);
 }
+pub fn live_process_birth(pid: u32) -> Result<Option<u64>> {
+    ensure!(pid != 0, "Invalid process ID");
+    let handle = unsafe { OpenProcess(0x1000 | 0x0010_0000, 0, pid) };
+    if handle == 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(87) {
+            return Ok(None);
+        }
+        return Err(error.into());
+    }
+    let process = Owned(handle);
+    match unsafe { WaitForSingleObject(process.0, 0) } {
+        0 => Ok(None),
+        258 => process_birth(process.0)
+            .map(Some)
+            .ok_or_else(|| anyhow!("Cannot verify process birth")),
+        _ => Err(last()),
+    }
+}
 pub fn process_started(pid: u32) -> Option<u64> {
     let p = Owned(unsafe { OpenProcess(0x1000, 0, pid) });
     if p.0 == 0 {
@@ -747,10 +766,22 @@ pub fn recent_from(windows: &[Window]) -> Vec<Window> {
         .filter_map(|id| windows.iter().find(|w| &w.id == id).cloned())
         .collect()
 }
+fn cursor_monitor_with(
+    point: Point,
+    available: bool,
+    lookup: impl FnOnce(Point) -> Handle,
+) -> Handle {
+    if available {
+        lookup(point)
+    } else {
+        0
+    }
+}
 pub fn snapshot(source: &str) -> InvocationContext {
     unsafe {
         let mut p = Point::default();
-        GetCursorPos(&mut p);
+        let available = GetCursorPos(&mut p) != 0;
+        let monitor = cursor_monitor_with(p, available, |point| MonitorFromPoint(point, 2));
         let fg = GetForegroundWindow();
         InvocationContext {
             timestamp_ms: SystemTime::now()
@@ -759,7 +790,11 @@ pub fn snapshot(source: &str) -> InvocationContext {
                 .as_millis() as u64,
             cursor: [p.x, p.y],
             foreground: identity(fg),
-            cursor_display: monitor_info(MonitorFromPoint(p, 2)),
+            cursor_display: if monitor != 0 {
+                monitor_info(monitor)
+            } else {
+                None
+            },
             foreground_display: display_of(fg),
             source: source.into(),
         }
@@ -1702,11 +1737,9 @@ pub fn capture_invocation(source: &str) -> UiInvocation {
     };
     UiInvocation {
         cursor: [point.x, point.y],
-        cursor_monitor: if cursor_available {
-            unsafe { MonitorFromPoint(point, 2) }
-        } else {
-            0
-        },
+        cursor_monitor: cursor_monitor_with(point, cursor_available, |point| unsafe {
+            MonitorFromPoint(point, 2)
+        }),
         foreground,
         timestamp_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2140,5 +2173,24 @@ mod generation_bound_tests {
         assert_eq!(result.timestamp_ms, 42);
         assert_eq!(result.source, "ui");
         assert!(result.foreground.is_none());
+    }
+}
+
+#[cfg(test)]
+mod snapshot_cursor_tests {
+    use super::*;
+    #[test]
+    fn unavailable_cursor_does_not_query_monitor_at_origin() {
+        assert_eq!(
+            cursor_monitor_with(Point::default(), false, |_| panic!("unexpected lookup")),
+            0
+        );
+        assert_eq!(cursor_monitor_with(Point::default(), true, |_| 42), 42);
+    }
+    #[test]
+    fn live_process_probe_verifies_current_birth() {
+        let pid = std::process::id();
+        assert_eq!(live_process_birth(pid).unwrap(), process_started(pid));
+        assert!(live_process_birth(0).is_err());
     }
 }

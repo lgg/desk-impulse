@@ -84,8 +84,8 @@ function matchesDisplay(native, display) {
     close(w.w,nw.w/scale) && close(w.h,nw.h/scale);
 }
 function placementBounds(p, browserDisplays, current) {
-  if (!p || !Array.isArray(p.displays) || !Array.isArray(p.cursor) ||
-      p.cursor.length!==2 || !p.cursor.every(Number.isFinite)) throw Error("Invalid placement");
+  if (!p || !Array.isArray(p.displays) || (p.cursor!==null &&
+      (!Array.isArray(p.cursor) || p.cursor.length!==2 || !p.cursor.every(Number.isFinite)))) throw Error("Invalid placement");
   let native, display;
   if (p.target !== null) {
     native=unique(p.displays.filter(d=>d.id===p.target),"Target display is missing or ambiguous");
@@ -99,7 +99,7 @@ function placementBounds(p, browserDisplays, current) {
   if (p.size!==null && (!Array.isArray(p.size) || p.size.length!==2 || !p.size.every(n=>Number.isFinite(n)&&n>0))) throw Error("Invalid window size");
   const w=Math.min(area.w,Math.max(1,Math.round(p.size ? p.size[0]/scale : current.w)));
   const h=Math.min(area.h,Math.max(1,Math.round(p.size ? p.size[1]/scale : current.h)));
-  const inWork=contains(native.work,p.cursor[0],p.cursor[1]);
+  const inWork=p.cursor!==null && contains(native.work,p.cursor[0],p.cursor[1]);
   const x=inWork ? area.x+(p.cursor[0]-native.work.x)/scale : area.x+area.w/2;
   const y=inWork ? area.y+(p.cursor[1]-native.work.y)/scale : area.y+area.h/2;
   const clamp=(v,lo,hi)=>Math.max(lo,Math.min(hi,Math.round(v)));

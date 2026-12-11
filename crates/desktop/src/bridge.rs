@@ -61,13 +61,20 @@ impl Endpoint {
             started,
         })
     }
-    fn live(&self) -> bool {
+    fn valid_descriptor(&self) -> bool {
         self.pid != 0
             && self.port != 0
+            && self.started != 0
             && safe_id(&self.profile)
             && self.token.len() == 64
             && self.token.bytes().all(|b| b.is_ascii_hexdigit())
-            && crate::win::process_started(self.pid) == Some(self.started)
+    }
+    fn checked_live(&self) -> Result<bool> {
+        ensure!(self.valid_descriptor(), "Invalid endpoint identity");
+        Ok(crate::win::live_process_birth(self.pid)? == Some(self.started))
+    }
+    fn live(&self) -> bool {
+        self.checked_live().unwrap_or(false)
     }
 }
 pub fn publish_endpoint(path: &std::path::Path, endpoint: &Endpoint) -> Result<()> {
@@ -86,7 +93,7 @@ pub fn publish_endpoint(path: &std::path::Path, endpoint: &Endpoint) -> Result<(
     let cleanup = remove_if_present(&temp);
     result.and(cleanup)
 }
-pub fn read_endpoint(path: &std::path::Path) -> Result<Endpoint> {
+fn read_descriptor(path: &std::path::Path) -> Result<Endpoint> {
     let file = fs::File::open(path)?;
     let meta = file.metadata()?;
     ensure!(
@@ -97,12 +104,20 @@ pub fn read_endpoint(path: &std::path::Path) -> Result<Endpoint> {
     file.take(4097).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 4096, "Endpoint file too large");
     let endpoint: Endpoint = serde_json::from_slice(&bytes)?;
-    ensure!(endpoint.live(), "Endpoint is stale or invalid");
+    ensure!(endpoint.valid_descriptor(), "Invalid endpoint identity");
+    Ok(endpoint)
+}
+pub fn read_endpoint(path: &std::path::Path) -> Result<Endpoint> {
+    let endpoint = read_descriptor(path)?;
+    ensure!(endpoint.checked_live()?, "Endpoint is stale");
     Ok(endpoint)
 }
 fn endpoints() -> Result<Vec<Endpoint>> {
+    endpoints_in(&dir()?)
+}
+fn endpoints_in(root: &std::path::Path) -> Result<Vec<Endpoint>> {
     let mut list = Vec::new();
-    for (index, entry) in fs::read_dir(dir()?)?.enumerate() {
+    for (index, entry) in fs::read_dir(root)?.enumerate() {
         ensure!(
             index < 1024,
             "Too many browser endpoint descriptors; inventory incomplete"
@@ -111,9 +126,10 @@ fn endpoints() -> Result<Vec<Endpoint>> {
         if ent.path().extension().and_then(|x| x.to_str()) != Some("json") {
             continue;
         }
-        if let Ok(e) = read_endpoint(&ent.path()) {
+        let endpoint = read_descriptor(&ent.path())?;
+        if endpoint.checked_live()? {
             ensure!(list.len() < 128, "Too many live browser endpoints");
-            list.push(e);
+            list.push(endpoint);
         }
     }
     list.sort_by(|a, b| (&a.profile, a.port).cmp(&(&b.profile, b.port)));
@@ -360,7 +376,7 @@ fn action_from_endpoints(
 pub struct BrowserPlacement<'a> {
     pub displays: &'a [Display],
     pub target: Option<&'a str>,
-    pub cursor: [i32; 2],
+    pub cursor: Option<[i32; 2]>,
     pub size: Option<[i32; 2]>,
     pub center: bool,
 }
@@ -902,6 +918,22 @@ mod write_deadline_tests {
 #[cfg(test)]
 mod endpoint_tests {
     use super::*;
+    #[test]
+    fn descriptor_scan_rejects_malformed_entries_but_ignores_proven_stale_identity() {
+        let root = std::env::temp_dir().join(format!("deskimpulse-scan-{}", token().unwrap()));
+        fs::create_dir_all(&root).unwrap();
+        let mut stale = Endpoint::new(12345, "stale".into()).unwrap();
+        stale.started = stale.started.wrapping_add(1);
+        publish_endpoint(&root.join("stale.json"), &stale).unwrap();
+        let live = Endpoint::new(12346, "live".into()).unwrap();
+        publish_endpoint(&root.join("live.json"), &live).unwrap();
+        let found = endpoints_in(&root).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].profile, "live");
+        fs::write(root.join("broken.json"), b"broken").unwrap();
+        assert!(endpoints_in(&root).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn endpoint_identity_rejects_stale_birth_and_invalid_tokens() {
         let mut endpoint = Endpoint::new(12345, "test".into()).unwrap();

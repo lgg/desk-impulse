@@ -180,3 +180,8 @@ test("placement uses restored normal size rather than maximized bounds",async()=
   const result=await execute({op:"place",session:null,tab:1,window:3,url,placement:{displays:[native],target:"monitor",cursor:[900,500],size:null,center:true}});
   assert.deepEqual(result.window_bounds,{x:550,y:250,w:700,h:500});
 });
+
+test("missing cursor uses explicit target work-area center",()=>{
+  const {placementBounds}=require("./background.js");
+  assert.deepEqual(placementBounds({displays:[native],target:"monitor",cursor:null,size:[800,600],center:true},[display],{x:0,y:0,w:800,h:600}),{left:560,top:220,width:800,height:600});
+});

@@ -24,24 +24,59 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
+      - name: Verify immutable source revision
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -ne "${{ github.event.pull_request.head.sha || github.sha }}") { throw "Source revision changed; refusing stale build" }
+          if (!(Test-Path Cargo.lock)) { throw "Tracked Cargo.lock required" }
+      - name: Reuse an already validated identical source tree
+        id: reuse
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tree = (git rev-parse 'HEAD^{tree}').Trim()
+          $runs = gh run list --workflow windows.yml --status success --limit 30 --json databaseId,event,headSha | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect prior validation runs' }
+          foreach ($run in $runs | Where-Object { $_.event -in @('pull_request','push','workflow_dispatch') }) {
+            $candidateTree = gh api "repos/$env:GITHUB_REPOSITORY/git/commits/$($run.headSha)" --jq '.tree.sha'
+            if ($LASTEXITCODE -ne 0 -or "$candidateTree".Trim() -ne $tree) { continue }
+            if (Test-Path dist) { Remove-Item dist -Recurse -Force -ErrorAction Stop }
+            gh run download $run.databaseId --name desk-impulse-windows-x64 --dir dist
+            if ($LASTEXITCODE -ne 0) { continue }
+            if (!(Test-Path dist/tested-tree.txt) -or !(Test-Path dist/tested-commit.txt)) { continue }
+            if ((Get-Content dist/tested-tree.txt -Raw).Trim() -ne $tree) { continue }
+            $testedCommit = (Get-Content dist/tested-commit.txt -Raw).Trim()
+            if ($testedCommit -notmatch '^[0-9a-f]{40}$') { throw 'Invalid tested commit identity' }
+            $testedTree = gh api "repos/$env:GITHUB_REPOSITORY/git/commits/$testedCommit" --jq '.tree.sha'
+            if ($LASTEXITCODE -ne 0 -or "$testedTree".Trim() -ne $tree) { throw 'Tested commit tree mismatch' }
+            $archive = 'dist/DeskImpulse-v0.1.6-windows-x64-portable.zip'
+            if (!(Test-Path $archive) -or !(Test-Path "$archive.sha256")) { continue }
+            $expected = ((Get-Content "$archive.sha256" -Raw).Trim() -split '\s+')[0]
+            if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Matching artifact checksum mismatch' }
+            "matched=true" >> $env:GITHUB_OUTPUT
+            Write-Output "Reusing exact tested tree $tree from run $($run.databaseId)"
+            exit 0
+          }
+          if (Test-Path dist) { Remove-Item dist -Recurse -Force -ErrorAction Stop }
+          "matched=false" >> $env:GITHUB_OUTPUT
       - name: Install Rust toolchain components
+        if: steps.reuse.outputs.matched != 'true'
         shell: pwsh
         run: |
           rustup update stable
           rustup default stable-x86_64-pc-windows-msvc
           rustup component add rustfmt clippy
           rustup target add x86_64-pc-windows-msvc
-      - name: Verify immutable source revision
-        shell: pwsh
-        run: |
-          if ((git rev-parse HEAD).Trim() -ne "${{ github.event.pull_request.head.sha || github.sha }}") { throw "Source revision changed; refusing stale build" }
-          if (!(Test-Path Cargo.lock)) { throw "Tracked Cargo.lock required" }
       - name: Validate source and execute tests
+        if: steps.reuse.outputs.matched != 'true'
         shell: pwsh
         run: |
           cargo fmt --all -- --check
@@ -50,7 +85,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $versions = @($meta.packages | ForEach-Object { $_.version } | Sort-Object -Unique)
           $companion = (Get-Content browser/chrome/manifest.json -Raw | ConvertFrom-Json).version
-          if ($versions.Count -ne 1 -or $versions[0] -ne "0.1.5" -or $companion -ne $versions[0]) { throw "Workspace, release and companion versions disagree" }
+          if ($versions.Count -ne 1 -or $versions[0] -ne "0.1.6" -or $companion -ne $versions[0]) { throw "Workspace, release and companion versions disagree" }
           $sources = Get-ChildItem crates -Recurse -Filter *.rs
           $violations = $sources | Select-String -Pattern '#\s*\[\s*(allow|expect|ignore)\b|\b(todo|unimplemented)!\s*\('
           if ($violations) { $violations | Write-Output; throw 'Source contains a suppressed lint, skipped test or unfinished implementation' }
@@ -65,6 +100,7 @@ jobs:
           git diff --exit-code
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build Windows x64 executable
+        if: steps.reuse.outputs.matched != 'true'
         shell: pwsh
         run: |
           cargo build --release --locked --target x86_64-pc-windows-msvc
@@ -73,8 +109,9 @@ jobs:
           $p = Start-Process -FilePath $exe -ArgumentList '--self-test' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Executable self-test failed: $($p.ExitCode)" }
           $version = Start-Process -FilePath $exe -ArgumentList "--version" -RedirectStandardOutput "$env:RUNNER_TEMP/deskimpulse-version.txt" -Wait -PassThru
-          if ($version.ExitCode -ne 0 -or (Get-Content "$env:RUNNER_TEMP/deskimpulse-version.txt" -Raw).Trim() -ne "DeskImpulse 0.1.5") { throw "Executable version mismatch" }
+          if ($version.ExitCode -ne 0 -or (Get-Content "$env:RUNNER_TEMP/deskimpulse-version.txt" -Raw).Trim() -ne "DeskImpulse 0.1.6") { throw "Executable version mismatch" }
       - name: Package portable release and dependency notices
+        if: steps.reuse.outputs.matched != 'true'
         shell: pwsh
         run: |
           $package = 'dist/DeskImpulse'
@@ -96,7 +133,7 @@ jobs:
             }
           }
           $notice | Set-Content "$package/THIRD_PARTY_NOTICES.txt" -Encoding utf8
-          $archive = 'dist/DeskImpulse-v0.1.5-windows-x64-portable.zip'
+          $archive = 'dist/DeskImpulse-v0.1.6-windows-x64-portable.zip'
           Compress-Archive -Path "$package/*" -DestinationPath $archive -CompressionLevel Optimal
           $digest = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           "$digest  $(Split-Path $archive -Leaf)" | Set-Content "$archive.sha256" -Encoding ascii
@@ -138,30 +175,35 @@ jobs:
           $tree = (git rev-parse 'HEAD^{tree}').Trim()
           git merge-base --is-ancestor $sha origin/master
           if ($LASTEXITCODE -ne 0) { throw 'Release target is not in master' }
-          $runs = @()
-          foreach ($branch in @('fix/v0.1.2-audit', 'master')) {
-            $branchRuns = gh run list --workflow windows.yml --branch $branch --limit 30 --json databaseId,conclusion,event | ConvertFrom-Json
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $runs += @($branchRuns)
-          }
+          $runs = gh run list --workflow windows.yml --status success --limit 30 --json databaseId,conclusion,event,headSha | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $matched = $false
           foreach ($run in $runs | Where-Object { $_.conclusion -eq 'success' -and $_.event -in @('pull_request', 'workflow_dispatch', 'push') }) {
-            Remove-Item dist -Recurse -Force -ErrorAction SilentlyContinue
+            $candidateTree = gh api "repos/$env:GITHUB_REPOSITORY/git/commits/$($run.headSha)" --jq '.tree.sha'
+            if ($LASTEXITCODE -ne 0 -or "$candidateTree".Trim() -ne $tree) { continue }
+            if (Test-Path dist) { Remove-Item dist -Recurse -Force -ErrorAction Stop }
             gh run download $run.databaseId --name desk-impulse-windows-x64 --dir dist
             if ($LASTEXITCODE -ne 0) { continue }
-            if ((Get-Content dist/tested-tree.txt -Raw).Trim() -eq $tree) { $matched = $true; break }
+            if (!(Test-Path dist/tested-tree.txt) -or !(Test-Path dist/tested-commit.txt)) { continue }
+            if ((Get-Content dist/tested-tree.txt -Raw).Trim() -ne $tree) { continue }
+            $testedCommit = (Get-Content dist/tested-commit.txt -Raw).Trim()
+            if ($testedCommit -notmatch '^[0-9a-f]{40}$') { throw 'Invalid tested commit identity' }
+            $testedTree = gh api "repos/$env:GITHUB_REPOSITORY/git/commits/$testedCommit" --jq '.tree.sha'
+            if ($LASTEXITCODE -ne 0 -or "$testedTree".Trim() -ne $tree) { throw 'Tested commit tree mismatch' }
+            $matched = $true
+            break
           }
           if (!$matched) { throw 'No passing artifact matches the merged source tree; no release was published' }
-          $archive = Get-Item dist/DeskImpulse-v0.1.5-windows-x64-portable.zip
+          $archive = Get-Item dist/DeskImpulse-v0.1.6-windows-x64-portable.zip
           $checksum = Get-Item "$($archive.FullName).sha256"
           $expected = ((Get-Content $checksum -Raw).Trim() -split '\s+')[0]
           if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Artifact checksum mismatch' }
-          gh release view v0.1.5 --json tagName 2>$null
-          if ($LASTEXITCODE -eq 0) { throw 'v0.1.5 already exists; refusing to overwrite it' }
-          $tag = git ls-remote --tags origin refs/tags/v0.1.5
+          gh release view v0.1.6 --json tagName 2>$null
+          if ($LASTEXITCODE -eq 0) { throw 'v0.1.6 already exists; refusing to overwrite it' }
+          $tag = git ls-remote --tags origin refs/tags/v0.1.6
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($tag -and (($tag -split '\s+')[0] -ne $sha)) { throw 'Existing v0.1.5 tag points to another commit' }
-          gh release create v0.1.5 $archive.FullName $checksum.FullName --target $sha --title 'DeskImpulse v0.1.5' --notes-file CHANGELOG.md
+          if ($tag -and (($tag -split '\s+')[0] -ne $sha)) { throw 'Existing v0.1.6 tag points to another commit' }
+          gh release create v0.1.6 $archive.FullName $checksum.FullName --target $sha --title 'DeskImpulse v0.1.6' --notes-file CHANGELOG.md
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          gh release view v0.1.5 --json tagName,isDraft,assets,url
+          gh release view v0.1.6 --json tagName,isDraft,assets,url
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

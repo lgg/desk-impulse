@@ -1,3 +1,12 @@
+# DeskImpulse v0.1.6
+
+Unpublished audit candidate.
+
+- Reject unreadable or malformed Chrome endpoint descriptors instead of silently reporting complete discovery; exclude only proven stale process identities.
+- Preserve missing cursor information in native and Chrome placement; explicit display targets use the work-area center as a safe fallback.
+- Reuse an existing checksum-verified artifact for the exact tested source tree on master, preserving strict PR checks and avoiding a duplicate build.
+- Clarify the released MVP status, outstanding native limitations and acceptance requirements.
+
 # DeskImpulse v0.1.5
 
 Unpublished runtime reliability candidate; supersedes v0.1.4.
