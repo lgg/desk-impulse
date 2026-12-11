@@ -947,7 +947,9 @@ impl Desktop {
         let draft = client.initial.clone();
         let paused = client.paused;
         let shown = client.visible.load(Ordering::Acquire);
-        if shown {let _ = client.submit(Job::Scan);}
+        if shown {
+            let _ = client.submit(Job::Scan);
+        }
         Ok(Self {
             saved: draft.clone(),
             pending: None,
@@ -1637,7 +1639,9 @@ impl eframe::App for Desktop {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
             if visible {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                if !self.inventory_requested {self.inventory_requested=self.client.submit(Job::Scan);}
+                if !self.inventory_requested {
+                    self.inventory_requested = self.client.submit(Job::Scan);
+                }
             }
             self.shown = visible;
         }
