@@ -484,7 +484,7 @@ impl Windows {
             self.undo = native_undo;
             self.browser_undo = browser_undo;
         }
-        let status = c.check().err().unwrap_or_else(|| {
+        let status = c.check().err().unwrap_or({
             if verified.is_empty() {
                 Status::Failed
             } else if failed > 0 || count < selection.count {
