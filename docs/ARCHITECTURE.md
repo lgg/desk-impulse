@@ -31,7 +31,7 @@ Hotkey | CLI | future voice | future external trigger
 
 ## Windows backend
 
-RegisterHotKey with no-repeat and atomic updates; no low-level input logging. EVENT_SYSTEM_FOREGROUND event hook for actual window recency; Z-order only as distinct fallback/rule. Enumerate top-level windows with stable live identity and filters; distinguish desktop visibility, own UI, shell, elevation and minimized state. Avoid unbounded polling. QueryDisplayConfig or appropriate system APIs for display identity; use per-monitor DPI-aware geometry, physical screen coordinates and work area. For display swaps capture both groups before moves; clamp and preserve relative position/state; undo only verified eligible windows.
+RegisterHotKey with no-repeat and checked registration/rollback transactions; Windows does not provide an atomic multi-hotkey update. No low-level input logging. EVENT_SYSTEM_FOREGROUND event hook for actual window recency; Z-order only as distinct fallback/rule. Enumerate top-level windows with stable live identity and filters; distinguish desktop visibility, own UI, shell, elevation and minimized state. Avoid unbounded polling. QueryDisplayConfig or appropriate system APIs for display identity; use per-monitor DPI-aware geometry, physical screen coordinates and work area. For display swaps capture both groups before moves; clamp and preserve relative position/state; Undo retains original snapshots for verified moves and possibly changed eligible windows after a failed placement, because a native mutation may have occurred before verification failed.
 
 Launch and focus with native OS APIs; new-window correlation is bounded and based on pre/post snapshots plus event/process identity. A failed or ambiguous match must not manipulate unrelated windows. Normal process stays normal; explicit UAC for elevation; restricted authenticated helper only if required. No arbitrary privileged IPC or elevation bypass.
 
@@ -45,7 +45,7 @@ First-class ActionSpec CopySnippet references a stable snippet ID. Platform clip
 
 ## UI and persistence
 
-UI owns presentation only; worker tasks execute native calls, scans, browser waits, file writes and clipboard retries. Bounded async execution, cancellation, no locks held across UI callbacks. Theme system/light/dark, dark background #000, warm accent #D97742/#FFB272, contrast-safe neutral text. Shared reusable components, responsive spacing, locale JSON (English only), accessible keyboard handling. Config schema migrations and atomic replace, backup/recovery, local portable location with documented writable fallback. Single instance + tray lifecycle. Local-only diagnostics redact sensitive content.
+UI owns presentation only; worker tasks execute native calls, scans, browser waits, file writes and clipboard retries. Bounded async execution, cancellation, no locks held across UI callbacks. Theme system/light/dark, dark background #000, warm accent #D97742/#FFB272, contrast-safe neutral text. Shared reusable components, responsive spacing, locale JSON (English only), accessible keyboard handling. Config schema migrations and atomic replace, backup/recovery, local portable location with documented writable fallback for fresh installs; never silently switch away from existing settings or a recovery backup. Single instance + tray lifecycle. Local-only diagnostics redact sensitive content.
 
 ## Future extensions
 

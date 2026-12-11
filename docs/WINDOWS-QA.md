@@ -47,3 +47,5 @@ Second post-release audit: verify UI reports registration blocked after rollback
 Third post-release audit: exercise stopping the theme watcher with no theme changes; verify concurrent instance/browser discovery never reads a partially written descriptor; test clipboard clearing followed by write rejection, and config startup with unreadable or corrupt files. Verify workflows with no completed steps report failure rather than partial success.
 
 Fourth post-release audit: preserve newer-schema settings and older backup on downgrade; disconnect the native host during browser discovery and verify no subsequent Chrome mutation; verify actual active tab at completion and retry Undo after state restoration failure.
+
+Fifth post-release audit: test portable directory becoming read-only, existing local data after permission changes, export path and backup collisions, future-schema backup preservation and duplicate browser profile IDs. No silent storage switching or ambiguous explicit profile selection.

@@ -2,6 +2,8 @@
 
 Post-release comment and reliability audit.
 
+- Preserve existing configuration location and recovery data, protect live files from export collisions, and reject ambiguous explicit browser profile selection.
+
 - Check OS hotkey removal and rollback; block dispatch after incomplete rollback.
 - Revalidate native window state, avoid geometry overflow, synchronize GDI drawing before reading pixels.
 - Reject incomplete browser inventory before fallback, stale/expired requests and mismatched native replies.

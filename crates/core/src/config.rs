@@ -103,6 +103,11 @@ pub fn save(path: &Path, s: &Settings, replace: impl Fn(&Path, &Path) -> Result<
     };
     if let Some(previous) = previous {
         let b = backup_path(path);
+        match read_bytes(&b){
+            Ok(bytes)=>match decode(&bytes){Err(e) if e.is::<UnsupportedSchema>()=>return Err(e),_=>{}},
+            Err(e) if not_found(&e)=>{},
+            Err(e)=>return Err(e.context("Cannot read recovery backup safely; refusing replacement")),
+        }
         let bt = path.with_extension(format!("bak.{}.{nonce}.tmp", std::process::id()));
         let _backup_cleanup = Cleanup(bt.clone());
         let mut backup = fs::OpenOptions::new()
@@ -259,6 +264,14 @@ mod recovery_tests {
         assert_eq!(fs::read(backup_path(&path)).unwrap(), backup);
         assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn incompatible_backup_is_preserved_when_primary_is_compatible(){
+        let root=std::env::temp_dir().join(format!("deskimpulse-future-backup-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&root).unwrap();let path=root.join("settings.json");let primary=serde_json::to_vec(&Settings::default()).unwrap();let future=br#"{"schema":999,"future_data":"preserve"}"#;
+        fs::write(&path,&primary).unwrap();fs::write(backup_path(&path),future).unwrap();
+        let calls=std::cell::Cell::new(0);assert!(save(&path,&Settings::default(),|_,_|{calls.set(calls.get()+1);Ok(())}).unwrap_err().is::<UnsupportedSchema>());
+        assert_eq!(calls.get(),0);assert_eq!(fs::read(&path).unwrap(),primary);assert_eq!(fs::read(backup_path(&path)).unwrap(),future);assert_eq!(fs::read_dir(&root).unwrap().count(),2);fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn unreadable_primary_does_not_attempt_replacement() {

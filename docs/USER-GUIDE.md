@@ -4,7 +4,7 @@
 
 Extract the entire ZIP into a writable directory and run DeskImpulse.exe. The app does not require administrator privileges for ordinary operations. A first launch has no automatically registered shortcuts. Create actions, record a shortcut, and save changes. Closing the settings window leaves the tray application running; use Quit in the tray to exit. Pause disables global registrations.
 
-Settings are stored in DeskImpulse-data/settings.json beside the executable when writable; otherwise in %LOCALAPPDATA%/DeskImpulse/settings.json. The backup is settings.json.bak. Browser and instance metadata remain in LocalAppData regardless of portable configuration location. Import validates schema, references and shortcut conflicts. Exports contain configured text, commands and URLs: treat them as private files.
+Existing portable settings or their backup take precedence even when the directory becomes read-only. Otherwise existing LocalAppData settings are retained. For a fresh installation, DeskImpulse-data/settings.json beside the executable is preferred when writable; otherwise %LOCALAPPDATA%/DeskImpulse/settings.json is used. The backup is settings.json.bak. Browser and instance metadata remain in LocalAppData regardless of portable configuration location. Import validates schema, references and shortcut conflicts. Exports contain configured text, commands and URLs: treat them as private files. Export to a separate file; live settings and recovery backup are protected from direct or backup-name collisions.
 
 ## Snippets
 
@@ -18,7 +18,7 @@ Refresh windows for the picker. Specific-window bindings are session-scoped, inc
 
 ## Browser
 
-Default handler opens HTTP(S) URLs without changing Windows association or routing. For exact matching, install the unpacked Chrome companion from browser/chrome and register its exact ID in Settings; reload the extension. See browser/chrome/README.md. Choose profile, URL policy, optional pinned session tab, and fallback. If Chrome is not connected, advanced actions return an error. Native placement requires a unique foreground Chrome HWND whose geometry agrees with the extension response; otherwise it is skipped or reported partial.
+Default handler opens HTTP(S) URLs without changing Windows association or routing. For exact matching, install the unpacked Chrome companion from browser/chrome and register its exact ID in Settings; reload the extension. See browser/chrome/README.md. Choose profile, URL policy, optional pinned session tab, and fallback. If Chrome is not connected, advanced actions return an error. Browser placement addresses the exact Chrome window ID through the extension; a unique display-coordinate mapping and verified bounds are required. No native HWND is inferred. Ambiguous placement reports partial.
 
 ## Layouts and displays
 
