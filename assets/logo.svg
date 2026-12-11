@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+<title id="title">DeskImpulse — an impulse through a desktop window</title>
+<defs>
+ <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1" gradientUnits="objectBoundingBox"><stop stop-color="#29282B"/><stop offset=".48" stop-color="#101012"/><stop offset="1" stop-color="#050506"/></linearGradient>
+ <linearGradient id="edge" x1="0" y1="0" x2=".8" y2="1"><stop stop-color="#5A575B"/><stop offset="1" stop-color="#232225"/></linearGradient>
+ <linearGradient id="pulse" x1="0" y1="1" x2="1" y2="0"><stop stop-color="#D97742"/><stop offset=".5" stop-color="#FFB272"/><stop offset="1" stop-color="#FFE2BD"/></linearGradient>
+ <linearGradient id="window" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#F4F1ED"/><stop offset="1" stop-color="#98939A"/></linearGradient>
+</defs>
+<rect x="22" y="22" width="468" height="468" rx="112" fill="url(#tile)" stroke="url(#edge)" stroke-width="2"/>
+<rect x="33" y="33" width="446" height="446" rx="102" fill="none" stroke="#FFFFFF" stroke-opacity=".045" stroke-width="2"/>
+<path d="M288 145H164c-21 0-38 17-38 38v146c0 21 17 38 38 38h124M351 192v137c0 21-17 38-38 38h-25" stroke="url(#window)" stroke-width="19" stroke-linecap="round" fill="none"/>
+<path d="M129 200h83" stroke="#E3DFDD" stroke-opacity=".8" stroke-width="13" stroke-linecap="round"/>
+<circle cx="158" cy="173" r="5.5" fill="#D9D4D4"/><circle cx="178" cy="173" r="5.5" fill="#888489"/>
+<path d="M164 289h65l39-84 30 55h40l-61 91 8-65h-46l-31 31" fill="none" stroke="#FFAE73" stroke-opacity=".09" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M161 275h64l43-91 29 60h43l-65 102 9-74h-42l-31 35" fill="none" stroke="url(#pulse)" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M344 146h35m-17-18v36" stroke="#FFD4AA" stroke-width="9" stroke-linecap="round"/>
+</svg>
