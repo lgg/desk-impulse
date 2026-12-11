@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish tested master artifact (false validates master or the audit branch)
+        description: Publish tested master artifact (false validates the selected branch)
         type: boolean
         default: false
 permissions:
@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   check-build:
-    if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/v0.1.2-audit') || (github.event_name == 'workflow_dispatch' && !inputs.publish && (github.ref == 'refs/heads/fix/v0.1.2-audit' || github.ref == 'refs/heads/master'))
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'workflow_dispatch' && !inputs.publish)
     runs-on: windows-2022
     timeout-minutes: 45
     permissions:
@@ -118,7 +118,7 @@ jobs:
           retention-days: 30
 
   publish:
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/master')
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/master'
     runs-on: windows-2022
     timeout-minutes: 10
     permissions:
@@ -145,7 +145,7 @@ jobs:
             $runs += @($branchRuns)
           }
           $matched = $false
-          foreach ($run in $runs | Where-Object { $_.conclusion -eq 'success' -and $_.event -in @('pull_request', 'workflow_dispatch') }) {
+          foreach ($run in $runs | Where-Object { $_.conclusion -eq 'success' -and $_.event -in @('pull_request', 'workflow_dispatch', 'push') }) {
             Remove-Item dist -Recurse -Force -ErrorAction SilentlyContinue
             gh run download $run.databaseId --name desk-impulse-windows-x64 --dir dist
             if ($LASTEXITCODE -ne 0) { continue }
