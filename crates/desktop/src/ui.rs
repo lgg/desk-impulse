@@ -190,7 +190,7 @@ fn display_picker(ui: &mut Ui, id: &str, value: &mut String, s: &Settings, displ
         .selected_text(display_name(value, s, displays))
         .width(ui.available_width().min(420.0))
         .show_ui(ui, |ui| {
-            for d in displays {
+            for d in displays.iter().filter(|d|!d.id.starts_with("session:")&&displays.iter().filter(|x|x.id==d.id).count()==1) {
                 ui.selectable_value(value, d.id.clone(), display_name(&d.id, s, displays));
             }
             for (id, name) in &s.display_names {
@@ -863,6 +863,7 @@ struct Desktop {
     client: Client,
     draft: Settings,
     saved: Settings,
+    pending: Option<Settings>,
     page: usize,
     action: Option<String>,
     snippet: Option<String>,
@@ -943,6 +944,7 @@ impl Desktop {
         let _ = client.submit(Job::Scan);
         Ok(Self {
             saved: draft.clone(),
+            pending: None,
             draft,
             client,
             page: 0,
@@ -977,9 +979,12 @@ impl Desktop {
         })
     }
     fn submit(&mut self, job: Job) {
+        let pending=match &job {Job::Apply(s)=>Some(s.clone()),Job::Import(_)=>Some(self.draft.clone()),_=>None};
+        if pending.is_some() && self.pending.is_some(){self.status=t("A settings transaction is already running");return}
         if !self.client.submit(job) {
             self.status = t("Action queue is full");
         } else {
+            if pending.is_some(){self.pending=pending;}
             self.status = t("Working…");
         }
     }
@@ -1036,11 +1041,13 @@ impl Desktop {
             match event {
                 Event::Show => {}
                 Event::Applied(s) => {
-                    self.saved = s.clone();
-                    self.draft = s;
+                    if self.pending.as_ref()==Some(&self.draft){self.draft=s.clone();}
+                    self.pending=None;
+                    self.saved = s;
                     self.status = t("Saved");
                 }
                 Event::Status(s) => self.status = s,
+                Event::ApplyFailed(s)=>{self.pending=None;self.status=s;}
                 Event::Outcome(id, out) => {
                     let name = self
                         .saved
@@ -1231,7 +1238,7 @@ impl Desktop {
             if self.draft.actions.iter().any(|a|matches!(&a.action,Action::Workflow{steps} if steps.iter().any(|s|s.action==id))||matches!(&a.action,Action::Arrange{selection,..} if selection.outputs.contains(&id))){self.status=t("Remove this action from dependent workflows and layouts first");}else{self.draft.actions.remove(index);self.draft.triggers.retain(|t|t.action!=id);self.action=None;}
         }
         if run {
-            self.submit(Job::Run(id, win::snapshot("ui"), None));
+            self.submit(Job::Run(id, win::snapshot_external("ui"), None));
         }
     }
     fn snippets(&mut self, ui: &mut Ui) {
@@ -1524,6 +1531,7 @@ impl Desktop {
                 if ui.button(t("Cancel")).clicked() {
                     done = true;
                 }
+                if done { return; }
                 if !self.record_ready {
                     if !win::any_record_key() {
                         self.record_ready = true;
@@ -1614,7 +1622,7 @@ impl eframe::App for Desktop {
                 }
                 if ui
                     .add_enabled(
-                        self.dirty(),
+                        self.dirty() && self.pending.is_none(),
                         egui::Button::new(t("Save changes")).fill(ACCENT.gamma_multiply(0.55)),
                     )
                     .clicked()

@@ -1,5 +1,5 @@
 use crate::{backend::Windows, bridge, ui, win};
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Result};
 use desk_impulse_core::{
     config,
     engine::{self, Control},
@@ -32,6 +32,7 @@ pub enum Job {
     Unregister,
 }
 pub enum Event {
+    ApplyFailed(String),
     Show,
     Applied(Settings),
     Status(String),
@@ -105,8 +106,9 @@ fn replace_hotkeys(
             _ => None,
         })
         .collect();
-    let mut added = Vec::new();
+    let mut added:Vec<(Hotkey,i32)> = Vec::new();
     for h in wanted.keys().filter(|h| !old.contains_key(*h)) {
+        while old.values().any(|r|r.id==*next) || added.iter().any(|(_,id)|*id==*next) { *next=if *next>=0xbfff {1}else{*next+1}; }
         let id = *next;
         *next = if *next >= 0xbfff { 1 } else { *next + 1 };
         if unsafe { win::RegisterHotKey(0, id, h.modifiers | 0x4000, h.key) } == 0 {
@@ -154,11 +156,9 @@ fn start_hotkeys(jobs: SyncSender<Job>, events: Sender<Event>) -> Result<HotServ
         unsafe {
             win::PeekMessageW(&mut msg, 0, 0, 0, 0);
         }
-        let hook = win::Hook::install();
-        if hook.is_err() {
-            let _ = events.send(Event::Status("Foreground history hook unavailable".into()));
-        }
-        let _ = ready_tx.send(unsafe { win::GetCurrentThreadId() });
+        let hook = match win::Hook::install(){Ok(h)=>h,Err(e)=>{let _=ready_tx.send(Err(e.to_string()));return}};
+        win::seed_foreground();
+        let _ = ready_tx.send(Ok(unsafe { win::GetCurrentThreadId() }));
         let mut active = HashMap::<Hotkey, Registration>::new();
         let mut next = 1;
         'messages: loop {
@@ -181,7 +181,7 @@ fn start_hotkeys(jobs: SyncSender<Job>, events: Sender<Event>) -> Result<HotServ
                     if let Some(r) = active.values().find(|r| {
                         r.id == msg.wparam as i32 && !win::RECORDING.load(Ordering::Acquire)
                     }) {
-                        let ctx = win::snapshot("hotkey");
+                        let ctx = win::snapshot_external("hotkey");
                         if jobs
                             .try_send(Job::Run(r.action.clone(), ctx, None))
                             .is_err()
@@ -203,7 +203,7 @@ fn start_hotkeys(jobs: SyncSender<Job>, events: Sender<Event>) -> Result<HotServ
         }
         drop(hook);
     });
-    let thread = ready_rx.recv_timeout(Duration::from_secs(3))?;
+    let thread = ready_rx.recv_timeout(Duration::from_secs(3))?.map_err(|e|anyhow!("{e}"))?;
     Ok(HotService { tx, thread })
 }
 fn config_path() -> Result<PathBuf> {
@@ -279,19 +279,14 @@ fn apply(
     }
     if candidate.autostart != previous.autostart {
         if let Err(e) = startup(candidate.autostart) {
-            if !paused {
-                let _ = hot.set(previous.triggers.clone());
-            }
+            if !paused { hot.set(previous.triggers.clone()).map_err(|rollback|anyhow!("Startup update failed: {e}; hotkey rollback failed: {rollback}"))?; }
             return Err(e);
         }
     }
     if let Err(e) = config::save(path, &candidate, win::atomic_replace) {
-        if !paused {
-            let _ = hot.set(previous.triggers.clone());
-        }
-        if candidate.autostart != previous.autostart {
-            let _ = startup(previous.autostart);
-        }
+        let hot_result=if !paused { hot.set(previous.triggers.clone()) } else {Ok(())};
+        let startup_result=if candidate.autostart!=previous.autostart {startup(previous.autostart)}else{Ok(())};
+        if hot_result.is_err()||startup_result.is_err(){bail!("Settings write failed: {e}; rollback incomplete (hotkeys: {}, startup: {})",hot_result.is_ok(),startup_result.is_ok());}
         return Err(e);
     }
     *settings
@@ -310,6 +305,7 @@ fn worker(
 ) {
     let mut platform = Windows::default();
     while let Ok(job) = rx.recv() {
+        let settings_job=matches!(&job,Job::Apply(_)|Job::Import(_));
         let result: Result<()> = (|| {
             match job {
                 Job::Apply(s) => {
@@ -382,6 +378,7 @@ fn worker(
                     let _ = events.send(Event::Status("Native host unregistered".into()));
                 }
                 Job::Run(id, ctx, response) => {
+                    if paused && ctx.source=="hotkey" {continue_run_rejected(response,&events,&id);return Ok(())}
                     cancel.store(false, Ordering::Release);
                     let s = settings
                         .read()
@@ -435,7 +432,7 @@ fn worker(
             Ok(())
         })();
         if let Err(e) = result {
-            let _ = events.send(Event::Status(e.to_string()));
+            let _ = events.send(if settings_job {Event::ApplyFailed(e.to_string())}else{Event::Status(e.to_string())});
         }
     }
 }
@@ -457,23 +454,28 @@ fn local_server(
     let path = endpoint_path()?;
     fs::write(&path, serde_json::to_vec(&endpoint)?)?;
     std::thread::spawn(move || {
+        let clients=Arc::new(std::sync::atomic::AtomicUsize::new(0));
         for socket in listener.incoming() {
             let Ok(mut socket) = socket else { continue };
+            if clients.fetch_add(1,Ordering::AcqRel)>=8{clients.fetch_sub(1,Ordering::AcqRel);continue;}
+            let (clients,endpoint,jobs,settings,visible,events)=(clients.clone(),endpoint.clone(),jobs.clone(),settings.clone(),visible.clone(),events.clone());
+            std::thread::spawn(move || {
+            struct ClientSlot(Arc<std::sync::atomic::AtomicUsize>); impl Drop for ClientSlot{fn drop(&mut self){self.0.fetch_sub(1,Ordering::AcqRel);}} let _slot=ClientSlot(clients);
             let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
             let _ = socket.set_write_timeout(Some(Duration::from_secs(2)));
             let mut line = String::new();
             if BufReader::new(&mut socket)
-                .take(65536)
+                .take(65537)
                 .read_line(&mut line)
-                .is_err()
+                .is_err() || line.len()>65536 || !line.ends_with('\n')
             {
-                continue;
+                return;
             }
             let Ok(req) = serde_json::from_str::<Value>(&line) else {
-                continue;
+                return;
             };
             if req["token"].as_str() != Some(endpoint.token.as_str()) {
-                continue;
+                return;
             }
             let body = &req["body"];
             let result: Result<Value> = (|| match body["op"].as_str() {
@@ -498,7 +500,7 @@ fn local_server(
                         .ok_or_else(|| anyhow!("Action ID required"))?
                         .to_owned();
                     let (tx, rx) = mpsc::channel();
-                    jobs.try_send(Job::Run(id, win::snapshot("cli"), Some(tx)))
+                    jobs.try_send(Job::Run(id, win::snapshot_external("cli"), Some(tx)))
                         .map_err(|_| anyhow!("Action queue is full"))?;
                     let result = rx.recv_timeout(Duration::from_secs(300))?;
                     Ok(
@@ -513,6 +515,7 @@ fn local_server(
             };
             let _ = serde_json::to_writer(&mut socket, &reply);
             let _ = socket.write_all(b"\n");
+            });
         }
     });
     Ok(path)
@@ -627,3 +630,5 @@ pub fn main() -> Result<()> {
     drop(mutex);
     result
 }
+
+fn continue_run_rejected(response:Option<Sender<Outcome>>,events:&Sender<Event>,id:&str){let out=Outcome::new(Status::Cancelled,"Shortcut paused");if let Some(tx)=response{let _=tx.send(out.clone());}let _=events.send(Event::Outcome(id.into(),out));}

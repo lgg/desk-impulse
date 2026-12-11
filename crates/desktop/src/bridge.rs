@@ -49,10 +49,11 @@ pub struct Endpoint {
 fn endpoints() -> Result<Vec<Endpoint>> {
     let mut list = Vec::new();
     for ent in fs::read_dir(dir()?)?.flatten() {
+        if list.len() >= 128 { break; }
         if ent.path().extension().and_then(|x| x.to_str()) != Some("json") {
             continue;
         }
-        if let Ok(b) = fs::read(ent.path()) {
+        if ent.metadata().is_ok_and(|m|m.is_file()&&m.len()<4096) { if let Ok(b) = fs::read(ent.path()) {
             if b.len() < 4096 {
                 if let Ok(e) = serde_json::from_slice::<Endpoint>(&b) {
                     if safe_id(&e.profile) && e.token.len() == 64 && e.port > 0 {
@@ -60,12 +61,12 @@ fn endpoints() -> Result<Vec<Endpoint>> {
                     }
                 }
             }
-        }
+        }}
     }
-    list.sort_by(|a, b| a.profile.cmp(&b.profile));
+    list.sort_by(|a, b| (&a.profile,a.port).cmp(&(&b.profile,b.port)));
     Ok(list)
 }
-fn read_line(r: impl Read) -> Result<Value> {
+pub(crate) fn read_line(r: impl Read) -> Result<Value> {
     let mut b = Vec::new();
     BufReader::new(r)
         .take((MAX + 1) as u64)
@@ -152,11 +153,8 @@ pub fn action(
                 .iter()
                 .find(|e| e.profile == t.profile)
                 .ok_or_else(|| anyhow!("Selected Chrome profile disconnected"))?;
-            return Ok(serde_json::from_value(send_control(
-                e,
-                json!({"op":"focus","tab":t.tab,"window":t.window,"url":t.url,"session":t.session}),
-                c,
-            )?)?);
+            let result:TabId=serde_json::from_value(send_control(e,json!({"op":"focus","tab":t.tab,"window":t.window,"url":t.url,"session":t.session}),c)?)?;
+            ensure!(result.focused && result.profile==t.profile && result.session==t.session && result.tab==t.tab && result.window==t.window && exact_url(&result.url,&t.url),"Browser returned a different tab or did not focus it");return Ok(result);
         }
         ensure!(
             selected.is_none() && *mode != BrowserMode::FocusOnly,
@@ -184,11 +182,8 @@ pub fn action(
         BrowserMode::ReplaceTab => "replace",
         _ => bail!("Unsupported browser operation"),
     };
-    Ok(serde_json::from_value(send_control(
-        e,
-        json!({"op":op,"url":url}),
-        c,
-    )?)?)
+    let result:TabId=serde_json::from_value(send_control(e,json!({"op":op,"url":url}),c)?)?;
+    ensure!(result.focused && result.profile==e.profile && safe_id(&result.session)&&result.tab>=0&&result.window>=0,"Browser returned an invalid action result"); Ok(result)
 }
 fn native_read(r: &mut impl Read) -> Result<Value> {
     let mut len = [0u8; 4];
@@ -331,10 +326,8 @@ pub fn native_host(origin: &str) -> Result<()> {
         {
             break;
         }
-        let (mut socket, _) = match listener.accept() {
-            Ok(s) => s,
-            Err(e) => return Err(e.into()),
-        };
+        let (mut socket, _) = listener.accept()?;
+        if installed_id().ok().as_deref()!=Some(origin.trim_start_matches("chrome-extension://").trim_end_matches('/')) { break; }
         if matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
             break;
         }
@@ -364,13 +357,28 @@ pub fn native_host(origin: &str) -> Result<()> {
         let mut request = body.clone();
         request["request"] = Value::String(id.clone());
         native_write(&mut output, &request)?;
-        let response = match rx.recv_timeout(Duration::from_secs(10)) {
-            Ok(v) if v["request"] == id => v,
-            _ => json!({"ok":false,"error":"Browser response timed out"}),
-        };
+        let deadline=Instant::now()+Duration::from_secs(10);
+        let response=loop {match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {Ok(v) if v["request"]==id=>break v,Ok(_)=>continue,Err(_)=>break json!({"ok":false,"error":"Browser response timed out"})}};
         let reply = json!({"token":endpoint.token,"ok":response["ok"],"result":response["result"],"error":response["error"]});
         let _ = serde_json::to_writer(&mut socket, &reply);
         let _ = socket.write_all(b"\n");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod protocol_tests{
+    use super::*;
+    #[test] fn bounded_framing_rejects_truncated_and_oversized(){
+        assert_eq!(read_line(&b"{\"ok\":true}\n"[..]).unwrap()["ok"],true);
+        assert!(read_line(&b"{\"ok\":true}"[..]).is_err());
+        assert!(read_line(vec![b'x';MAX+1].as_slice()).is_err());
+        assert!(native_read(&mut std::io::Cursor::new(((MAX+1)as u32).to_le_bytes())).is_err());
+        let mut frame=Vec::new();let msg=json!({"unicode":"Привет 🦀"});
+        native_write(&mut frame,&msg).unwrap();assert_eq!(native_read(&mut std::io::Cursor::new(frame)).unwrap(),msg);
+    }
+    #[test] fn strict_extension_and_profile_identity(){
+        assert!(valid_extension("abcdefghijklmnopabcdefghijklmnop"));assert!(!valid_extension("abcdefghijklmnopabcdefghijklmnox"));
+        assert!(!safe_id("../outside"));assert!(safe_id("profile-123"));
+    }
 }

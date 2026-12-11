@@ -176,6 +176,7 @@ pub struct TabId {
     pub window_bounds: Option<Rect>,
     #[serde(default)]
     pub focused: bool,
+    #[serde(default)] pub created_window: bool,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum WindowTarget {
@@ -372,6 +373,9 @@ pub fn valid_web_url(s: &str) -> bool {
             && u.password().is_none()
     })
 }
+fn validate_display_target(target: &DisplayTarget) -> Result<()> { if let DisplayTarget::Named(id) = target { ensure!(!id.is_empty() && !id.starts_with("session:"), "Stable named display required"); } Ok(()) }
+fn validate_placement(p: &Placement) -> Result<()> { validate_display_target(&p.display)?; if let Some([w,h])=p.size { ensure!((100..=7680).contains(&w)&&(100..=4320).contains(&h), "Invalid placement dimensions"); } Ok(()) }
+fn validate_window_target(target: &WindowTarget, settings:&Settings) -> Result<()> { match target { WindowTarget::Exact(id) => ensure!(id.handle!=0 && id.pid!=0 && id.started!=0 && id.generation!=0,"Select a live window"), WindowTarget::Durable{executable,title,..} => ensure!(!executable.trim().is_empty()&&!title.is_empty(),"Select a durable window"), WindowTarget::Output(id) => ensure!(settings.actions.iter().any(|a|&a.id==id),"Unknown workflow output"), _=>{} } Ok(()) }
 impl Settings {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.schema == SCHEMA, "Unsupported settings schema");
@@ -397,7 +401,7 @@ impl Settings {
         let mut keys = HashSet::new();
         for t in &self.triggers {
             ensure!(
-                !t.id.is_empty() && ids.insert(&t.id),
+                !t.id.is_empty() && t.id.len() <= 128 && ids.insert(&t.id),
                 "Duplicate trigger ID"
             );
             ensure!(
@@ -420,12 +424,17 @@ impl Settings {
         let mut names = HashSet::new();
         for (id, name) in &self.display_names {
             ensure!(
-                !id.is_empty() && !name.trim().is_empty() && names.insert(name.to_lowercase()),
+                !id.is_empty() && !id.starts_with("session:") && !name.trim().is_empty() && names.insert(name.trim().to_lowercase()),
                 "Duplicate or empty display name"
             );
         }
         for a in &self.actions {
             match &a.action {
+                Action::Launch { placement, .. } | Action::Focus { placement, .. } | Action::Browser { placement, .. } => { if let Some(p) = placement { validate_placement(p)?; } },
+                _ => {}
+            }
+            match &a.action {
+                Action::Focus { window, .. } => validate_window_target(window, self)?,
                 Action::CopySnippet { snippet } => ensure!(
                     self.snippets.iter().any(|s| &s.id == snippet),
                     "Missing snippet"
@@ -465,6 +474,7 @@ impl Settings {
                         ),
                         "Invalid fallback"
                     );
+                    if let Some(tab)=selected {ensure!(tab.tab>=0&&tab.window>=0&&!tab.profile.is_empty()&&!tab.session.is_empty()&&exact_url(&tab.url,url)&&profile.as_ref().is_none_or(|p|p==&tab.profile), "Pinned tab identity or URL mismatch");}
                     if *system {
                         ensure!(
                             *mode == BrowserMode::NewTab
@@ -497,6 +507,7 @@ impl Settings {
                             && (0..=200).contains(padding),
                         "Invalid layout limits"
                     );
+                    if let Action::Arrange { display, .. } = &a.action { validate_display_target(display)?; ensure!(*display != DisplayTarget::Existing, "Layout cannot use an unspecified existing window"); }
                     let n = match layout {
                         Layout::Columns(n) | Layout::Rows(n) => *n,
                         Layout::Grid { columns, rows } => columns.saturating_mul(*rows),
@@ -505,11 +516,11 @@ impl Settings {
                     ensure!((1..=64).contains(&n), "Invalid layout dimensions");
                 }
                 Action::Swap { first, second, .. } => ensure!(
-                    !first.is_empty() && !second.is_empty() && first != second,
+                    !first.is_empty() && !second.is_empty() && !first.starts_with("session:") && !second.starts_with("session:") && first != second,
                     "Select two distinct displays"
                 ),
-                Action::Transfer { display, .. } => {
-                    ensure!(!display.is_empty(), "Target display required")
+                Action::Transfer { display, window, .. } => {
+                    ensure!(!display.is_empty() && !display.starts_with("session:"), "Stable target display required"); validate_window_target(window,self)?;
                 }
                 Action::Workflow { steps } => {
                     ensure!(
@@ -517,6 +528,7 @@ impl Settings {
                         "Workflow requires 1–64 steps"
                     );
                     for step in steps {
+                        match &step.condition { Condition::WindowExists(w) => validate_window_target(w,self)?, Condition::DisplayExists(d) => ensure!(!d.is_empty(), "Condition display required"), Condition::UrlExists(url) => ensure!(valid_web_url(url), "Condition URL invalid"), _ => {} }
                         ensure!(
                             (1..=300_000).contains(&step.timeout_ms),
                             "Invalid step timeout"
@@ -648,5 +660,20 @@ mod rebind_tests {
         assert_eq!(s.display_names.get("new").unwrap(), "Office");
         assert!(matches!(&s.actions[0].action,Action::Transfer{display,..}if display=="new"));
         assert!(s.validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod audit_validation {
+    use super::*;
+    #[test] fn rejects_incomplete_window_and_placement(){
+        let mut s=Settings::default();
+        s.actions.push(ActionSpec{id:"a".into(),name:"A".into(),action:Action::Focus{window:WindowTarget::Exact(WindowId::default()),toggle:false,placement:None}});
+        assert!(s.validate().is_err());
+        s.actions[0].action=Action::Focus{window:WindowTarget::Foreground,toggle:false,placement:Some(Placement{display:DisplayTarget::Cursor,move_existing:true,size:Some([-1,300]),center:true})};
+        assert!(s.validate().is_err());
+    }
+    #[test] fn rejects_missing_workflow_window_target(){
+        let mut s=Settings::default();s.actions.push(ActionSpec{id:"a".into(),name:"A".into(),action:Action::Focus{window:WindowTarget::Output("missing".into()),toggle:false,placement:None}});assert!(s.validate().is_err());
     }
 }

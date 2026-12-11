@@ -9,10 +9,11 @@ async function identity() {
   await chrome.storage.local.set({profile:id});
   return id;
 }
-function asTab(t) { return {profile,session,window:t.windowId,tab:t.id,url:t.url || t.pendingUrl || ""}; }
-async function asResult(t) {
+function asTab(t) { return {profile,session,window:t.windowId,tab:t.id,url:t.pendingUrl || t.url || ""}; }
+async function asResult(t, created_window = false) {
   const w = await chrome.windows.get(t.windowId);
-  return {...asTab(t), focused: !!w.focused, window_bounds: [w.left,w.top,w.width,w.height].every(Number.isFinite) ? {x:w.left,y:w.top,w:w.width,h:w.height}:null};
+  if (!t.active || !w.focused) throw Error("Browser did not activate requested tab and window");
+  return {...asTab(t), created_window, focused: !!w.focused, window_bounds: [w.left,w.top,w.width,w.height].every(Number.isFinite) ? {x:w.left,y:w.top,w:w.width,h:w.height}:null};
 }
 async function focusWindow(id) {
   const w=await chrome.windows.get(id);
@@ -35,7 +36,7 @@ async function execute(m) {
     const w=await chrome.windows.create({url:m.url,focused:true});
     const tabs=await chrome.tabs.query({windowId:w.id,active:true});
     if (tabs.length!==1) throw Error("New window tab not identifiable");
-    return asResult(tabs[0]);
+    return asResult(tabs[0], true);
   }
   let w;
   try { w=await chrome.windows.getLastFocused({windowTypes:["normal"]}); } catch {}
@@ -43,7 +44,7 @@ async function execute(m) {
     if(m.op === "replace") throw Error("No active normal browser window");
     w=await chrome.windows.create({url:m.url,focused:true});
     const [t]=await chrome.tabs.query({windowId:w.id,active:true});
-    return asResult(t);
+    return asResult(t, true);
   }
   let t;
   if (m.op === "new_tab") t=await chrome.tabs.create({windowId:w.id,url:m.url,active:true});
@@ -56,8 +57,11 @@ async function execute(m) {
   return asResult(t);
 }
 let retryDelay = 1000;
+let connecting=false;
 async function connect() {
-  if (port) return;
+  if (port || connecting) return;
+  connecting=true;
+  try {
   profile = await identity();
   const stored = await chrome.storage.session.get('session');
   session = stored.session || crypto.randomUUID();
@@ -77,7 +81,12 @@ async function connect() {
     reconnect=setTimeout(connect,retryDelay);retryDelay=Math.min(retryDelay*2,60000);
   });
   p.postMessage({op:"hello",profile});
+  } catch(e) { port=null; clearTimeout(reconnect); reconnect=setTimeout(connect,retryDelay); retryDelay=Math.min(retryDelay*2,60000); } finally { connecting=false; }
 }
-chrome.runtime.onStartup.addListener(connect);
-chrome.runtime.onInstalled.addListener(connect);
-connect();
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { execute, allowed };
+} else {
+  chrome.runtime.onStartup.addListener(connect);
+  chrome.runtime.onInstalled.addListener(connect);
+  connect();
+}

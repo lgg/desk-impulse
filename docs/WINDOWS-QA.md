@@ -2,7 +2,7 @@
 
 ## Automated checks
 
-The single Windows x64 workflow normalizes Rust formatting and generates the initial Cargo.lock if needed, commits those generated changes, then runs fmt, clippy correctness, workspace tests, JavaScript syntax validation, locked release build and executable self-test. A portable ZIP, SHA256 and tested source tree identifier are produced only after checks pass. Publication reuses the tested artifact and rejects a tree mismatch, avoiding a second compilation.
+The single Windows x64 workflow requires a tracked Cargo.lock, normalizes Rust formatting if needed, then runs fmt, clippy correctness, workspace tests (including native Win32 hotkey and window identity checks), JavaScript syntax and browser operation tests, locked release build and executable self-test. A portable ZIP, SHA256 and tested source tree identifier are produced only after checks pass. Publication reuses the tested artifact and rejects a tree mismatch, avoiding a second compilation.
 
 This document does not assert that any run has passed. The authoritative evidence is the linked GitHub Actions run and the published artifact.
 

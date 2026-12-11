@@ -1,3 +1,19 @@
+# DeskImpulse v0.1.1
+
+Code audit and reliability update.
+
+- Reject late or cancelled action results and invalid workflow output handles.
+- Validate missing window targets, display identities and placement dimensions before saving.
+- Fix geometry overflow and add exhaustive non-overlap regressions.
+- Protect pending edits from asynchronous saves; report failed settings rollback.
+- Prevent placement from restoring windows intentionally minimized by toggle.
+- Resolve registered Windows application paths; verify foreground and placement rather than relying on dispatch.
+- Verify browser focus and distinguish newly created windows, reject stale native responses and prevent duplicate connection handshakes.
+- Extend automated coverage with negative paths, real Win32 hotkey registration/window identity, browser operation tests, config recovery and native messaging framing.
+- Publish the tested portable artifact without recompilation.
+
+Physical dual-monitor, UAC, actual installed Chrome and UI acceptance remain separate from automated code verification; see docs/WINDOWS-QA.md.
+
 # DeskImpulse v0.1.0
 
 First Windows 10/11 x64 portable release target. This entry describes the intended implementation; publication is gated on successful Windows checks.

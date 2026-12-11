@@ -112,9 +112,10 @@ fn matches(w: &Window, exe: &str, elevated: bool) -> bool {
 fn move_near(w: &Window, p: &Placement, ctx: &InvocationContext) -> Result<()> {
     let d = target(&p.display, ctx, Some(w))?;
     let size = p.size.unwrap_or([w.rect.w, w.rect.h]);
+    let cursor = if d.work.contains(ctx.cursor) { ctx.cursor } else { [d.work.x+d.work.w/2,d.work.y+d.work.h/2] };
     win::place(
         &w.id,
-        geometry::near_cursor(d.work, ctx.cursor, size, p.center),
+        geometry::near_cursor(d.work, cursor, size, p.center),
     )
 }
 fn launch(exe: &str, args: &[String], cwd: &str, elevated: bool) -> Result<Launched> {
@@ -123,7 +124,8 @@ fn launch(exe: &str, args: &[String], cwd: &str, elevated: bool) -> Result<Launc
             .ok_or_else(|| anyhow!("Elevated launch has no observable process"))?;
         return Ok(Launched::Shell(p));
     }
-    let mut cmd = Command::new(exe);
+    let executable = win::resolve_executable(exe)?;
+    let mut cmd = Command::new(executable);
     cmd.args(args);
     if !cwd.is_empty() {
         cmd.current_dir(cwd);
@@ -248,9 +250,10 @@ impl Windows {
                 placement,
             } => {
                 let w = selected(window, ctx, o)?;
+                let minimizing = *toggle && win::is_foreground(&w.id);
                 win::focus(&w.id, *toggle)?;
                 if let Some(p) = placement {
-                    if p.move_existing {
+                    if p.move_existing && !minimizing {
                         move_near(&w, p, ctx)?;
                     }
                 }
@@ -272,9 +275,10 @@ impl Windows {
                         .chain(before.iter())
                         .find(|w| matches(w, executable, *elevated));
                     if let Some(w) = found {
+                        let minimizing = *mode == LaunchMode::Toggle && win::is_foreground(&w.id);
                         win::focus(&w.id, *mode == LaunchMode::Toggle)?;
                         if let Some(p) = placement {
-                            if p.move_existing {
+                            if p.move_existing && !minimizing {
                                 move_near(w, p, ctx)?;
                             }
                         }
@@ -287,7 +291,7 @@ impl Windows {
                     );
                 }
                 let p = launch(executable, args, cwd, *elevated)?;
-                let w = correlate(&before, &p, executable, *elevated, c)?;
+                let w = match correlate(&before, &p, executable, *elevated, c) { Ok(w)=>w, Err(e)=>{ interrupted(c)?; return Ok(Outcome::new(Status::Partial,format!("Process started but window was not verified: {e}"))); } };
                 if let Some(p) = placement {
                     move_near(&w, p, ctx)?;
                 }
@@ -360,9 +364,8 @@ impl Windows {
                     selected.as_ref(),
                     c,
                 )?;
-                let needs_window = *mode == BrowserMode::NewWindow
-                    || placement.is_some()
-                    || (*mode == BrowserMode::FocusOrOpen && *fallback == BrowserMode::NewWindow);
+                let needs_window = out.created_window || *mode == BrowserMode::NewWindow || placement.is_some() || (*mode == BrowserMode::FocusOrOpen && *fallback == BrowserMode::NewWindow);
+                let created_window = out.created_window;
                 let mut native = None;
                 if needs_window && out.focused {
                     let end = std::time::Instant::now() + Duration::from_secs(3);
@@ -374,8 +377,7 @@ impl Windows {
                                 && out
                                     .window_bounds
                                     .is_some_and(|r| win::matches_browser_geometry(w, r))
-                                && (!before.iter().any(|b| b.id == w.id)
-                                    || placement.as_ref().is_some_and(|p| p.move_existing))
+                                && (if created_window { !before.iter().any(|b| b.id == w.id) } else { before.iter().any(|b| b.id == w.id) })
                         });
                         if let Some(w) = candidates.next() {
                             if candidates.next().is_none() && w.id.handle == fg {
@@ -391,7 +393,7 @@ impl Windows {
                     window: native.as_ref().map(|w| w.id.clone()),
                 };
                 if let Some(p) = placement {
-                    if let Some(w) = native.as_ref() {
+                    if let Some(w) = native.as_ref().filter(|_| created_window || p.move_existing) {
                         if move_near(w, p, ctx).is_err() {
                             return Ok(Outcome::new(
                                 Status::Partial,
@@ -399,11 +401,11 @@ impl Windows {
                             )
                             .with_output(output));
                         }
-                    } else if p.move_existing || *mode == BrowserMode::NewWindow {
+                    } else if p.move_existing || created_window {
                         return Ok(Outcome::new(Status::Partial,"Browser action completed; native window identity could not be verified").with_output(output));
                     }
                 }
-                if *mode == BrowserMode::NewWindow && native.is_none() {
+                if created_window && native.is_none() && needs_window {
                     return Ok(Outcome::new(
                         Status::Partial,
                         "Browser created a window; native identity not verified",
@@ -488,6 +490,7 @@ impl Windows {
                 let w = selected(window, ctx, o)?;
                 let src = named(&w.display)?;
                 let dst = named(display)?;
+                ensure!(!display.starts_with("session:"), "Destination display identity is not stable");
                 ensure!(src.id != dst.id, "Window already on target display");
                 let ws = if *group {
                     win::windows()
@@ -513,6 +516,7 @@ impl Windows {
                 second,
                 include_minimized,
             } => {
+                ensure!(!first.starts_with("session:") && !second.starts_with("session:"), "Display identity is not stable");
                 let a = named(first)?;
                 let b = named(second)?;
                 ensure!(a.id != b.id, "Select two distinct displays");

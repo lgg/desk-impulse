@@ -4,4 +4,4 @@ Protocol version 1: ProviderDescriptor identifies a namespace, version, action I
 
 Future release manifest: provider, version, protocol_min, protocol_max, os, arch, artifact, sha256, capabilities. Future installation must validate source trust, digest, platform, protocol and declared capabilities before enabling; maintain independent install directories, activate only verified versions, and roll back atomically. Use a supervised out-of-process protocol with bounded messages, cancellation and explicit grants; never load arbitrary DLLs into the desktop process or expose a general elevated endpoint.
 
-The core workflow tests use a mock Platform to exercise the same dispatch without a keyboard. A future provider can register a descriptor; full external dynamic action dispatch is not yet demonstrated.
+The core workflow tests use a mock Platform to exercise the same dispatch without a keyboard. ProviderRegistry also validates and invokes a registered typed in-process provider in automated tests. External process loading remains intentionally outside MVP.
