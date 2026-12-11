@@ -25,7 +25,10 @@ impl BrowserUndo {
         change: &bridge::BrowserLayoutChange,
         displays: &[Display],
     ) -> Option<Self> {
-        (change.bounds != original.bounds).then(|| Self {
+        if change.bounds == original.bounds {
+            return None;
+        }
+        Some(Self {
             tab,
             original,
             applied: change.bounds,

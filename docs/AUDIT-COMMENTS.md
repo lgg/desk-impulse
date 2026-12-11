@@ -85,3 +85,5 @@ Further static review preserved the original native-only layout path, added mixe
 ## v0.1.8 targeted audit
 
 The previously rejected partial Chrome move now returns a verified identity and observed geometry separately from matched status. Undo records only confirmed changes, checks the original topology and observed bounds, and updates the guard after partial restoration. Missing or unverifiable replies remain explicit failures. Native monitor enumeration fails closed on callback failure or invalid display metadata; DPI must be confirmed before native placement. Published v0.1.7 evidence and current candidate status are reconciled in the documentation. Remote CI deferred by request.
+
+Rechecked affected call sites and added explicit mutation contract versioning, a production Undo record test and browser tests for partial restore retry and rejection of the old operation. Mock V8: 28/28 passed. No remote CI or real Windows tests in this pass.
