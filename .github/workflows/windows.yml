@@ -23,11 +23,11 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 45
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.ref }}
+          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
       - name: Install Rust toolchain components
         shell: pwsh
@@ -36,23 +36,11 @@ jobs:
           rustup default stable-x86_64-pc-windows-msvc
           rustup component add rustfmt clippy
           rustup target add x86_64-pc-windows-msvc
-      - name: Verify source revision and normalize Rust formatting
+      - name: Verify immutable source revision
         shell: pwsh
         run: |
           if ((git rev-parse HEAD).Trim() -ne "${{ github.event.pull_request.head.sha }}") { throw "PR revision changed; refusing stale build" }
           if (!(Test-Path Cargo.lock)) { throw "Tracked Cargo.lock required" }
-          cargo fmt --all
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git add Cargo.lock crates
-          git diff --cached --quiet
-          if ($LASTEXITCODE -eq 1) {
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git commit -m "Normalize Rust formatting [skip ci]"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            git push origin HEAD:refs/heads/fix/v0.1.2-audit
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } elseif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Validate source and execute tests
         shell: pwsh
         run: |

@@ -1725,10 +1725,16 @@ pub fn capture_invocation(source: &str) -> UiInvocation {
     }
 }
 pub fn resolve_ui_invocation(seed: UiInvocation) -> Option<InvocationContext> {
-    if seed.expired() {
+    resolve_ui_invocation_with(seed, UiInvocation::expired)
+}
+fn resolve_ui_invocation_with(
+    mut seed: UiInvocation,
+    mut expired: impl FnMut(&UiInvocation) -> bool,
+) -> Option<InvocationContext> {
+    if expired(&seed) {
         return None;
     }
-    let foreground = seed.foreground.filter(valid);
+    let foreground = seed.foreground.take().filter(valid);
     let foreground_display = foreground
         .as_ref()
         .and_then(|id| display_of(id.handle as Hwnd));
@@ -1737,7 +1743,7 @@ pub fn resolve_ui_invocation(seed: UiInvocation) -> Option<InvocationContext> {
     } else {
         monitor_info(seed.cursor_monitor)
     };
-    if seed.expired() {
+    if expired(&seed) {
         return None;
     }
     Some(InvocationContext {
@@ -2108,16 +2114,39 @@ mod generation_bound_tests {
         assert!(map.len() <= 2);
         assert_ne!(generation_entry(&mut map, 1, &sequence, 2), old);
     }
-    #[test]
-    fn stale_invocation_is_rejected_even_during_context_resolution() {
-        let seed = UiInvocation {
-            cursor: [0, 0],
+    fn invocation_seed(captured: std::time::Instant) -> UiInvocation {
+        UiInvocation {
+            cursor: [12, 34],
             cursor_monitor: 0,
             foreground: None,
-            timestamp_ms: 0,
+            timestamp_ms: 42,
             source: "ui".into(),
-            captured: std::time::Instant::now() - Duration::from_secs(6),
-        };
+            captured,
+        }
+    }
+    #[test]
+    fn stale_invocation_is_rejected_before_resolution() {
+        let seed = invocation_seed(std::time::Instant::now() - Duration::from_secs(6));
         assert!(resolve_ui_invocation(seed).is_none());
+    }
+    #[test]
+    fn invocation_expiring_during_resolution_is_rejected() {
+        let seed = invocation_seed(std::time::Instant::now());
+        let mut checks = 0;
+        let result = resolve_ui_invocation_with(seed, |_| {
+            checks += 1;
+            checks == 2
+        });
+        assert!(result.is_none());
+        assert_eq!(checks, 2);
+    }
+    #[test]
+    fn fresh_invocation_preserves_context() {
+        let seed = invocation_seed(std::time::Instant::now());
+        let result = resolve_ui_invocation_with(seed, |_| false).unwrap();
+        assert_eq!(result.cursor, [12, 34]);
+        assert_eq!(result.timestamp_ms, 42);
+        assert_eq!(result.source, "ui");
+        assert!(result.foreground.is_none());
     }
 }
