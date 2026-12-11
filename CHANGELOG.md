@@ -7,6 +7,7 @@
 - Verify smart positioning after mutation, bound workflow preparation, guard action deletion across all output dependencies, prune proven stale Chrome descriptors by handle, report unobservable shell command completion as partial, and reject stale display rebinding choices.
 - Verify actual autostart registry state, restore the exact prior Run value on failure, report mismatch in Settings and allow retry without editing the saved configuration.
 - Own runtime worker and IPC client lifetimes, wake idle queues on shutdown, join before releasing hotkeys/clipboard and instance ownership, and fail nonzero on uninterruptible shutdown.
+- Resolve stable monitor names from active CCD topology rather than a GDI enumeration guess; refuse clone/missing/duplicate identities and check topology around display enumeration.
 - This is an incomplete audit candidate; see docs/AUDIT-2026-12-12.md. No new Windows CI or physical acceptance claimed.
 
 # DeskImpulse v0.1.11
