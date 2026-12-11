@@ -1,4 +1,4 @@
-//! Chrome native messaging and local loopback transport with token and live process-context checks.
+//! Chrome native messaging over authenticated local Windows named pipes.
 use anyhow::{anyhow, bail, ensure, Result};
 use desk_impulse_core::{engine::Control, *};
 use serde::{Deserialize, Serialize};
@@ -6,13 +6,17 @@ use serde_json::{json, Value};
 use std::{
     fs,
     io::{self, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
     os::windows::{fs::{MetadataExt, OpenOptionsExt}, io::AsRawHandle},
     path::PathBuf,
     sync::mpsc,
     time::{Duration, Instant},
 };
+use desk_impulse::pipe;
+#[cfg(test)]
+use std::net::TcpListener;
+use std::net::TcpStream;
 const MAX: usize = 1024 * 1024;
+const PIPE_PROTOCOL: u8 = 2;
 #[link(name = "bcrypt")]
 extern "system" {
     fn BCryptGenRandom(alg: isize, buf: *mut u8, len: u32, flags: u32) -> i32;
@@ -43,19 +47,26 @@ fn safe_id(s: &str) -> bool {
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Endpoint {
-    pub port: u16,
+    #[serde(default)]
+    protocol: u8,
+    #[serde(default, skip_serializing_if = "legacy_port_absent")]
+    port: u16,
     pub token: String,
     pub profile: String,
     pub pid: u32,
     pub started: u64,
 }
+fn legacy_port_absent(port: &u16) -> bool {
+    *port == 0
+}
 impl Endpoint {
-    pub fn new(port: u16, profile: String) -> Result<Self> {
+    pub fn new(profile: String) -> Result<Self> {
         let pid = std::process::id();
         let started = crate::win::process_started(pid)
             .ok_or_else(|| anyhow!("Current process identity unavailable"))?;
         Ok(Self {
-            port,
+            protocol: PIPE_PROTOCOL,
+            port: 0,
             token: token()?,
             profile,
             pid,
@@ -64,7 +75,8 @@ impl Endpoint {
     }
     fn valid_descriptor(&self) -> bool {
         self.pid != 0
-            && self.port != 0
+            && ((self.protocol == PIPE_PROTOCOL && self.port == 0)
+                || (self.protocol == 0 && self.port != 0))
             && self.started != 0
             && safe_id(&self.profile)
             && self.token.len() == 64
@@ -75,7 +87,12 @@ impl Endpoint {
         Ok(crate::win::live_process_birth(self.pid)? == Some(self.started))
     }
     fn live(&self) -> bool {
-        self.checked_live().unwrap_or(false)
+        self.protocol == PIPE_PROTOCOL && self.checked_live().unwrap_or(false)
+    }
+    fn require_pipe(&self) -> Result<()> {
+        ensure!(self.protocol == PIPE_PROTOCOL && self.valid_descriptor(),
+            "Legacy local endpoint; restart DeskImpulse and Chrome companion");
+        Ok(())
     }
 }
 pub fn publish_endpoint(path: &std::path::Path, endpoint: &Endpoint) -> Result<()> {
@@ -117,6 +134,7 @@ fn descriptor_from_file(file: &fs::File) -> Result<Endpoint> {
 pub fn read_endpoint(path: &std::path::Path) -> Result<Endpoint> {
     let endpoint = read_descriptor(path)?;
     ensure!(endpoint.checked_live()?, "Endpoint is stale");
+    endpoint.require_pipe()?;
     Ok(endpoint)
 }
 fn endpoints() -> Result<Vec<Endpoint>> {
@@ -140,16 +158,18 @@ fn endpoints_in(root: &std::path::Path) -> Result<Vec<Endpoint>> {
             Err(error) => return Err(error),
         };
         if endpoint.checked_live()? {
+            endpoint.require_pipe()?;
             ensure!(list.len() < 128, "Too many live browser endpoints");
             list.push(endpoint);
         } else if let Some(live) = prune_stale_descriptor(&path)? {
+            live.require_pipe()?;
             ensure!(list.len() < 128, "Too many live browser endpoints");
             list.push(live);
         }
     }
-    list.sort_by(|a, b| (&a.profile, a.port).cmp(&(&b.profile, b.port)));
+    list.sort_by(|a, b| (&a.profile, &a.token).cmp(&(&b.profile, &b.token)));
     list.dedup_by(|a, b| {
-        a.port == b.port
+        a.protocol == b.protocol
             && a.pid == b.pid
             && a.started == b.started
             && a.token == b.token
@@ -209,18 +229,11 @@ fn send_inner(
     }
     let timeout = deadline.saturating_duration_since(Instant::now());
     ensure!(!timeout.is_zero(), "Bridge deadline expired");
-    let addr = SocketAddr::from(([127, 0, 0, 1], e.port));
-    let mut socket = TcpStream::connect_timeout(
-        &addr,
-        timeout.min(Duration::from_millis(if control.is_some() {
-            500
-        } else {
-            2000
-        })),
-    )?;
-    crate::security::verify_local_peer(&socket, Some((e.pid, e.started)))?;
-    socket.set_read_timeout(Some(timeout))?;
-    socket.set_write_timeout(Some(timeout))?;
+    e.require_pipe()?;
+    let connect_deadline = Instant::now()
+        + timeout.min(Duration::from_millis(if control.is_some() { 500 } else { 2000 }));
+    let mut socket = pipe::connect(&e.token, connect_deadline)?;
+    crate::security::verify_pipe_server(&socket, (e.pid, e.started))?;
     let request = json!({"token":e.token,"body":body});
     write_socket_frame(&mut socket, &request, deadline, control)?;
     let reply = read_socket_frame(&mut socket, deadline, control, MAX)?;
@@ -228,6 +241,7 @@ fn send_inner(
         reply["token"].as_str() == Some(e.token.as_str()),
         "Invalid bridge authentication"
     );
+    write_socket_frame(&mut socket, &json!({"ack": e.token}), deadline, control)?;
     ensure!(
         reply["ok"].as_bool() == Some(true),
         "Browser rejected action: {}",
@@ -352,8 +366,8 @@ fn action_from_endpoints(
             })
             .collect();
         candidates.sort_by(|(ea, a), (eb, b)| {
-            (&a.profile, &a.session, a.window, a.tab, ea.port)
-                .cmp(&(&b.profile, &b.session, b.window, b.tab, eb.port))
+            (&a.profile, &a.session, a.window, a.tab, &ea.token)
+                .cmp(&(&b.profile, &b.session, b.window, b.tab, &eb.token))
         });
         if selected.is_some() {
             ensure!(
@@ -385,7 +399,7 @@ fn action_from_endpoints(
             scanned
                 .profiles
                 .iter()
-                .any(|(live, _)| live.port == e.port && live.token == e.token)
+                .any(|(live, _)| live.token == e.token && live.pid == e.pid && live.started == e.started)
         });
     }
     for e in es {
@@ -716,8 +730,6 @@ pub fn native_host(origin: &str) -> Result<()> {
         "Unrecognized native messaging origin"
     );
     let (tx, rx) = mpsc::sync_channel::<Value>(8);
-    let wake_port = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0));
-    let wake = wake_port.clone();
     let disconnected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reader_closed = disconnected.clone();
     std::thread::Builder::new()
@@ -732,13 +744,6 @@ pub fn native_host(origin: &str) -> Result<()> {
             }
             reader_closed.store(true, std::sync::atomic::Ordering::Release);
             drop(tx);
-            let port = wake.load(std::sync::atomic::Ordering::Acquire);
-            if port != 0 {
-                let _ = TcpStream::connect_timeout(
-                    &SocketAddr::from(([127, 0, 0, 1], port)),
-                    Duration::from_millis(100),
-                );
-            }
         })?;
     let hello = rx.recv_timeout(Duration::from_secs(10))?;
     let profile = hello["profile"]
@@ -749,16 +754,12 @@ pub fn native_host(origin: &str) -> Result<()> {
         hello["op"] == "hello" && safe_id(&profile),
         "Invalid browser handshake"
     );
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    wake_port.store(
-        listener.local_addr()?.port(),
-        std::sync::atomic::Ordering::Release,
-    );
+    let endpoint = Endpoint::new(profile.clone())?;
+    let mut listener = pipe::Listener::bind(&endpoint.token, crate::security::local_pipe_acl()?)?;
     ensure!(
         !disconnected.load(std::sync::atomic::Ordering::Acquire),
         "Browser disconnected during handshake"
     );
-    let endpoint = Endpoint::new(listener.local_addr()?.port(), profile.clone())?;
     let path = dir()?.join(format!("{profile}-{}-{}.json", endpoint.pid, endpoint.started));
     publish_endpoint(&path, &endpoint)?;
     struct Cleanup(PathBuf);
@@ -798,14 +799,15 @@ pub fn native_host(origin: &str) -> Result<()> {
             Err(mpsc::TryRecvError::Disconnected) => break,
             Ok(_) => bail!("Unsolicited browser response"),
         }
-        let (mut socket, _) = listener.accept()?;
+        let Some(mut socket) = listener.try_accept()? else {
+            std::thread::sleep(Duration::from_millis(25));
+            continue;
+        };
         match rx.try_recv() {
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => break,
             Ok(_) => bail!("Unsolicited browser response"),
         }
-        socket.set_read_timeout(Some(Duration::from_secs(2)))?;
-        socket.set_write_timeout(Some(Duration::from_secs(2)))?;
         let req = match read_socket_frame(
             &mut socket,
             Instant::now() + Duration::from_secs(2),
@@ -819,7 +821,7 @@ pub fn native_host(origin: &str) -> Result<()> {
             break;
         }
         if req["token"].as_str() != Some(endpoint.token.as_str())
-            || crate::security::verify_local_peer(&socket, None).is_err()
+            || crate::security::verify_pipe_client(&socket).is_err()
         {
             continue;
         }
@@ -868,12 +870,7 @@ pub fn native_host(origin: &str) -> Result<()> {
             Ok(remaining) => remaining,
             Err(_) => {
                 let reply = json!({"token":endpoint.token,"ok":false,"error":"Browser request deadline invalid or expired"});
-                let _ = write_socket_frame(
-                    &mut socket,
-                    &reply,
-                    Instant::now() + Duration::from_secs(2),
-                    None,
-                );
+                let _ = reply_and_ack(&mut socket, &reply, &endpoint.token);
                 continue;
             }
         };
@@ -890,12 +887,7 @@ pub fn native_host(origin: &str) -> Result<()> {
             ),
         };
         let reply = json!({"token":endpoint.token,"ok":response["ok"],"result":response["result"],"error":response["error"]});
-        let _ = write_socket_frame(
-            &mut socket,
-            &reply,
-            Instant::now() + Duration::from_secs(2),
-            None,
-        );
+        let _ = reply_and_ack(&mut socket, &reply, &endpoint.token);
         if failed {
             break;
         }
@@ -941,8 +933,39 @@ mod protocol_tests {
     }
 }
 
+pub(crate) trait FrameStream: Read + Write {
+    fn frame_read_timeout(&mut self, timeout: Duration) -> io::Result<()>;
+    fn frame_write_timeout(&mut self, timeout: Duration) -> io::Result<()>;
+}
+impl FrameStream for TcpStream {
+    fn frame_read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.set_read_timeout(Some(timeout))
+    }
+    fn frame_write_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.set_write_timeout(Some(timeout))
+    }
+}
+impl FrameStream for pipe::Stream {
+    fn frame_read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.set_read_timeout(timeout);
+        Ok(())
+    }
+    fn frame_write_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.set_write_timeout(timeout);
+        Ok(())
+    }
+}
+
+pub(crate) fn reply_and_ack(socket: &mut pipe::Stream, reply: &Value, token: &str) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    write_socket_frame(socket, reply, deadline, None)?;
+    let ack = read_socket_frame(socket, deadline, None, 256)?;
+    ensure!(ack["ack"].as_str() == Some(token), "Local response not acknowledged");
+    Ok(())
+}
+
 pub(crate) fn read_socket_frame(
-    socket: &mut TcpStream,
+    socket: &mut impl FrameStream,
     deadline: Instant,
     control: Option<&Control<'_>>,
     limit: usize,
@@ -955,11 +978,11 @@ pub(crate) fn read_socket_frame(
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         ensure!(!remaining.is_zero(), "IPC read deadline expired");
-        socket.set_read_timeout(Some(if control.is_some() {
+        socket.frame_read_timeout(if control.is_some() {
             remaining.min(Duration::from_millis(100))
         } else {
             remaining
-        }))?;
+        })?;
         match socket.read(&mut chunk) {
             Ok(0) => bail!("IPC frame ended before newline"),
             Ok(n) => {
@@ -1036,7 +1059,7 @@ mod deadline_tests {
 }
 
 pub(crate) fn write_socket_frame(
-    socket: &mut TcpStream,
+    socket: &mut impl FrameStream,
     value: &Value,
     deadline: Instant,
     control: Option<&Control<'_>>,
@@ -1050,11 +1073,11 @@ pub(crate) fn write_socket_frame(
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         ensure!(!remaining.is_zero(), "IPC write deadline expired");
-        socket.set_write_timeout(Some(if control.is_some() {
+        socket.frame_write_timeout(if control.is_some() {
             remaining.min(Duration::from_millis(100))
         } else {
             remaining
-        }))?;
+        })?;
         match socket.write(&bytes[offset..]) {
             Ok(0) => bail!("IPC peer closed"),
             Ok(n) => offset += n,
@@ -1110,10 +1133,10 @@ mod endpoint_tests {
     fn descriptor_scan_rejects_malformed_entries_but_ignores_proven_stale_identity() {
         let root = std::env::temp_dir().join(format!("deskimpulse-scan-{}", token().unwrap()));
         fs::create_dir_all(&root).unwrap();
-        let mut stale = Endpoint::new(12345, "stale".into()).unwrap();
+        let mut stale = Endpoint::new("stale".into()).unwrap();
         stale.started = stale.started.wrapping_add(1);
         publish_endpoint(&root.join("stale.json"), &stale).unwrap();
-        let live = Endpoint::new(12346, "live".into()).unwrap();
+        let live = Endpoint::new("live".into()).unwrap();
         publish_endpoint(&root.join("live.json"), &live).unwrap();
         let found = endpoints_in(&root).unwrap();
         assert_eq!(found.len(), 1);
@@ -1131,7 +1154,7 @@ mod endpoint_tests {
     }
     #[test]
     fn endpoint_identity_rejects_stale_birth_and_invalid_tokens() {
-        let mut endpoint = Endpoint::new(12345, "test".into()).unwrap();
+        let mut endpoint = Endpoint::new("test".into()).unwrap();
         assert!(endpoint.live());
         endpoint.started = endpoint.started.wrapping_add(1);
         assert!(!endpoint.live());
@@ -1186,12 +1209,11 @@ mod inventory_decision_tests {
         ok: bool,
         result: Value,
     ) -> (Endpoint, std::thread::JoinHandle<()>) {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let endpoint =
-            Endpoint::new(listener.local_addr().unwrap().port(), profile.to_owned()).unwrap();
+        let endpoint = Endpoint::new(profile.to_owned()).unwrap();
+        let mut listener = pipe::Listener::bind(&endpoint.token, crate::security::local_pipe_acl().unwrap()).unwrap();
         let token = endpoint.token.clone();
         let handle = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
+            let mut socket = listener.accept(Instant::now() + Duration::from_secs(3)).unwrap();
             let req = read_socket_frame(
                 &mut socket,
                 Instant::now() + Duration::from_secs(2),
@@ -1201,11 +1223,11 @@ mod inventory_decision_tests {
             .unwrap();
             assert_eq!(req["token"], token);
             assert_eq!(req["body"]["op"], "list");
-            write_socket_frame(
+            crate::security::verify_pipe_client(&socket).unwrap();
+            reply_and_ack(
                 &mut socket,
                 &json!({"token":token,"ok":ok,"result":result,"error":"Unavailable"}),
-                Instant::now() + Duration::from_secs(2),
-                None,
+                &token,
             )
             .unwrap();
         });
@@ -1232,11 +1254,11 @@ mod inventory_decision_tests {
         assert_eq!(
             layout_endpoint_from(std::slice::from_ref(&endpoint), &tab, &c)
                 .unwrap()
-                .port,
-            endpoint.port
+                .token,
+            endpoint.token
         );
         worker.join().unwrap();
-        let other = Endpoint::new(2222, "layout".into()).unwrap();
+        let other = Endpoint::new("layout".into()).unwrap();
         assert!(layout_endpoint_from(&[endpoint, other], &tab, &c).is_err());
         let stale = TabId {
             session: "stale".into(),
@@ -1314,8 +1336,8 @@ mod inventory_decision_tests {
     }
     #[test]
     fn explicit_duplicate_profile_is_rejected_before_network_mutation() {
-        let a = Endpoint::new(1111, "duplicate".into()).unwrap();
-        let b = Endpoint::new(2222, "duplicate".into()).unwrap();
+        let a = Endpoint::new("duplicate".into()).unwrap();
+        let b = Endpoint::new("duplicate".into()).unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let c = Control {
             cancelled: &cancel,
@@ -1420,10 +1442,10 @@ mod endpoint_publication_tests {
         let root = std::env::temp_dir().join(format!("deskimpulse-endpoint-{}", token().unwrap()));
         fs::create_dir_all(&root).unwrap();
         let path = root.join("endpoint.json");
-        let a = Endpoint::new(1111, "test".into()).unwrap();
-        let b = Endpoint::new(2222, "test".into()).unwrap();
+        let a = Endpoint::new("test".into()).unwrap();
+        let b = Endpoint::new("test".into()).unwrap();
         publish_endpoint(&path, &a).unwrap();
-        assert_eq!(read_endpoint(&path).unwrap().port, 1111);
+        assert_eq!(read_endpoint(&path).unwrap().token, a.token);
         publish_endpoint(&path, &b).unwrap();
         assert_eq!(read_endpoint(&path).unwrap().token, b.token);
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);

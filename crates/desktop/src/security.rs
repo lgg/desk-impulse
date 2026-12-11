@@ -22,6 +22,7 @@ const TCP_ESTABLISHED: u32 = 5;
 extern "system" {
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
     fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
+    fn GetCurrentThread() -> Handle;
 }
 
 #[link(name = "advapi32")]
@@ -35,6 +36,9 @@ extern "system" {
         needed: *mut u32,
     ) -> i32;
     fn IsTokenRestricted(token: Handle) -> i32;
+    fn ImpersonateNamedPipeClient(pipe: Handle) -> i32;
+    fn OpenThreadToken(thread: Handle, access: u32, as_self: i32, token: *mut Handle) -> i32;
+    fn RevertToSelf() -> i32;
 }
 
 #[link(name = "iphlpapi")]
@@ -53,6 +57,7 @@ extern "system" {
 struct Context {
     user: Vec<u8>,
     session: u32,
+    authentication: u64,
     integrity: u32,
     elevated: bool,
     restricted: bool,
@@ -136,18 +141,34 @@ fn context(process: &Owned) -> Result<Context> {
     let ok = unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut handle) };
     ensure!(ok != 0 && handle != 0, "Process token unavailable");
     let token = Owned(handle);
-    let integrity = token_sid(token.0, TOKEN_INTEGRITY_LEVEL)?;
+    token_context(token.0)
+}
+
+fn authentication_id(token: Handle) -> Result<u64> {
+    // TOKEN_STATISTICS starts with TokenId and AuthenticationId, both LUIDs.
+    let mut stats = [0u64; 8];
+    let mut needed = 0;
+    let ok = unsafe {
+        GetTokenInformation(token, 10, stats.as_mut_ptr().cast(), 64, &mut needed)
+    };
+    ensure!(ok != 0 && (16..=64).contains(&needed), "Token logon identity unavailable");
+    Ok(stats[1])
+}
+
+fn token_context(token: Handle) -> Result<Context> {
+    let integrity = token_sid(token, TOKEN_INTEGRITY_LEVEL)?;
     ensure!(
         integrity.len() == 12 && integrity[..8] == [1, 1, 0, 0, 0, 0, 0, 16],
         "Invalid mandatory integrity SID"
     );
     Ok(Context {
-        user: token_sid(token.0, TOKEN_USER)?,
-        session: token_field(token.0, TOKEN_SESSION_ID)?,
+        user: token_sid(token, TOKEN_USER)?,
+        session: token_field(token, TOKEN_SESSION_ID)?,
+        authentication: authentication_id(token)?,
         integrity: u32::from_le_bytes(integrity[8..12].try_into()?),
-        elevated: token_field(token.0, TOKEN_ELEVATION)? != 0,
-        restricted: unsafe { IsTokenRestricted(token.0) != 0 },
-        app_container: token_field(token.0, TOKEN_IS_APP_CONTAINER)? != 0,
+        elevated: token_field(token, TOKEN_ELEVATION)? != 0,
+        restricted: unsafe { IsTokenRestricted(token) != 0 },
+        app_container: token_field(token, TOKEN_IS_APP_CONTAINER)? != 0,
     })
 }
 
@@ -262,7 +283,71 @@ pub fn verify_terminal_peer(socket: &TcpStream, elevated: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn verify_local_peer(socket: &TcpStream, expected: Option<(u32, u64)>) -> Result<()> {
+pub fn local_pipe_acl() -> Result<String> {
+    let own = context(&open_process(std::process::id())?)?;
+    let sid = &own.user;
+    let authority = sid[2..8].iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b));
+    let mut text = format!("S-1-{authority}");
+    for part in sid[8..].chunks_exact(4) {
+        text.push_str(&format!("-{}", u32::from_le_bytes(part.try_into()?)));
+    }
+    // Only the current account has access. The OS also rejects remote clients;
+    // effective token, logon session and integrity are checked after reading.
+    Ok(format!("D:P(A;;GA;;;{text})"))
+}
+
+fn effective_pipe_context(pipe: &desk_impulse::pipe::Stream) -> Result<Context> {
+    ensure!(pipe.is_server(), "Only a server can inspect the client token");
+    // Impersonation must follow a successful read from this exact pipe.
+    // The client requested identification-level SQOS.
+    ensure!(unsafe { ImpersonateNamedPipeClient(pipe.handle()) } != 0,
+        "Cannot identify local pipe client");
+    let mut handle = 0;
+    let opened = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut handle) };
+    // Never return to application logic under a client token.
+    if unsafe { RevertToSelf() } == 0 {
+        std::process::abort();
+    }
+    ensure!(opened != 0 && handle != 0, "Client effective token unavailable");
+    let token = Owned(handle);
+    ensure!((1..=3).contains(&token_field(token.0, 9)?), "Anonymous pipe client");
+    token_context(token.0)
+}
+
+pub fn verify_pipe_client(pipe: &desk_impulse::pipe::Stream) -> Result<()> {
+    let pid = pipe.peer_pid()?;
+    let own = context(&open_process(std::process::id())?)?;
+    let peer = open_process(pid)?;
+    let primary = context(&peer)?;
+    let effective = effective_pipe_context(pipe)?;
+    ensure!(
+        authorized_context(&own, &primary)
+            && authorized_context(&primary, &effective)
+            && pipe.peer_pid()? == pid
+            && process_live(&peer),
+        "Local pipe client security context mismatch"
+    );
+    Ok(())
+}
+
+pub fn verify_pipe_server(pipe: &desk_impulse::pipe::Stream, expected: (u32, u64)) -> Result<()> {
+    ensure!(!pipe.is_server(), "Expected client pipe handle");
+    let pid = pipe.peer_pid()?;
+    let peer = open_process(pid)?;
+    let own = context(&open_process(std::process::id())?)?;
+    ensure!(
+        pid == expected.0
+            && win::process_birth(peer.0) == Some(expected.1)
+            && authorized_context(&own, &context(&peer)?)
+            && pipe.peer_pid()? == pid
+            && process_live(&peer),
+        "Local pipe server identity mismatch"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+fn verify_local_peer(socket: &TcpStream, expected: Option<(u32, u64)>) -> Result<()> {
     let pid = tcp_owner(socket)?;
     let own = open_process(std::process::id())?;
     let peer = open_process(pid)?;
@@ -290,6 +375,7 @@ mod tests {
         Context {
             user: vec![1, 2, 3],
             session: 7,
+            authentication: 42,
             integrity: MEDIUM_INTEGRITY,
             elevated: false,
             restricted: false,
@@ -306,6 +392,9 @@ mod tests {
         assert!(!authorized_context(&own, &peer));
         peer = medium();
         peer.session += 1;
+        assert!(!authorized_context(&own, &peer));
+        peer = medium();
+        peer.authentication += 1;
         assert!(!authorized_context(&own, &peer));
         peer = medium();
         peer.integrity = 0x1000;
@@ -373,5 +462,31 @@ mod tests {
             assert!(verify_local_peer(&server, Some((pid, birth))).is_err());
         }
         assert!(verify_local_peer(&server, Some((pid, birth.wrapping_add(1)))).is_err());
+    }
+}
+
+#[cfg(test)]
+mod pipe_identity_tests {
+    use super::*;
+    use desk_impulse::pipe;
+    use std::{io::{Read, Write}, time::{Duration, Instant}};
+
+    #[test]
+    fn actual_pipe_effective_token_and_server_birth_are_verified() {
+        let nonce = crate::bridge::token().unwrap();
+        let mut listener = pipe::Listener::bind(&nonce, local_pipe_acl().unwrap()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut client = pipe::connect(&nonce, deadline).unwrap();
+        let mut server = listener.accept(deadline).unwrap();
+        let pid = std::process::id();
+        let birth = win::process_started(pid).unwrap();
+        assert!(verify_pipe_server(&client, (pid, birth)).is_ok());
+        assert!(verify_pipe_server(&client, (pid, birth.wrapping_add(1))).is_err());
+        client.write_all(b"x").unwrap();
+        let mut byte = [0];
+        server.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"x");
+        assert!(verify_pipe_client(&server).is_ok());
+        assert!(verify_pipe_client(&client).is_err());
     }
 }

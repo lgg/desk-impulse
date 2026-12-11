@@ -9,7 +9,6 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
     fs,
-    net::TcpListener,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -1128,8 +1127,8 @@ fn local_server(
     events: EventBus,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(PathBuf, bridge::Endpoint, JoinHandle<()>)> {
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    let endpoint = bridge::Endpoint::new(listener.local_addr()?.port(), "desktop".into())?;
+    let endpoint = bridge::Endpoint::new("desktop".into())?;
+    let mut listener = desk_impulse::pipe::Listener::bind(&endpoint.token, crate::security::local_pipe_acl()?)?;
     let path = endpoint_path()?;
     let published = endpoint.clone();
     let handle = std::thread::Builder::new()
@@ -1138,7 +1137,7 @@ fn local_server(
             let clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let mut workers = Vec::<JoinHandle<()>>::new();
-            for socket in listener.incoming() {
+            while !shutdown.load(Ordering::Acquire) {
                 let mut index = 0;
                 while index < workers.len() {
                     if workers[index].is_finished() {
@@ -1152,9 +1151,16 @@ fn local_server(
                 if shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                let Ok(mut socket) = socket else {
-                    let _ = events.send(Event::Status("Local IPC listener stopped".into()));
-                    break;
+                let mut socket = match listener.try_accept() {
+                    Ok(Some(socket)) => socket,
+                    Ok(None) => {
+                        std::thread::sleep(Duration::from_millis(25));
+                        continue;
+                    }
+                    Err(_) => {
+                        let _ = events.send(Event::Status("Local IPC listener stopped".into()));
+                        break;
+                    }
                 };
                 if clients.fetch_add(1, Ordering::AcqRel) >= 8 {
                     clients.fetch_sub(1, Ordering::AcqRel);
@@ -1182,8 +1188,6 @@ fn local_server(
                             }
                         }
                         let _slot = ClientSlot(clients);
-                        let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
-                        let _ = socket.set_write_timeout(Some(Duration::from_secs(2)));
                         let Ok(req) = bridge::read_socket_frame(
                             &mut socket,
                             Instant::now() + Duration::from_secs(2),
@@ -1194,7 +1198,7 @@ fn local_server(
                         };
                         if closing.load(Ordering::Acquire)
                             || req["token"].as_str() != Some(endpoint.token.as_str())
-                            || crate::security::verify_local_peer(&socket, None).is_err()
+                            || crate::security::verify_pipe_client(&socket).is_err()
                         {
                             return;
                         }
@@ -1260,12 +1264,7 @@ fn local_server(
                                 json!({"token":endpoint.token,"ok":false,"error":e.to_string()})
                             }
                         };
-                        let _ = bridge::write_socket_frame(
-                            &mut socket,
-                            &reply,
-                            Instant::now() + Duration::from_secs(2),
-                            None,
-                        );
+                        let _ = bridge::reply_and_ack(&mut socket, &reply, &endpoint.token);
                     });
                 match worker {
                     Ok(handle) => workers.push(handle),
@@ -1309,7 +1308,7 @@ struct RuntimeTasks {
     actions: SyncSender<QueuedAction>,
     theme: Option<win::ThemeStop>,
     hot: Option<Arc<HotService>>,
-    endpoint: Option<(PathBuf, u16)>,
+    endpoint: Option<PathBuf>,
     workers: Vec<JoinHandle<()>>,
     finished: bool,
 }
@@ -1335,12 +1334,6 @@ impl RuntimeTasks {
         });
         self.events.close();
         drop(self.theme.take());
-        if let Some((_, port)) = &self.endpoint {
-            let _ = std::net::TcpStream::connect_timeout(
-                &std::net::SocketAddr::from(([127, 0, 0, 1], *port)),
-                Duration::from_millis(100),
-            );
-        }
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut result = Ok(());
         for handle in self.workers.drain(..) {
@@ -1351,7 +1344,7 @@ impl RuntimeTasks {
         // Keep the clipboard-owner message loop alive until all action and
         // settings workers have stopped.
         drop(self.hot.take());
-        if let Some((path, _)) = self.endpoint.take() {
+        if let Some(path) = self.endpoint.take() {
             if let Err(e) = fs::remove_file(path) {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     result = Err(e.into());
@@ -1503,7 +1496,7 @@ pub fn main() -> Result<()> {
         event_tx.clone(),
         shutdown.clone(),
     )?;
-    tasks.endpoint = Some((endpoint.clone(), descriptor.port));
+    tasks.endpoint = Some(endpoint.clone());
     tasks.workers.push(listener);
     bridge::publish_endpoint(&endpoint, &descriptor)?;
     let worker_path = path.clone();
