@@ -149,21 +149,22 @@ function mappedDisplay(displays,browserDisplays,id) {
 async function normalLayoutWindow(m) {
   await exactTab(m);
   const w=await chrome.windows.get(m.window);
-  await exactTab(m);
+  const t=await exactTab(m);
   checkDeadline(m);
   if (w.id!==m.window || w.state!=="normal" || (w.type&&w.type!=="normal")) throw Error("Layout requires exact normal browser window");
-  return activeBounds(w);
+  return {tab:asTab(t),bounds:activeBounds(w)};
 }
 async function layoutOperation(m) {
   const p=m.layout;
   if (!p || !Array.isArray(p.displays)) throw Error("Missing layout displays");
   const browserDisplays=await chrome.system.display.getInfo();
-  const current=await normalLayoutWindow(m);
+  const observed=await normalLayoutWindow(m);
+  const current=observed.bounds;
   if (m.op==="layout_snapshot") {
     const browser=unique(browserDisplays.filter(d=>inside(current,rect(d.workArea))),"Browser window not contained in a unique work area");
     const native=unique(p.displays.filter(d=>matchesDisplay(d,browser)),"Layout display mapping not unique");
     const mapped=mappedDisplay(p.displays,browserDisplays,native.id);
-    return {tab:asTab(await exactTab(m)),bounds:current,display:mapped.native.id,work:mapped.work};
+    return {tab:observed.tab,bounds:current,display:mapped.native.id,work:mapped.work};
   }
   if (!sameRect(current,p.expected)) throw Error("Browser window geometry changed before layout");
   const {native,work}=mappedDisplay(p.displays,browserDisplays,p.target);
@@ -180,12 +181,15 @@ async function layoutOperation(m) {
       h:work.y+Math.round((p.cell.y+p.cell.h-native.work.y)/scale)-y};
   }
   if (!inside(desired,work)) throw Error("Mapped layout cell outside target work area");
-  if (!sameRect(await normalLayoutWindow(m),current)) throw Error("Browser window geometry changed before layout");
+  const refreshed=mappedDisplay(p.displays,await chrome.system.display.getInfo(),p.target);
+  if (!sameRect(refreshed.work,work)) throw Error("Layout display changed before mutation");
+  if (!sameRect((await normalLayoutWindow(m)).bounds,current)) throw Error("Browser window geometry changed before layout");
   checkDeadline(m);
   await chrome.windows.update(m.window,{left:desired.x,top:desired.y,width:desired.w,height:desired.h});
+  const confirmed=mappedDisplay(p.displays,await chrome.system.display.getInfo(),p.target);
   const actual=await normalLayoutWindow(m);
-  if (!sameRect(actual,desired)) throw Error("Browser rejected layout cell");
-  return {tab:asTab(await exactTab(m)),bounds:actual,display:native.id,work};
+  if (!sameRect(confirmed.work,work)||!sameRect(actual.bounds,desired)) throw Error("Browser rejected layout cell");
+  return {tab:actual.tab,bounds:actual.bounds,display:native.id,work};
 }
 async function execute(m) {
   checkDeadline(m);

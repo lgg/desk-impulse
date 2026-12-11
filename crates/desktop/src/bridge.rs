@@ -405,12 +405,14 @@ pub struct BrowserLayoutSnapshot {
     pub work: desk_impulse_core::geometry::Rect,
 }
 pub fn layout_endpoint(tab: &TabId, c: &Control<'_>) -> Result<Endpoint> {
-    let endpoints = endpoints()?;
+    layout_endpoint_from(&endpoints()?, tab, c)
+}
+fn layout_endpoint_from(endpoints: &[Endpoint], tab: &TabId, c: &Control<'_>) -> Result<Endpoint> {
     ensure!(
         endpoints.iter().filter(|e| e.profile == tab.profile).count() == 1,
         "Browser layout profile is missing or ambiguous"
     );
-    let scan = inventory(&endpoints, Some(&tab.profile), c)?;
+    let scan = inventory(endpoints, Some(&tab.profile), c)?;
     ensure!(scan.complete, "Browser layout inventory incomplete");
     let mut found = scan.profiles.iter().flat_map(|(e, tabs)| {
         tabs.iter().filter_map(move |t| {
@@ -422,7 +424,9 @@ pub fn layout_endpoint(tab: &TabId, c: &Control<'_>) -> Result<Endpoint> {
             .then_some(e)
         })
     });
-    let endpoint = found.next().ok_or_else(|| anyhow!("Browser layout tab changed"))?;
+    let endpoint = found
+        .next()
+        .ok_or_else(|| anyhow!("Browser layout tab changed"))?;
     ensure!(found.next().is_none(), "Browser layout tab is ambiguous");
     Ok(endpoint.clone())
 }
@@ -1118,6 +1122,41 @@ mod inventory_decision_tests {
             .unwrap();
         });
         (endpoint, handle)
+    }
+    #[test]
+    fn layout_endpoint_checks_exact_session_and_refuses_duplicate_profiles() {
+        let tab = TabId {
+            profile: "layout".into(),
+            session: "session".into(),
+            tab: 1,
+            window: 2,
+            url: "https://example.com/".into(),
+            window_bounds: None,
+            focused: false,
+            created_window: true,
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let c = Control {
+            cancelled: &cancel,
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+        let (endpoint, worker) = profile_server_result("layout", true, json!([tab]));
+        assert_eq!(
+            layout_endpoint_from(std::slice::from_ref(&endpoint), &tab, &c)
+                .unwrap()
+                .port,
+            endpoint.port
+        );
+        worker.join().unwrap();
+        let other = Endpoint::new(2222, "layout".into()).unwrap();
+        assert!(layout_endpoint_from(&[endpoint, other], &tab, &c).is_err());
+        let stale = TabId {
+            session: "stale".into(),
+            ..tab.clone()
+        };
+        let (endpoint, worker) = profile_server_result("layout", true, json!([tab]));
+        assert!(layout_endpoint_from(&[endpoint], &stale, &c).is_err());
+        worker.join().unwrap();
     }
     #[test]
     fn pinned_tab_rejects_duplicate_exact_identity_across_live_endpoints() {

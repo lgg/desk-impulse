@@ -19,11 +19,12 @@ struct BrowserUndo {
 }
 enum PreparedLayout {
     Native(Window),
-    Browser {
-        tab: TabId,
-        endpoint: bridge::Endpoint,
-        original: bridge::BrowserLayoutSnapshot,
-    },
+    Browser(Box<PreparedBrowserLayout>),
+}
+struct PreparedBrowserLayout {
+    tab: TabId,
+    endpoint: bridge::Endpoint,
+    original: bridge::BrowserLayoutSnapshot,
 }
 fn interrupted(c: &Control<'_>) -> Result<()> {
     c.check().map_err(|s| anyhow!("{s:?}"))
@@ -264,6 +265,11 @@ fn correlate(
     }
     bail!("No unambiguous new window from launched process")
 }
+fn same_display_topology(expected: &[Display], actual: &[Display]) -> bool {
+    expected.len() == actual.len()
+        && expected.iter().all(|d| actual.iter().filter(|other| *other == d).count() == 1)
+        && actual.iter().all(|d| expected.iter().filter(|other| *other == d).count() == 1)
+}
 fn workflow_layout_targets(
     selection: &WindowSelection,
     outputs: &BTreeMap<String, Output>,
@@ -374,37 +380,59 @@ impl Windows {
                     }
                 }
                 LayoutWindow::Browser(tab) => {
-                    if !needle.is_empty() {
-                        ensure!(
-                            "chrome.exe".contains(&needle),
-                            "Browser output does not match executable filter"
-                        );
+                    if !needle.is_empty() && !"chrome.exe".contains(&needle) {
+                        continue;
                     }
                     let endpoint = bridge::layout_endpoint(&tab, c)?;
                     let original = bridge::layout_snapshot(&endpoint, &tab, &displays, c)?;
-                    prepared.push(PreparedLayout::Browser {
+                    prepared.push(PreparedLayout::Browser(Box::new(PreparedBrowserLayout {
                         tab,
                         endpoint,
                         original,
-                    });
+                    })));
                 }
             }
         }
         prepared.truncate(selection.count);
         ensure!(
-            win::displays().iter().any(|d| d == display),
-            "Layout target display changed during preparation"
+            displays.iter().any(|d| d == display)
+                && same_display_topology(&displays, &win::displays()),
+            "Layout displays changed during preparation"
         );
         let count = prepared.len();
         let cells = geometry::cells(display.work, layout, count, spacing.0, spacing.1)?;
+        if prepared
+            .iter()
+            .all(|window| matches!(window, PreparedLayout::Native(_)))
+        {
+            let moves = prepared
+                .into_iter()
+                .zip(cells)
+                .filter_map(|(window, cell)| match window {
+                    PreparedLayout::Native(w) => Some((w, cell)),
+                    PreparedLayout::Browser(_) => None,
+                })
+                .collect();
+            let mut outcome = self.apply(moves, false, c);
+            if count < selection.count && outcome.status == Status::Success {
+                outcome.status = Status::Partial;
+            }
+            return Ok(outcome);
+        }
         let mut native_undo = Vec::new();
         let mut browser_undo = Vec::new();
         let mut verified = Vec::new();
         let mut failed = 0;
+        let mut attempted = false;
         for (window, cell) in prepared.into_iter().zip(cells) {
             if c.check().is_err() {
                 break;
             }
+            if !same_display_topology(&displays, &win::displays()) {
+                failed += 1;
+                break;
+            }
+            attempted = true;
             match window {
                 PreparedLayout::Native(w) => {
                     if win::place(&w.id, cell, c).is_ok() {
@@ -416,11 +444,12 @@ impl Windows {
                         native_undo.push(w);
                     }
                 }
-                PreparedLayout::Browser {
-                    tab,
-                    endpoint,
-                    original,
-                } => {
+                PreparedLayout::Browser(browser) => {
+                    let PreparedBrowserLayout {
+                        tab,
+                        endpoint,
+                        original,
+                    } = *browser;
                     let result = bridge::layout_set(
                         &endpoint,
                         &tab,
@@ -447,7 +476,7 @@ impl Windows {
                 }
             }
         }
-        if !native_undo.is_empty() || !browser_undo.is_empty() {
+        if attempted {
             self.undo = native_undo;
             self.browser_undo = browser_undo;
         }
@@ -1029,6 +1058,32 @@ mod mixed_workflow_tests {
         let custom = vec!["-w".into(), "last".into()];
         assert_eq!(terminal_launch_args("wt.exe", &custom), custom);
         assert!(terminal_launch_args("notepad.exe", &[]).is_empty());
+    }
+    #[test]
+    fn layout_topology_rejects_changed_geometry_and_duplicate_displays() {
+        let a = Display {
+            id: "a".into(),
+            dpi: 96,
+            ..Default::default()
+        };
+        let b = Display {
+            id: "b".into(),
+            dpi: 144,
+            ..Default::default()
+        };
+        assert!(same_display_topology(
+            &[a.clone(), b.clone()],
+            &[b.clone(), a.clone()]
+        ));
+        assert!(!same_display_topology(
+            &[a.clone(), b.clone()],
+            &[a.clone(), a.clone()]
+        ));
+        let changed = Display {
+            dpi: 120,
+            ..b.clone()
+        };
+        assert!(!same_display_topology(&[a.clone(), b], &[a, changed]));
     }
     #[test]
     fn mixed_workflow_outputs_keep_order_and_deduplicate_browser_window_identity() {
