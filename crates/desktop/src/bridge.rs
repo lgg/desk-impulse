@@ -397,6 +397,82 @@ pub fn place(e: &Endpoint, tab: &TabId, p: BrowserPlacement<'_>, c: &Control<'_>
     );
     Ok(result)
 }
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct BrowserLayoutSnapshot {
+    pub bounds: desk_impulse_core::geometry::Rect,
+    pub display: String,
+    pub work: desk_impulse_core::geometry::Rect,
+}
+pub fn layout_endpoint(tab: &TabId, c: &Control<'_>) -> Result<Endpoint> {
+    let endpoints = endpoints()?;
+    ensure!(
+        endpoints.iter().filter(|e| e.profile == tab.profile).count() == 1,
+        "Browser layout profile is missing or ambiguous"
+    );
+    let scan = inventory(&endpoints, Some(&tab.profile), c)?;
+    ensure!(scan.complete, "Browser layout inventory incomplete");
+    let mut found = scan.profiles.iter().flat_map(|(e, tabs)| {
+        tabs.iter().filter_map(move |t| {
+            (t.profile == tab.profile
+                && t.session == tab.session
+                && t.window == tab.window
+                && t.tab == tab.tab
+                && exact_url(&t.url, &tab.url))
+            .then_some(e)
+        })
+    });
+    let endpoint = found.next().ok_or_else(|| anyhow!("Browser layout tab changed"))?;
+    ensure!(found.next().is_none(), "Browser layout tab is ambiguous");
+    Ok(endpoint.clone())
+}
+fn layout_request(
+    endpoint: &Endpoint,
+    tab: &TabId,
+    op: &str,
+    layout: Value,
+    c: &Control<'_>,
+) -> Result<BrowserLayoutSnapshot> {
+    let snapshot: BrowserLayoutSnapshot = serde_json::from_value(send_control(
+        endpoint,
+        json!({"op":op,"tab":tab.tab,"window":tab.window,"url":tab.url,"session":tab.session,"layout":layout}),
+        c,
+    )?)?;
+    ensure!(
+        snapshot.bounds.valid() && snapshot.work.valid() && !snapshot.display.is_empty(),
+        "Invalid browser layout geometry"
+    );
+    Ok(snapshot)
+}
+pub fn layout_snapshot(
+    endpoint: &Endpoint,
+    tab: &TabId,
+    displays: &[Display],
+    c: &Control<'_>,
+) -> Result<BrowserLayoutSnapshot> {
+    layout_request(endpoint, tab, "layout_snapshot", json!({"displays":displays}), c)
+}
+#[derive(Serialize)]
+pub struct BrowserLayoutMutation<'a> {
+    pub displays: &'a [Display],
+    pub target: &'a str,
+    pub expected: desk_impulse_core::geometry::Rect,
+    pub cell: Option<desk_impulse_core::geometry::Rect>,
+    pub restore: Option<&'a BrowserLayoutSnapshot>,
+}
+pub fn layout_set(
+    endpoint: &Endpoint,
+    tab: &TabId,
+    mutation: BrowserLayoutMutation<'_>,
+    c: &Control<'_>,
+) -> Result<BrowserLayoutSnapshot> {
+    layout_request(
+        endpoint,
+        tab,
+        "layout_set",
+        serde_json::to_value(mutation)?,
+        c,
+    )
+}
 fn request_deadline(body: &Value, now: u64) -> Result<Duration> {
     let expires = body["expires_at_ms"]
         .as_u64()
@@ -664,11 +740,11 @@ pub fn native_host(origin: &str) -> Result<()> {
         let op = body["op"].as_str().unwrap_or_default();
         if !matches!(
             op,
-            "ping" | "list" | "focus" | "new_tab" | "new_window" | "replace" | "place"
+            "ping" | "list" | "focus" | "new_tab" | "new_window" | "replace" | "place" | "layout_snapshot" | "layout_set"
         ) {
             continue;
         }
-        if matches!(op, "focus" | "new_tab" | "new_window" | "replace" | "place")
+        if matches!(op, "focus" | "new_tab" | "new_window" | "replace" | "place" | "layout_snapshot" | "layout_set")
             && !body["url"].as_str().is_some_and(valid_web_url)
         {
             continue;
