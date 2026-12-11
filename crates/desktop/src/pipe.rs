@@ -160,7 +160,12 @@ impl Listener {
     pub fn try_accept(&mut self) -> Result<Option<Stream>> {
         // SAFETY: pending is a live server handle in nonblocking mode.
         let connected = unsafe { ConnectNamedPipe(self.pending.0, std::ptr::null_mut()) };
-        if connected == 0 {
+        if connected != 0 {
+            // In PIPE_NOWAIT mode a nonzero result means the disconnected
+            // instance is listening, not that a client has connected.
+            return Ok(None);
+        }
+        {
             let error = io::Error::last_os_error();
             match error.raw_os_error() {
                 Some(PIPE_CONNECTED) => {}
@@ -251,7 +256,7 @@ pub fn connect(nonce: &str, deadline: Instant) -> Result<Stream> {
                 0,
                 std::ptr::null_mut(),
                 3,
-                0x0011_0000,
+                0x0015_0000,
                 0,
             )
         };

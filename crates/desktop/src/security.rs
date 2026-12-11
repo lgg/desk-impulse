@@ -1,10 +1,7 @@
 //! Local transport checks based on the live Windows TCP owner and process token.
 use crate::win::{self, Handle, Owned};
 use anyhow::{anyhow, ensure, Result};
-use std::{
-    ffi::c_void,
-    net::{SocketAddr, TcpStream},
-};
+use std::ffi::c_void;
 
 const TOKEN_QUERY: u32 = 8;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
@@ -16,7 +13,6 @@ const TOKEN_INTEGRITY_LEVEL: u32 = 25;
 const TOKEN_IS_APP_CONTAINER: u32 = 29;
 const MEDIUM_INTEGRITY: u32 = 0x2000;
 const INSUFFICIENT_BUFFER: u32 = 122;
-const TCP_ESTABLISHED: u32 = 5;
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -39,18 +35,6 @@ extern "system" {
     fn ImpersonateNamedPipeClient(pipe: Handle) -> i32;
     fn OpenThreadToken(thread: Handle, access: u32, as_self: i32, token: *mut Handle) -> i32;
     fn RevertToSelf() -> i32;
-}
-
-#[link(name = "iphlpapi")]
-extern "system" {
-    fn GetExtendedTcpTable(
-        table: *mut c_void,
-        size: *mut u32,
-        order: i32,
-        family: u32,
-        class: u32,
-        reserved: u32,
-    ) -> u32;
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -190,66 +174,6 @@ pub fn same_user_session(pid: u32, birth: u64) -> Result<bool> {
         && process_live(&peer))
 }
 
-fn owner_from_rows(rows: &[u32], local: SocketAddr, remote: SocketAddr) -> Result<u32> {
-    let (SocketAddr::V4(local), SocketAddr::V4(remote)) = (local, remote) else {
-        return Err(anyhow!("Non-IPv4 local transport"));
-    };
-    ensure!(
-        local.ip().is_loopback() && remote.ip().is_loopback(),
-        "Non-loopback transport"
-    );
-    let local_address = u32::from_ne_bytes(local.ip().octets());
-    let remote_address = u32::from_ne_bytes(remote.ip().octets());
-    let mut matches = rows.chunks_exact(6).filter(|row| {
-        row[0] == TCP_ESTABLISHED
-            && row[1] == remote_address
-            && u16::from_be(row[2] as u16) == remote.port()
-            && row[3] == local_address
-            && u16::from_be(row[4] as u16) == local.port()
-            && row[5] != 0
-    });
-    let owner = matches
-        .next()
-        .ok_or_else(|| anyhow!("TCP peer owner unavailable"))?[5];
-    ensure!(matches.next().is_none(), "Ambiguous TCP peer owner");
-    Ok(owner)
-}
-
-fn tcp_owner(socket: &TcpStream) -> Result<u32> {
-    let local = socket.local_addr()?;
-    let remote = socket.peer_addr()?;
-    let mut needed = 0u32;
-    // AF_INET=2, TCP_TABLE_OWNER_PID_ALL=5. The table contains one DWORD count
-    // followed by six DWORDs per IPv4 owner row.
-    // SAFETY: size query has a null buffer and a valid size pointer.
-    let status = unsafe {
-        GetExtendedTcpTable(std::ptr::null_mut(), &mut needed, 0, 2, 5, 0)
-    };
-    ensure!(status == INSUFFICIENT_BUFFER, "TCP owner table unavailable");
-    for _ in 0..3 {
-        ensure!((4..=8 * 1024 * 1024).contains(&needed), "Invalid TCP table size");
-        let mut buffer = vec![0u32; (needed as usize).div_ceil(4)];
-        let mut capacity = (buffer.len() * 4) as u32;
-        // SAFETY: the DWORD-aligned buffer is writable for capacity bytes.
-        let status = unsafe {
-            GetExtendedTcpTable(buffer.as_mut_ptr().cast(), &mut capacity, 0, 2, 5, 0)
-        };
-        if status == INSUFFICIENT_BUFFER {
-            needed = capacity;
-            continue;
-        }
-        ensure!(status == 0, "TCP owner lookup failed");
-        let count = buffer[0] as usize;
-        let end = count
-            .checked_mul(6)
-            .and_then(|n| n.checked_add(1))
-            .ok_or_else(|| anyhow!("Invalid TCP owner row count"))?;
-        ensure!(end <= buffer.len(), "Truncated TCP owner table");
-        return owner_from_rows(&buffer[1..end], local, remote);
-    }
-    Err(anyhow!("TCP owner table changed repeatedly"))
-}
-
 fn authorized_probe_context(own: &Context, peer: &Context, elevated: bool) -> bool {
     normal_runtime(own)
         && same_account(own, peer)
@@ -263,21 +187,24 @@ fn authorized_probe_context(own: &Context, peer: &Context, elevated: bool) -> bo
         }
 }
 
-pub fn verify_terminal_peer(socket: &TcpStream, elevated: bool) -> Result<()> {
-    let pid = tcp_owner(socket)?;
+pub fn verify_terminal_peer(socket: &desk_impulse::pipe::Stream, elevated: bool) -> Result<()> {
+    let pid = socket.peer_pid()?;
     let own = open_process(std::process::id())?;
     let peer = open_process(pid)?;
     let expected = std::env::current_exe()?.with_file_name(crate::terminal_protocol::PROBE_NAME);
     let image = win::process_image(peer.0)
         .ok_or_else(|| anyhow!("Terminal helper image unavailable"))?;
+    let primary = context(&peer)?;
+    let effective = effective_pipe_context(socket)?;
     ensure!(
         std::fs::canonicalize(image)? == std::fs::canonicalize(expected)?
             && process_live(&peer)
-            && authorized_probe_context(&context(&own)?, &context(&peer)?, elevated),
+            && authorized_probe_context(&context(&own)?, &primary, elevated)
+            && authorized_context(&primary, &effective),
         "Terminal helper identity or privilege mismatch"
     );
     ensure!(
-        tcp_owner(socket)? == pid && process_live(&peer),
+        socket.peer_pid()? == pid && process_live(&peer),
         "Terminal helper connection owner changed"
     );
     Ok(())
@@ -347,29 +274,8 @@ pub fn verify_pipe_server(pipe: &desk_impulse::pipe::Stream, expected: (u32, u64
 }
 
 #[cfg(test)]
-fn verify_local_peer(socket: &TcpStream, expected: Option<(u32, u64)>) -> Result<()> {
-    let pid = tcp_owner(socket)?;
-    let own = open_process(std::process::id())?;
-    let peer = open_process(pid)?;
-    let birth = win::process_birth(peer.0)
-        .ok_or_else(|| anyhow!("TCP peer process birth unavailable"))?;
-    ensure!(
-        expected.is_none_or(|identity| identity == (pid, birth))
-            && process_live(&peer)
-            && authorized_context(&context(&own)?, &context(&peer)?),
-        "Local transport security context mismatch"
-    );
-    ensure!(
-        tcp_owner(socket)? == pid && process_live(&peer),
-        "Local transport owner changed"
-    );
-    Ok(())
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
 
     fn medium() -> Context {
         Context {
@@ -430,39 +336,7 @@ mod tests {
         assert!(!authorized_probe_context(&own, &peer, true));
     }
 
-    #[test]
-    fn tcp_owner_requires_exact_reversed_tuple_and_unique_established_row() {
-        let local = "127.0.0.1:1234".parse().unwrap();
-        let remote = "127.0.0.1:4321".parse().unwrap();
-        let ip = u32::from_ne_bytes([127, 0, 0, 1]);
-        let row = [5, ip, u32::from(4321u16.to_be()), ip, u32::from(1234u16.to_be()), 42];
-        assert_eq!(owner_from_rows(&row, local, remote).unwrap(), 42);
-        assert!(owner_from_rows(&row, remote, local).is_err());
-        assert!(owner_from_rows(&[row, row].concat(), local, remote).is_err());
-        let mut closed = row;
-        closed[0] = 8;
-        assert!(owner_from_rows(&closed, local, remote).is_err());
-    }
 
-    #[test]
-    fn live_loopback_lookup_observes_actual_process_in_both_directions() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (server, _) = listener.accept().unwrap();
-        let pid = std::process::id();
-        assert_eq!(tcp_owner(&client).unwrap(), pid);
-        assert_eq!(tcp_owner(&server).unwrap(), pid);
-        let birth = win::process_started(pid).unwrap();
-        assert!(same_user_session(pid, birth).unwrap());
-        assert!(!same_user_session(pid, birth.wrapping_add(1)).unwrap());
-        let own = context(&open_process(pid).unwrap()).unwrap();
-        if authorized_context(&own, &own) {
-            assert!(verify_local_peer(&server, Some((pid, birth))).is_ok());
-        } else {
-            assert!(verify_local_peer(&server, Some((pid, birth))).is_err());
-        }
-        assert!(verify_local_peer(&server, Some((pid, birth.wrapping_add(1)))).is_err());
-    }
 }
 
 #[cfg(test)]
@@ -488,5 +362,7 @@ mod pipe_identity_tests {
         assert_eq!(byte, *b"x");
         assert!(verify_pipe_client(&server).is_ok());
         assert!(verify_pipe_client(&client).is_err());
+        assert!(same_user_session(pid, birth).unwrap());
+        assert!(!same_user_session(pid, birth.wrapping_add(1)).unwrap());
     }
 }
