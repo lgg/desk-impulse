@@ -942,7 +942,7 @@ impl Desktop {
             .with_tooltip("DeskImpulse")
             .with_icon(icon)
             .build()?;
-        let client_system_dark=client.system_dark;
+        let client_system_dark = client.system_dark;
         let draft = client.initial.clone();
         let paused = client.paused;
         let shown = client.visible.load(Ordering::Acquire);
@@ -1053,11 +1053,15 @@ impl Desktop {
     }
     fn events(&mut self, ctx: &egui::Context) {
         for index in 0..32 {
-            let Ok(event)=self.client.events.try_recv() else { break };
-            if index==31 {ctx.request_repaint();}
+            let Ok(event) = self.client.events.try_recv() else {
+                break;
+            };
+            if index == 31 {
+                ctx.request_repaint();
+            }
             match event {
-                Event::Show => {},
-                Event::SystemTheme(dark)=>self.system_dark=dark,
+                Event::Show => {}
+                Event::SystemTheme(dark) => self.system_dark = dark,
                 Event::Applied(s) => {
                     if self.pending.as_ref() == Some(&self.draft) {
                         self.draft = s.clone();
@@ -1185,7 +1189,10 @@ impl Desktop {
         let mut delete = false;
         let mut run = false;
         text_field(ui, "Action name", &mut self.draft.actions[index].name);
-        let mut edited = std::mem::replace(&mut self.draft.actions[index].action, Action::Workflow { steps: Vec::new() });
+        let mut edited = std::mem::replace(
+            &mut self.draft.actions[index].action,
+            Action::Workflow { steps: Vec::new() },
+        );
         ui.horizontal_wrapped(|ui| {
             duplicate = ui.button(t("Duplicate")).clicked();
             delete = ui.button(t("Delete")).clicked();
@@ -1631,9 +1638,11 @@ impl eframe::App for Desktop {
             }
             self.shown = visible;
         }
-        if !visible || self.quit { return; }
+        if !visible || self.quit {
+            return;
+        }
         self.theme(ctx);
-        let dirty=self.dirty();
+        let dirty = self.dirty();
         let wide = ctx.input(|i| i.screen_rect().width()) > 750.0;
         let names = ["Actions", "Snippets", "Displays", "Settings", "Diagnostics"];
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
@@ -1712,7 +1721,6 @@ impl eframe::App for Desktop {
                 });
         });
         self.recorder(ctx);
-
     }
 }
 pub fn run(client: Client) -> anyhow::Result<()> {

@@ -73,7 +73,7 @@ fn endpoints() -> Result<Vec<Endpoint>> {
 #[cfg(test)]
 fn read_line(r: impl Read) -> Result<Value> {
     let mut b = Vec::new();
-    use std::io::{BufRead,BufReader};
+    use std::io::{BufRead, BufReader};
     BufReader::new(r)
         .take((MAX + 1) as u64)
         .read_until(b'\n', &mut b)?;
@@ -84,11 +84,16 @@ fn read_line(r: impl Read) -> Result<Value> {
     Ok(serde_json::from_slice(&b)?)
 }
 pub fn send(e: &Endpoint, body: Value, timeout: Duration) -> Result<Value> {
-    send_inner(e,body,Instant::now()+timeout,None)
+    send_inner(e, body, Instant::now() + timeout, None)
 }
-fn send_inner(e:&Endpoint,body:Value,deadline:Instant,control:Option<&Control<'_>>)->Result<Value>{
-    let timeout=deadline.saturating_duration_since(Instant::now());
-    ensure!(!timeout.is_zero(),"Bridge deadline expired");
+fn send_inner(
+    e: &Endpoint,
+    body: Value,
+    deadline: Instant,
+    control: Option<&Control<'_>>,
+) -> Result<Value> {
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    ensure!(!timeout.is_zero(), "Bridge deadline expired");
     let addr = SocketAddr::from(([127, 0, 0, 1], e.port));
     let mut socket = TcpStream::connect_timeout(&addr, timeout.min(Duration::from_secs(2)))?;
     socket.set_read_timeout(Some(timeout))?;
@@ -96,7 +101,7 @@ fn send_inner(e:&Endpoint,body:Value,deadline:Instant,control:Option<&Control<'_
     let request = json!({"token":e.token,"body":body});
     serde_json::to_writer(&mut socket, &request)?;
     socket.write_all(b"\n")?;
-    let reply = read_socket_frame(&mut socket,deadline,control,MAX)?;
+    let reply = read_socket_frame(&mut socket, deadline, control, MAX)?;
     ensure!(
         reply["token"].as_str() == Some(e.token.as_str()),
         "Invalid bridge authentication"
@@ -115,7 +120,7 @@ fn send_control(e: &Endpoint, body: Value, c: &Control<'_>) -> Result<Value> {
         .saturating_duration_since(Instant::now())
         .min(Duration::from_secs(12));
     ensure!(!remaining.is_zero(), "Bridge deadline expired");
-    let result = send_inner(e,body,Instant::now()+remaining,Some(c));
+    let result = send_inner(e, body, Instant::now() + remaining, Some(c));
     c.check().map_err(|s| anyhow!("{s:?}"))?;
     result
 }
@@ -373,7 +378,12 @@ pub fn native_host(origin: &str) -> Result<()> {
         }
         socket.set_read_timeout(Some(Duration::from_secs(2)))?;
         socket.set_write_timeout(Some(Duration::from_secs(2)))?;
-        let req = match read_socket_frame(&mut socket,Instant::now()+Duration::from_secs(2),None,MAX) {
+        let req = match read_socket_frame(
+            &mut socket,
+            Instant::now() + Duration::from_secs(2),
+            None,
+            MAX,
+        ) {
             Ok(v) => v,
             Err(_) => continue,
         };
@@ -435,30 +445,87 @@ mod protocol_tests {
     }
 }
 
-pub(crate) fn read_socket_frame(socket:&mut TcpStream,deadline:Instant,control:Option<&Control<'_>>,limit:usize)->Result<Value>{
-    let mut bytes=Vec::new();let mut chunk=[0u8;4096];
-    loop{
-        if let Some(c)=control{c.check().map_err(|s|anyhow!("{s:?}"))?;}
-        let remaining=deadline.saturating_duration_since(Instant::now());ensure!(!remaining.is_zero(),"IPC read deadline expired");
-        socket.set_read_timeout(Some(if control.is_some(){remaining.min(Duration::from_millis(100))}else{remaining}))?;
-        match socket.read(&mut chunk){
-            Ok(0)=>bail!("IPC frame ended before newline"),
-            Ok(n)=>{let end=chunk[..n].iter().position(|b|*b==b'\n');let len=end.map_or(n,|i|i+1);ensure!(bytes.len()+len<=limit,"IPC frame too large");bytes.extend_from_slice(&chunk[..len]);if end.is_some(){return Ok(serde_json::from_slice(&bytes)?)}},
-            Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut|io::ErrorKind::Interrupted)=>continue,
-            Err(e)=>return Err(e.into())
+pub(crate) fn read_socket_frame(
+    socket: &mut TcpStream,
+    deadline: Instant,
+    control: Option<&Control<'_>>,
+    limit: usize,
+) -> Result<Value> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(c) = control {
+            c.check().map_err(|s| anyhow!("{s:?}"))?;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "IPC read deadline expired");
+        socket.set_read_timeout(Some(if control.is_some() {
+            remaining.min(Duration::from_millis(100))
+        } else {
+            remaining
+        }))?;
+        match socket.read(&mut chunk) {
+            Ok(0) => bail!("IPC frame ended before newline"),
+            Ok(n) => {
+                let end = chunk[..n].iter().position(|b| *b == b'\n');
+                let len = end.map_or(n, |i| i + 1);
+                ensure!(bytes.len() + len <= limit, "IPC frame too large");
+                bytes.extend_from_slice(&chunk[..len]);
+                if end.is_some() {
+                    return Ok(serde_json::from_slice(&bytes)?);
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue
+            }
+            Err(e) => return Err(e.into()),
         }
     }
 }
-#[cfg(test)]mod deadline_tests{
+#[cfg(test)]
+mod deadline_tests {
     use super::*;
-    #[test]fn slow_peer_cannot_extend_absolute_deadline(){
-        let listener=TcpListener::bind(("127.0.0.1",0)).unwrap();let address=listener.local_addr().unwrap();
-        let writer=std::thread::spawn(move||{let(mut s,_)=listener.accept().unwrap();for _ in 0..20{if s.write_all(b" ").is_err(){break}std::thread::sleep(Duration::from_millis(20));}});
-        let mut client=TcpStream::connect(address).unwrap();let start=Instant::now();assert!(read_socket_frame(&mut client,start+Duration::from_millis(100),None,1024).is_err());assert!(start.elapsed()<Duration::from_secs(2));drop(client);writer.join().unwrap();
+    #[test]
+    fn slow_peer_cannot_extend_absolute_deadline() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let writer = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            for _ in 0..20 {
+                if s.write_all(b" ").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        let start = Instant::now();
+        assert!(
+            read_socket_frame(&mut client, start + Duration::from_millis(100), None, 1024).is_err()
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+        drop(client);
+        writer.join().unwrap();
     }
-    #[test]fn cancelled_peer_read_returns_without_full_network_timeout(){
-        let listener=TcpListener::bind(("127.0.0.1",0)).unwrap();let mut client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();let(_peer,_)=listener.accept().unwrap();
-        let stop=std::sync::atomic::AtomicBool::new(true);let now=Instant::now();let c=Control{cancelled:&stop,deadline:now+Duration::from_secs(10)};
-        assert!(read_socket_frame(&mut client,c.deadline,Some(&c),1024).is_err());assert!(now.elapsed()<Duration::from_secs(1));
+    #[test]
+    fn cancelled_peer_read_returns_without_full_network_timeout() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        let now = Instant::now();
+        let c = Control {
+            cancelled: &stop,
+            deadline: now + Duration::from_secs(10),
+        };
+        assert!(read_socket_frame(&mut client, c.deadline, Some(&c), 1024).is_err());
+        assert!(now.elapsed() < Duration::from_secs(1));
     }
 }

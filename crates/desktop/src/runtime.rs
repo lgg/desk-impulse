@@ -193,10 +193,7 @@ fn start_hotkeys(jobs: SyncSender<Job>, events: Sender<Event>) -> Result<HotServ
                         r.id == msg.wparam as i32 && !win::RECORDING.load(Ordering::Acquire)
                     }) {
                         let ctx = win::capture_invocation("hotkey");
-                        if jobs
-                            .try_send(Job::RunUi(r.action.clone(), ctx))
-                            .is_err()
-                        {
+                        if jobs.try_send(Job::RunUi(r.action.clone(), ctx)).is_err() {
                             let _ = events.send(Event::Status("Action queue is full".into()));
                         }
                     }
@@ -336,7 +333,16 @@ fn worker(
 ) {
     let mut platform = Windows::default();
     while let Ok(job) = rx.recv() {
-        let job=match job{Job::RunUi(id,seed)=>{if seed.expired(){continue_run_rejected(None,&events,&id,"Queued shortcut expired");continue;}Job::Run(id,win::resolve_ui_invocation(seed),None)},other=>other};
+        let job = match job {
+            Job::RunUi(id, seed) => {
+                if seed.expired() {
+                    continue_run_rejected(None, &events, &id, "Queued shortcut expired");
+                    continue;
+                }
+                Job::Run(id, win::resolve_ui_invocation(seed), None)
+            }
+            other => other,
+        };
         let settings_job = matches!(&job, Job::Apply(_) | Job::Import(_));
         let result: Result<()> = (|| {
             match job {
@@ -409,14 +415,28 @@ fn worker(
                     bridge::unregister()?;
                     let _ = events.send(Event::Status("Native host unregistered".into()));
                 }
-                Job::RunUi(..)=>bail!("UI invocation was not normalized"),
+                Job::RunUi(..) => bail!("UI invocation was not normalized"),
                 Job::Run(id, ctx, response) => {
-                    if (ctx.source=="cli" && win::invocation_expired(&ctx)) || (paused && ctx.source == "hotkey") {
-                        continue_run_rejected(response, &events, &id,if paused&&ctx.source=="hotkey"{"Shortcut paused"}else{"Queued CLI request expired"});
+                    if (ctx.source == "cli" && win::invocation_expired(&ctx))
+                        || (paused && ctx.source == "hotkey")
+                    {
+                        continue_run_rejected(
+                            response,
+                            &events,
+                            &id,
+                            if paused && ctx.source == "hotkey" {
+                                "Shortcut paused"
+                            } else {
+                                "Queued CLI request expired"
+                            },
+                        );
                         return Ok(());
                     }
                     cancel.store(false, Ordering::Release);
-                    let s = settings.read().map_err(|_| anyhow!("Settings lock unavailable"))?.clone();
+                    let s = settings
+                        .read()
+                        .map_err(|_| anyhow!("Settings lock unavailable"))?
+                        .clone();
                     let out = engine::run(&mut platform, &s, &id, &ctx, &cancel);
                     if let Some(tx) = response {
                         let _ = tx.send(out.clone());
@@ -516,7 +536,14 @@ fn local_server(
                 let _slot = ClientSlot(clients);
                 let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
                 let _ = socket.set_write_timeout(Some(Duration::from_secs(2)));
-                let Ok(req)=bridge::read_socket_frame(&mut socket,Instant::now()+Duration::from_secs(2),None,65536) else {return;};
+                let Ok(req) = bridge::read_socket_frame(
+                    &mut socket,
+                    Instant::now() + Duration::from_secs(2),
+                    None,
+                    65536,
+                ) else {
+                    return;
+                };
                 if req["token"].as_str() != Some(endpoint.token.as_str()) {
                     return;
                 }
@@ -628,9 +655,19 @@ pub fn main() -> Result<()> {
     );
     let (job_tx, job_rx) = mpsc::sync_channel(16);
     let (event_tx, event_rx) = mpsc::channel();
-    let system_dark=win::system_dark();
-    let theme_events=event_tx.clone();
-    std::thread::Builder::new().name("theme-notification".into()).spawn(move||{if let Err(e)=win::watch_system_theme(|dark|theme_events.send(Event::SystemTheme(dark)).is_ok()){let _=theme_events.send(Event::Status(format!("System theme notification unavailable: {e}")));}})?;
+    let system_dark = win::system_dark();
+    let theme_events = event_tx.clone();
+    std::thread::Builder::new()
+        .name("theme-notification".into())
+        .spawn(move || {
+            if let Err(e) =
+                win::watch_system_theme(|dark| theme_events.send(Event::SystemTheme(dark)).is_ok())
+            {
+                let _ = theme_events.send(Event::Status(format!(
+                    "System theme notification unavailable: {e}"
+                )));
+            }
+        })?;
     let hot = start_hotkeys(job_tx.clone(), event_tx.clone())?;
     let paused = match hot.set(initial.triggers.clone()) {
         Ok(()) => false,
@@ -677,7 +714,12 @@ pub fn main() -> Result<()> {
     result
 }
 
-fn continue_run_rejected(response: Option<Sender<Outcome>>, events: &Sender<Event>, id: &str, reason:&str) {
+fn continue_run_rejected(
+    response: Option<Sender<Outcome>>,
+    events: &Sender<Event>,
+    id: &str,
+    reason: &str,
+) {
     let out = Outcome::new(Status::Cancelled, reason);
     if let Some(tx) = response {
         let _ = tx.send(out.clone());

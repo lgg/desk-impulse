@@ -319,7 +319,15 @@ impl Windows {
                 loop {
                     if let Err(status) = c.check() {
                         if let Launched::Child(child) = &mut p {
-                            if child.kill().is_ok() { let until=std::time::Instant::now()+Duration::from_millis(250); while std::time::Instant::now()<until {match child.try_wait(){Ok(None)=>std::thread::sleep(Duration::from_millis(10)),_=>break}} }
+                            if child.kill().is_ok() {
+                                let until = std::time::Instant::now() + Duration::from_millis(250);
+                                while std::time::Instant::now() < until {
+                                    match child.try_wait() {
+                                        Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                                        _ => break,
+                                    }
+                                }
+                            }
                         }
                         return Ok(Outcome::new(
                             status,
