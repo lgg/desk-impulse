@@ -7,7 +7,7 @@ use desk_impulse_core::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap,VecDeque},
+    collections::{HashMap, VecDeque},
     fs,
     net::TcpListener,
     path::{Path, PathBuf},
@@ -66,46 +66,77 @@ fn revision_valid(current: u64, queued: u64) -> bool {
     current == queued && current % 2 == 0
 }
 
-const MAX_OUTCOMES:usize=100;
+const MAX_OUTCOMES: usize = 100;
 #[derive(Default)]
-struct EventState{
-    queue:VecDeque<Event>,
-    wake:Option<Arc<dyn Fn()+Send+Sync>>,
-    closed:bool,
+struct EventState {
+    queue: VecDeque<Event>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    closed: bool,
 }
-#[derive(Clone,Default)]
+#[derive(Clone, Default)]
 pub struct EventBus(Arc<Mutex<EventState>>);
 impl EventBus {
     // All non-history events are latest-value state notifications. Never accumulate
     // unbounded copies of inventories/settings while the UI is hidden or busy.
-    pub fn send(&self,event:Event)->std::result::Result<(),()>{
-        let (wake,removed)={
-            let mut s=self.0.lock().unwrap_or_else(|e|e.into_inner());
-            if s.closed{return Err(())}
-            let empty=s.queue.is_empty();
-            let index=if matches!(&event,Event::Outcome(..)){
-                if s.queue.iter().filter(|e|matches!(e,Event::Outcome(..))).count()>=MAX_OUTCOMES{s.queue.iter().position(|e|matches!(e,Event::Outcome(..)))}else{None}
-            }else{
-                s.queue.iter().position(|e|std::mem::discriminant(e)==std::mem::discriminant(&event))
+    pub fn send(&self, event: Event) -> std::result::Result<(), ()> {
+        let (wake, removed) = {
+            let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if s.closed {
+                return Err(());
+            }
+            let empty = s.queue.is_empty();
+            let index = if matches!(&event, Event::Outcome(..)) {
+                if s.queue
+                    .iter()
+                    .filter(|e| matches!(e, Event::Outcome(..)))
+                    .count()
+                    >= MAX_OUTCOMES
+                {
+                    s.queue.iter().position(|e| matches!(e, Event::Outcome(..)))
+                } else {
+                    None
+                }
+            } else {
+                s.queue
+                    .iter()
+                    .position(|e| std::mem::discriminant(e) == std::mem::discriminant(&event))
             };
-            let removed=index.and_then(|i|s.queue.remove(i));
+            let removed = index.and_then(|i| s.queue.remove(i));
             s.queue.push_back(event);
-            (if empty{s.wake.clone()}else{None},removed)
+            (if empty { s.wake.clone() } else { None }, removed)
         };
         drop(removed);
-        if let Some(wake)=wake{wake();}
+        if let Some(wake) = wake {
+            wake();
+        }
         Ok(())
     }
-    pub fn try_recv(&self)->std::result::Result<Event,()>{
-        self.0.lock().unwrap_or_else(|e|e.into_inner()).queue.pop_front().ok_or(())
+    pub fn try_recv(&self) -> std::result::Result<Event, ()> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queue
+            .pop_front()
+            .ok_or(())
     }
-    pub fn set_waker(&self,wake:impl Fn()+Send+Sync+'static){
-        let wake:Arc<dyn Fn()+Send+Sync>=Arc::new(wake);
-        let pending={let mut s=self.0.lock().unwrap_or_else(|e|e.into_inner());s.wake=Some(wake.clone());!s.queue.is_empty()};
-        if pending{wake();}
+    pub fn set_waker(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        let pending = {
+            let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            s.wake = Some(wake.clone());
+            !s.queue.is_empty()
+        };
+        if pending {
+            wake();
+        }
     }
-    pub fn close(&self){
-        let queue={let mut s=self.0.lock().unwrap_or_else(|e|e.into_inner());s.closed=true;s.wake=None;std::mem::take(&mut s.queue)};
+    pub fn close(&self) {
+        let queue = {
+            let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            s.closed = true;
+            s.wake = None;
+            std::mem::take(&mut s.queue)
+        };
         drop(queue);
     }
 }
@@ -114,7 +145,7 @@ pub struct Client {
     pub jobs: SyncSender<Job>,
     actions: SyncSender<QueuedAction>,
     inventory: SyncSender<Job>,
-    inventory_pending:Arc<std::sync::atomic::AtomicU8>,
+    inventory_pending: Arc<std::sync::atomic::AtomicU8>,
     revision: Arc<AtomicU64>,
     pub events: EventBus,
     pub cancel: Arc<AtomicBool>,
@@ -126,11 +157,16 @@ pub struct Client {
 }
 impl Client {
     pub fn submit(&self, job: Job) -> bool {
-        let bit=inventory_bit(&job);
-        if bit!=0 {
-            if self.inventory_pending.fetch_or(bit,Ordering::AcqRel)&bit!=0{return true;}
-            if self.inventory.try_send(job).is_ok(){return true;}
-            self.inventory_pending.fetch_and(!bit,Ordering::AcqRel);return false;
+        let bit = inventory_bit(&job);
+        if bit != 0 {
+            if self.inventory_pending.fetch_or(bit, Ordering::AcqRel) & bit != 0 {
+                return true;
+            }
+            if self.inventory.try_send(job).is_ok() {
+                return true;
+            }
+            self.inventory_pending.fetch_and(!bit, Ordering::AcqRel);
+            return false;
         }
         if matches!(&job, Job::Run(..) | Job::RunUi(..)) {
             self.actions
@@ -153,17 +189,28 @@ enum HotCommand {
 struct HotService {
     tx: Sender<HotCommand>,
     thread: u32,
-    blocked:Arc<AtomicBool>,
+    blocked: Arc<AtomicBool>,
 }
 impl HotService {
     fn set(&self, triggers: Vec<TriggerSpec>) -> Result<()> {
         let (tx, rx) = mpsc::channel();
-        let deadline=Instant::now()+Duration::from_secs(3);
-        self.tx.send(HotCommand::Set(triggers, tx,deadline))?;
-        if unsafe{win::PostThreadMessageW(self.thread,UPDATE,0,0)}==0{self.blocked.store(true,Ordering::Release);bail!("Hotkey service is unavailable; shortcuts blocked");}
+        let deadline = Instant::now() + Duration::from_secs(3);
+        self.tx.send(HotCommand::Set(triggers, tx, deadline))?;
+        if unsafe { win::PostThreadMessageW(self.thread, UPDATE, 0, 0) } == 0 {
+            self.blocked.store(true, Ordering::Release);
+            bail!("Hotkey service is unavailable; shortcuts blocked");
+        }
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(result)=>{if result.is_ok(){self.blocked.store(false,Ordering::Release);}result},
-            Err(e)=>{self.blocked.store(true,Ordering::Release);Err(anyhow!("Hotkey registration timed out; shortcuts blocked until successful re-registration: {e}"))}
+            Ok(result) => {
+                if result.is_ok() {
+                    self.blocked.store(false, Ordering::Release);
+                }
+                result
+            }
+            Err(e) => {
+                self.blocked.store(true, Ordering::Release);
+                Err(anyhow!("Hotkey registration timed out; shortcuts blocked until successful re-registration: {e}"))
+            }
         }
     }
 }
@@ -243,74 +290,92 @@ fn start_hotkeys(
 ) -> Result<HotService> {
     let (tx, rx) = mpsc::channel();
     let (ready_tx, ready_rx) = mpsc::channel();
-    let blocked=Arc::new(AtomicBool::new(true));let thread_blocked=blocked.clone();
-    std::thread::Builder::new().name("hotkey-message-loop".into()).spawn(move || {
-        let mut msg = win::Msg::default();
-        unsafe {
-            win::PeekMessageW(&mut msg, 0, 0, 0, 0);
-        }
-        let hook = match win::Hook::install() {
-            Ok(h) => h,
-            Err(e) => {
-                let _ = ready_tx.send(Err(e.to_string()));
-                return;
-            }
-        };
-        win::seed_foreground();
-        let _ = ready_tx.send(Ok(unsafe { win::GetCurrentThreadId() }));
-        let mut active = HashMap::<Hotkey, Registration>::new();
-        let mut next = 1;
-        'messages: loop {
-            if unsafe { win::GetMessageW(&mut msg, 0, 0, 0) } <= 0 {
-                break;
-            }
-            match msg.message {
-                UPDATE => {
-                    while let Ok(cmd) = rx.try_recv() {
-                        match cmd {
-                            HotCommand::Set(triggers, reply, deadline) => {
-                                if Instant::now()>=deadline {let _=reply.send(Err(anyhow!("Expired hotkey registration request")));continue;}
-                                let _=reply.send(replace_hotkeys(&mut active,triggers,&mut next));
-                            }
-                            HotCommand::Quit => break 'messages,
-                        }
-                    }
-                }
-                HOTKEY => {
-                    if let Some(r) = active.values().find(|r| {
-                        r.id == msg.wparam as i32 && !thread_blocked.load(Ordering::Acquire) && !win::RECORDING.load(Ordering::Acquire)
-                    }) {
-                        let ctx = win::capture_invocation("hotkey");
-                        let revision = revision.load(Ordering::Acquire);
-                        if revision % 2 == 0
-                            && jobs
-                                .try_send(QueuedAction {
-                                    job: Job::RunUi(r.action.clone(), ctx),
-                                    revision,
-                                })
-                                .is_err()
-                        {
-                            let _ = events.send(Event::Status("Action queue is full".into()));
-                        }
-                    }
-                }
-                _ => unsafe {
-                    win::TranslateMessage(&msg);
-                    win::DispatchMessageW(&msg);
-                },
-            }
-        }
-        for r in active.values() {
+    let blocked = Arc::new(AtomicBool::new(true));
+    let thread_blocked = blocked.clone();
+    std::thread::Builder::new()
+        .name("hotkey-message-loop".into())
+        .spawn(move || {
+            let mut msg = win::Msg::default();
             unsafe {
-                win::UnregisterHotKey(0, r.id);
+                win::PeekMessageW(&mut msg, 0, 0, 0, 0);
             }
-        }
-        drop(hook);
-    })?;
+            let hook = match win::Hook::install() {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e.to_string()));
+                    return;
+                }
+            };
+            win::seed_foreground();
+            let _ = ready_tx.send(Ok(unsafe { win::GetCurrentThreadId() }));
+            let mut active = HashMap::<Hotkey, Registration>::new();
+            let mut next = 1;
+            'messages: loop {
+                if unsafe { win::GetMessageW(&mut msg, 0, 0, 0) } <= 0 {
+                    break;
+                }
+                match msg.message {
+                    UPDATE => {
+                        while let Ok(cmd) = rx.try_recv() {
+                            match cmd {
+                                HotCommand::Set(triggers, reply, deadline) => {
+                                    if Instant::now() >= deadline {
+                                        let _ = reply.send(Err(anyhow!(
+                                            "Expired hotkey registration request"
+                                        )));
+                                        continue;
+                                    }
+                                    let _ = reply.send(replace_hotkeys(
+                                        &mut active,
+                                        triggers,
+                                        &mut next,
+                                    ));
+                                }
+                                HotCommand::Quit => break 'messages,
+                            }
+                        }
+                    }
+                    HOTKEY => {
+                        if let Some(r) = active.values().find(|r| {
+                            r.id == msg.wparam as i32
+                                && !thread_blocked.load(Ordering::Acquire)
+                                && !win::RECORDING.load(Ordering::Acquire)
+                        }) {
+                            let ctx = win::capture_invocation("hotkey");
+                            let revision = revision.load(Ordering::Acquire);
+                            if revision % 2 == 0
+                                && jobs
+                                    .try_send(QueuedAction {
+                                        job: Job::RunUi(r.action.clone(), ctx),
+                                        revision,
+                                    })
+                                    .is_err()
+                            {
+                                let _ = events.send(Event::Status("Action queue is full".into()));
+                            }
+                        }
+                    }
+                    _ => unsafe {
+                        win::TranslateMessage(&msg);
+                        win::DispatchMessageW(&msg);
+                    },
+                }
+            }
+            for r in active.values() {
+                unsafe {
+                    win::UnregisterHotKey(0, r.id);
+                }
+            }
+            drop(hook);
+        })?;
     let thread = ready_rx
         .recv_timeout(Duration::from_secs(3))?
         .map_err(|e| anyhow!("{e}"))?;
-    Ok(HotService { tx, thread,blocked })
+    Ok(HotService {
+        tx,
+        thread,
+        blocked,
+    })
 }
 fn config_path() -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
@@ -331,10 +396,15 @@ fn config_path() -> Result<PathBuf> {
     }
     Ok(bridge::user_dir()?.join("settings.json"))
 }
-fn startup(enable:bool)->Result<()> {
-    let key=r"Software\Microsoft\Windows\CurrentVersion\Run";
-    if enable {let exe=std::env::current_exe()?;let value=format!("\"{}\" --tray",exe.display());win::registry_set(key,Some("DeskImpulse"),std::ffi::OsStr::new(&value))}
-    else{win::registry_delete_value(key,"DeskImpulse")}
+fn startup(enable: bool) -> Result<()> {
+    let key = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    if enable {
+        let exe = std::env::current_exe()?;
+        let value = format!("\"{}\" --tray", exe.display());
+        win::registry_set(key, Some("DeskImpulse"), std::ffi::OsStr::new(&value))
+    } else {
+        win::registry_delete_value(key, "DeskImpulse")
+    }
 }
 
 fn apply(
@@ -440,7 +510,9 @@ fn worker(
                     paused_state.store(v, Ordering::Release);
                     let _ = events.send(Event::Paused(v));
                 }
-                Job::Scan|Job::Identify|Job::Tabs=>bail!("Inventory request routed to settings queue"),
+                Job::Scan | Job::Identify | Job::Tabs => {
+                    bail!("Inventory request routed to settings queue")
+                }
                 Job::Register(id) => {
                     bridge::register(&id)?;
                     let _ = events.send(Event::Status(
@@ -464,11 +536,23 @@ fn worker(
         }
     }
 }
-fn inventory_bit(job:&Job)->u8{match job{Job::Scan=>1,Job::Identify=>2,Job::Tabs=>4,_=>0}}
-fn inventory_worker(rx:Receiver<Job>,events:EventBus,pending:Arc<std::sync::atomic::AtomicU8>){
-    while let Ok(job)=rx.recv(){
-        let bit=inventory_bit(&job);
-        let result:Result<()>=(||{match job{
+fn inventory_bit(job: &Job) -> u8 {
+    match job {
+        Job::Scan => 1,
+        Job::Identify => 2,
+        Job::Tabs => 4,
+        _ => 0,
+    }
+}
+fn inventory_worker(
+    rx: Receiver<Job>,
+    events: EventBus,
+    pending: Arc<std::sync::atomic::AtomicU8>,
+) {
+    while let Ok(job) = rx.recv() {
+        let bit = inventory_bit(&job);
+        let result: Result<()> = (|| {
+            match job {
                 Job::Scan => {
                     let windows = win::windows();
                     let mut icons = std::collections::BTreeMap::new();
@@ -495,10 +579,14 @@ fn inventory_worker(rx:Receiver<Job>,events:EventBus,pending:Arc<std::sync::atom
                     let _ = events.send(Event::Tabs(tabs));
                 }
 
-        _=>bail!("Unexpected inventory request"),
-        } Ok(())})();
-        pending.fetch_and(!bit,Ordering::AcqRel);
-        if let Err(e)=result{let _=events.send(Event::Status(e.to_string()));}
+                _ => bail!("Unexpected inventory request"),
+            }
+            Ok(())
+        })();
+        pending.fetch_and(!bit, Ordering::AcqRel);
+        if let Err(e) = result {
+            let _ = events.send(Event::Status(e.to_string()));
+        }
     }
 }
 fn action_worker(
@@ -656,7 +744,7 @@ fn local_server(
                 events.clone(),
                 revision.clone(),
             );
-            let slots=clients.clone();
+            let slots = clients.clone();
             if std::thread::Builder::new().name("ipc-client".into()).spawn(move || {
                 struct ClientSlot(Arc<std::sync::atomic::AtomicUsize>);
                 impl Drop for ClientSlot {
@@ -726,7 +814,11 @@ fn local_server(
 fn remote(body: Value) -> Result<Value> {
     let path = endpoint_path()?;
     let e: bridge::Endpoint = serde_json::from_slice(&fs::read(path)?)?;
-    let timeout=if body["op"]=="run"{Duration::from_secs(305)}else{Duration::from_secs(3)};
+    let timeout = if body["op"] == "run" {
+        Duration::from_secs(305)
+    } else {
+        Duration::from_secs(3)
+    };
     bridge::send(&e, body, timeout)
 }
 pub fn main() -> Result<()> {
@@ -789,11 +881,11 @@ pub fn main() -> Result<()> {
     );
     let (job_tx, job_rx) = mpsc::sync_channel(8);
     let (action_tx, action_rx) = mpsc::sync_channel(16);
-    let (inventory_tx,inventory_rx)=mpsc::sync_channel(3);
-    let inventory_pending=Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let (inventory_tx, inventory_rx) = mpsc::sync_channel(3);
+    let inventory_pending = Arc::new(std::sync::atomic::AtomicU8::new(0));
     let revision = Arc::new(AtomicU64::new(0));
-    let event_tx=EventBus::default();
-    let event_rx=event_tx.clone();
+    let event_tx = EventBus::default();
+    let event_rx = event_tx.clone();
     let system_dark = win::system_dark();
     let theme_events = event_tx.clone();
     std::thread::Builder::new()
@@ -846,8 +938,11 @@ pub fn main() -> Result<()> {
                 control_revision,
             )
         })?;
-    let inventory_events=event_tx.clone();let inventory_state=inventory_pending.clone();
-    std::thread::Builder::new().name("inventory-worker".into()).spawn(move||inventory_worker(inventory_rx,inventory_events,inventory_state))?;
+    let inventory_events = event_tx.clone();
+    let inventory_state = inventory_pending.clone();
+    std::thread::Builder::new()
+        .name("inventory-worker".into())
+        .spawn(move || inventory_worker(inventory_rx, inventory_events, inventory_state))?;
     let (action_cancel, action_revision) = (cancel.clone(), revision.clone());
     std::thread::Builder::new()
         .name("action-worker".into())
@@ -864,7 +959,7 @@ pub fn main() -> Result<()> {
     let client = Client {
         jobs: job_tx,
         actions: action_tx,
-        inventory:inventory_tx,
+        inventory: inventory_tx,
         inventory_pending,
         revision,
         events: event_rx,
@@ -875,9 +970,11 @@ pub fn main() -> Result<()> {
         paused,
         system_dark,
     };
-    let shutdown_events=client.events.clone();let shutdown_cancel=client.cancel.clone();
+    let shutdown_events = client.events.clone();
+    let shutdown_cancel = client.cancel.clone();
     let result = ui::run(client);
-    shutdown_cancel.store(true,Ordering::Release);shutdown_events.close();
+    shutdown_cancel.store(true, Ordering::Release);
+    shutdown_events.close();
     let _ = fs::remove_file(endpoint);
     drop(mutex);
     result
@@ -915,13 +1012,13 @@ mod dispatch_tests {
     fn action_queue_saturation_does_not_block_control_queue() {
         let (jobs, control) = mpsc::sync_channel(1);
         let (actions, action_rx) = mpsc::sync_channel(1);
-        let(inventory,_inventory_rx)=mpsc::sync_channel(3);
-        let events=EventBus::default();
+        let (inventory, _inventory_rx) = mpsc::sync_channel(3);
+        let events = EventBus::default();
         let c = Client {
             jobs,
             actions,
             inventory,
-            inventory_pending:Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            inventory_pending: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             revision: Arc::new(AtomicU64::new(0)),
             events,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -939,23 +1036,67 @@ mod dispatch_tests {
     }
 }
 
-#[cfg(test)]mod mailbox_tests{
+#[cfg(test)]
+mod mailbox_tests {
     use super::*;
-    #[test]fn event_storm_is_bounded_and_keeps_settings_completion(){
-        let bus=EventBus::default();let wakes=Arc::new(std::sync::atomic::AtomicUsize::new(0));let count=wakes.clone();bus.set_waker(move||{count.fetch_add(1,Ordering::Relaxed);});
+    #[test]
+    fn event_storm_is_bounded_and_keeps_settings_completion() {
+        let bus = EventBus::default();
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = wakes.clone();
+        bus.set_waker(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
         bus.send(Event::Applied(Settings::default())).unwrap();
-        for n in 0..10000{bus.send(Event::Outcome(n.to_string(),Outcome::success("done"))).unwrap();bus.send(Event::Status(n.to_string())).unwrap();}
-        assert_eq!(wakes.load(Ordering::Relaxed),1);
-        assert!(matches!(bus.try_recv(),Ok(Event::Applied(_))));
-        let(mut history,mut last)=(0,String::new());while let Ok(ev)=bus.try_recv(){match ev{Event::Outcome(..)=>history+=1,Event::Status(s)=>last=s,_=>panic!("Unexpected event")}}
-        assert_eq!(history,100);assert_eq!(last,"9999");
-        bus.send(Event::Show).unwrap();assert_eq!(wakes.load(Ordering::Relaxed),2);bus.close();assert!(bus.send(Event::Show).is_err());
+        for n in 0..10000 {
+            bus.send(Event::Outcome(n.to_string(), Outcome::success("done")))
+                .unwrap();
+            bus.send(Event::Status(n.to_string())).unwrap();
+        }
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert!(matches!(bus.try_recv(), Ok(Event::Applied(_))));
+        let (mut history, mut last) = (0, String::new());
+        while let Ok(ev) = bus.try_recv() {
+            match ev {
+                Event::Outcome(..) => history += 1,
+                Event::Status(s) => last = s,
+                _ => panic!("Unexpected event"),
+            }
+        }
+        assert_eq!(history, 100);
+        assert_eq!(last, "9999");
+        bus.send(Event::Show).unwrap();
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        bus.close();
+        assert!(bus.send(Event::Show).is_err());
     }
-    #[test]fn inventory_requests_coalesce_and_do_not_fill_control_queue(){
-        let(jobs,control)=mpsc::sync_channel(1);let(actions,_action)=mpsc::sync_channel(1);let(inventory,rx)=mpsc::sync_channel(3);
-        let c=Client{jobs,actions,inventory,inventory_pending:Arc::new(std::sync::atomic::AtomicU8::new(0)),revision:Arc::new(AtomicU64::new(0)),events:EventBus::default(),cancel:Arc::new(AtomicBool::new(false)),path:PathBuf::new(),initial:Settings::default(),visible:Arc::new(AtomicBool::new(false)),paused:false,system_dark:false};
-        for _ in 0..1000{assert!(c.submit(Job::Scan));assert!(c.submit(Job::Tabs));}
-        assert!(c.submit(Job::Pause(true)));assert!(matches!(control.try_recv().unwrap(),Job::Pause(true)));
-        assert!(matches!(rx.try_recv().unwrap(),Job::Scan));assert!(matches!(rx.try_recv().unwrap(),Job::Tabs));assert!(rx.try_recv().is_err());
+    #[test]
+    fn inventory_requests_coalesce_and_do_not_fill_control_queue() {
+        let (jobs, control) = mpsc::sync_channel(1);
+        let (actions, _action) = mpsc::sync_channel(1);
+        let (inventory, rx) = mpsc::sync_channel(3);
+        let c = Client {
+            jobs,
+            actions,
+            inventory,
+            inventory_pending: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            revision: Arc::new(AtomicU64::new(0)),
+            events: EventBus::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            path: PathBuf::new(),
+            initial: Settings::default(),
+            visible: Arc::new(AtomicBool::new(false)),
+            paused: false,
+            system_dark: false,
+        };
+        for _ in 0..1000 {
+            assert!(c.submit(Job::Scan));
+            assert!(c.submit(Job::Tabs));
+        }
+        assert!(c.submit(Job::Pause(true)));
+        assert!(matches!(control.try_recv().unwrap(), Job::Pause(true)));
+        assert!(matches!(rx.try_recv().unwrap(), Job::Scan));
+        assert!(matches!(rx.try_recv().unwrap(), Job::Tabs));
+        assert!(rx.try_recv().is_err());
     }
 }

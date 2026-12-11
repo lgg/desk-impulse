@@ -904,16 +904,23 @@ impl Desktop {
         client: Client,
         ctx: &egui::Context,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let wake=ctx.clone();client.events.set_waker(move||wake.request_repaint());
+        let wake = ctx.clone();
+        client.events.set_waker(move || wake.request_repaint());
         let (menu_tx, menu_events) = std::sync::mpsc::sync_channel(16);
         let wake = ctx.clone();
         MenuEvent::set_event_handler(Some(move |event| {
-            if menu_tx.try_send(event).is_ok(){wake.request_repaint();}
+            if menu_tx.try_send(event).is_ok() {
+                wake.request_repaint();
+            }
         }));
         let (tray_tx, tray_events) = std::sync::mpsc::sync_channel(4);
         let wake = ctx.clone();
         tray_icon::TrayIconEvent::set_event_handler(Some(move |event| {
-            if matches!(&event,tray_icon::TrayIconEvent::DoubleClick{..})&&tray_tx.try_send(event).is_ok(){wake.request_repaint();}
+            if matches!(&event, tray_icon::TrayIconEvent::DoubleClick { .. })
+                && tray_tx.try_send(event).is_ok()
+            {
+                wake.request_repaint();
+            }
         }));
         let brand = ctx.load_texture(
             "brand",
@@ -1052,7 +1059,11 @@ impl Desktop {
                 ctx.request_repaint();
             }
             match event {
-                Event::Show => {if self.shown{ctx.send_viewport_cmd(egui::ViewportCommand::Focus);}}
+                Event::Show => {
+                    if self.shown {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                }
                 Event::SystemTheme(dark) => self.system_dark = dark,
                 Event::Applied(s) => {
                     if self.pending.as_ref() == Some(&self.draft) {
@@ -1602,7 +1613,7 @@ impl eframe::App for Desktop {
                 self.submit(Job::Pause(!self.paused));
             } else if e.id == self.exit.id().clone() {
                 self.quit = true;
-                self.client.cancel.store(true,Ordering::Release);
+                self.client.cancel.store(true, Ordering::Release);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }

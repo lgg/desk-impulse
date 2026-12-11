@@ -242,7 +242,16 @@ fn process(pid: u32) -> Option<(u64, String, Option<bool>)> {
             return None;
         }
         let mut buf = vec![0u16; 1024];
-        let exe=loop{let mut len=buf.len() as u32;if QueryFullProcessImageNameW(p.0,0,buf.as_mut_ptr(),&mut len)!=0{break String::from_utf16_lossy(&buf[..len as usize]);}if GetLastError()!=122||buf.len()>=32768{break String::new();}buf.resize((buf.len()*2).min(32768),0);};
+        let exe = loop {
+            let mut len = buf.len() as u32;
+            if QueryFullProcessImageNameW(p.0, 0, buf.as_mut_ptr(), &mut len) != 0 {
+                break String::from_utf16_lossy(&buf[..len as usize]);
+            }
+            if GetLastError() != 122 || buf.len() >= 32768 {
+                break String::new();
+            }
+            buf.resize((buf.len() * 2).min(32768), 0);
+        };
         let mut tok = 0;
         let elevated = if OpenProcessToken(p.0, 8, &mut tok) != 0 {
             let tok = Owned(tok);
@@ -295,12 +304,24 @@ extern "system" fn lifecycle_event(
         }
     }
 }
-fn process_started(pid:u32)->Option<u64>{unsafe{
-    let p=Owned(OpenProcess(0x1000,0,pid));if p.0==0{return None;}
-    let(mut c,mut e,mut k,mut u)=(FileTime::default(),FileTime::default(),FileTime::default(),FileTime::default());
-    if GetProcessTimes(p.0,&mut c,&mut e,&mut k,&mut u)==0{return None;}
-    Some((u64::from(c.hi)<<32)|u64::from(c.lo))
-}}
+fn process_started(pid: u32) -> Option<u64> {
+    unsafe {
+        let p = Owned(OpenProcess(0x1000, 0, pid));
+        if p.0 == 0 {
+            return None;
+        }
+        let (mut c, mut e, mut k, mut u) = (
+            FileTime::default(),
+            FileTime::default(),
+            FileTime::default(),
+            FileTime::default(),
+        );
+        if GetProcessTimes(p.0, &mut c, &mut e, &mut k, &mut u) == 0 {
+            return None;
+        }
+        Some((u64::from(c.hi) << 32) | u64::from(c.lo))
+    }
+}
 pub fn identity(hwnd: Hwnd) -> Option<WindowId> {
     unsafe {
         if hwnd == 0 || IsWindow(hwnd) == 0 {
@@ -561,8 +582,10 @@ impl Drop for Hook {
         }
     }
 }
-pub fn recent() -> Vec<Window> {recent_from(&windows())}
-pub fn recent_from(windows:&[Window])->Vec<Window>{
+pub fn recent() -> Vec<Window> {
+    recent_from(&windows())
+}
+pub fn recent_from(windows: &[Window]) -> Vec<Window> {
     let history = HISTORY
         .get_or_init(Default::default)
         .lock()
@@ -1511,55 +1534,152 @@ pub fn watch_system_theme(mut update: impl FnMut(bool) -> bool) -> Result<()> {
     }
 }
 
-#[link(name="advapi32")]extern "system"{
-    fn RegCreateKeyExW(key:Handle,sub:*const u16,reserved:u32,class:*mut u16,options:u32,access:u32,security:*const c_void,result:*mut Handle,disposition:*mut u32)->i32;
-    fn RegSetValueExW(key:Handle,name:*const u16,reserved:u32,kind:u32,data:*const u8,size:u32)->i32;
-    fn RegDeleteValueW(key:Handle,name:*const u16)->i32;
-    fn RegDeleteKeyW(key:Handle,sub:*const u16)->i32;
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegCreateKeyExW(
+        key: Handle,
+        sub: *const u16,
+        reserved: u32,
+        class: *mut u16,
+        options: u32,
+        access: u32,
+        security: *const c_void,
+        result: *mut Handle,
+        disposition: *mut u32,
+    ) -> i32;
+    fn RegSetValueExW(
+        key: Handle,
+        name: *const u16,
+        reserved: u32,
+        kind: u32,
+        data: *const u8,
+        size: u32,
+    ) -> i32;
+    fn RegDeleteValueW(key: Handle, name: *const u16) -> i32;
+    fn RegDeleteKeyW(key: Handle, sub: *const u16) -> i32;
 }
 struct RegistryKey(Handle);
-impl Drop for RegistryKey{fn drop(&mut self){unsafe{RegCloseKey(self.0);}}}
-const HKCU:Handle=0x80000001u32 as i32 as isize;
-pub fn registry_set(sub:&str,name:Option<&str>,value:&std::ffi::OsStr)->Result<()> {
-    let mut h=0;let rc=unsafe{RegCreateKeyExW(HKCU,wide(sub).as_ptr(),0,std::ptr::null_mut(),0,2,std::ptr::null(),&mut h,std::ptr::null_mut())};ensure!(rc==0,"Registry key creation failed: {rc}");
-    let key=RegistryKey(h);let n=name.map(wide);let v=wide(value);
-    let rc=unsafe{RegSetValueExW(key.0,n.as_ref().map_or(std::ptr::null(),|n|n.as_ptr()),0,1,v.as_ptr().cast(),(v.len()*2)as u32)};
-    ensure!(rc==0,"Registry value write failed: {rc}");Ok(())
+impl Drop for RegistryKey {
+    fn drop(&mut self) {
+        unsafe {
+            RegCloseKey(self.0);
+        }
+    }
 }
-pub fn registry_delete_value(sub:&str,name:&str)->Result<()>{
-    let mut h=0;let rc=unsafe{RegOpenKeyExW(HKCU,wide(sub).as_ptr(),0,2,&mut h)};
-    if rc==2{return Ok(())}ensure!(rc==0,"Registry key access failed: {rc}");let key=RegistryKey(h);
-    let rc=unsafe{RegDeleteValueW(key.0,wide(name).as_ptr())};ensure!(rc==0||rc==2,"Registry value deletion failed: {rc}");Ok(())
+const HKCU: Handle = 0x80000001u32 as i32 as isize;
+pub fn registry_set(sub: &str, name: Option<&str>, value: &std::ffi::OsStr) -> Result<()> {
+    let mut h = 0;
+    let rc = unsafe {
+        RegCreateKeyExW(
+            HKCU,
+            wide(sub).as_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            2,
+            std::ptr::null(),
+            &mut h,
+            std::ptr::null_mut(),
+        )
+    };
+    ensure!(rc == 0, "Registry key creation failed: {rc}");
+    let key = RegistryKey(h);
+    let n = name.map(wide);
+    let v = wide(value);
+    let rc = unsafe {
+        RegSetValueExW(
+            key.0,
+            n.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()),
+            0,
+            1,
+            v.as_ptr().cast(),
+            (v.len() * 2) as u32,
+        )
+    };
+    ensure!(rc == 0, "Registry value write failed: {rc}");
+    Ok(())
 }
-pub fn registry_delete_key(sub:&str)->Result<()>{
-    let rc=unsafe{RegDeleteKeyW(HKCU,wide(sub).as_ptr())};ensure!(rc==0||rc==2,"Registry key deletion failed: {rc}");Ok(())
+pub fn registry_delete_value(sub: &str, name: &str) -> Result<()> {
+    let mut h = 0;
+    let rc = unsafe { RegOpenKeyExW(HKCU, wide(sub).as_ptr(), 0, 2, &mut h) };
+    if rc == 2 {
+        return Ok(());
+    }
+    ensure!(rc == 0, "Registry key access failed: {rc}");
+    let key = RegistryKey(h);
+    let rc = unsafe { RegDeleteValueW(key.0, wide(name).as_ptr()) };
+    ensure!(rc == 0 || rc == 2, "Registry value deletion failed: {rc}");
+    Ok(())
 }
-#[cfg(test)]mod registry_tests{
+pub fn registry_delete_key(sub: &str) -> Result<()> {
+    let rc = unsafe { RegDeleteKeyW(HKCU, wide(sub).as_ptr()) };
+    ensure!(rc == 0 || rc == 2, "Registry key deletion failed: {rc}");
+    Ok(())
+}
+#[cfg(test)]
+mod registry_tests {
     use super::*;
-    #[test]fn native_registry_write_and_idempotent_delete(){
-        let key=format!(r"Software\DeskImpulse-QA-{}",std::process::id());
-        registry_set(&key,Some("test"),std::ffi::OsStr::new("Unicode Привет")).unwrap();
-        let mut buf=[0u16;128];let mut len=(buf.len()*2)as u32;
-        let rc=unsafe{RegGetValueW(HKCU,wide(&key).as_ptr(),wide("test").as_ptr(),2,std::ptr::null_mut(),buf.as_mut_ptr().cast(),&mut len)};
-        assert_eq!(rc,0);assert_eq!(string(&buf),"Unicode Привет");
-        registry_delete_value(&key,"test").unwrap();registry_delete_value(&key,"test").unwrap();registry_delete_key(&key).unwrap();registry_delete_key(&key).unwrap();
+    #[test]
+    fn native_registry_write_and_idempotent_delete() {
+        let key = format!(r"Software\DeskImpulse-QA-{}", std::process::id());
+        registry_set(&key, Some("test"), std::ffi::OsStr::new("Unicode Привет")).unwrap();
+        let mut buf = [0u16; 128];
+        let mut len = (buf.len() * 2) as u32;
+        let rc = unsafe {
+            RegGetValueW(
+                HKCU,
+                wide(&key).as_ptr(),
+                wide("test").as_ptr(),
+                2,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(string(&buf), "Unicode Привет");
+        registry_delete_value(&key, "test").unwrap();
+        registry_delete_value(&key, "test").unwrap();
+        registry_delete_key(&key).unwrap();
+        registry_delete_key(&key).unwrap();
     }
 }
 
-pub fn windows_for_pid(pid:u32)->Vec<Window>{
-    if pid==0{return Vec::new()}
-    struct Scan{pid:u32,windows:Vec<Window>}
-    extern "system" fn cb(hwnd:Hwnd,data:isize)->Bool{
-        let scan=unsafe{&mut *(data as *mut Scan)};
-        let mut pid=0;unsafe{GetWindowThreadProcessId(hwnd,&mut pid);}
-        if pid==scan.pid{if let Some(w)=window(hwnd){scan.windows.push(w);}}
+pub fn windows_for_pid(pid: u32) -> Vec<Window> {
+    if pid == 0 {
+        return Vec::new();
+    }
+    struct Scan {
+        pid: u32,
+        windows: Vec<Window>,
+    }
+    extern "system" fn cb(hwnd: Hwnd, data: isize) -> Bool {
+        let scan = unsafe { &mut *(data as *mut Scan) };
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if pid == scan.pid {
+            if let Some(w) = window(hwnd) {
+                scan.windows.push(w);
+            }
+        }
         1
     }
-    let mut scan=Scan{pid,windows:Vec::new()};
-    unsafe{EnumWindows(cb,(&mut scan as *mut Scan)as isize);}
+    let mut scan = Scan {
+        pid,
+        windows: Vec::new(),
+    };
+    unsafe {
+        EnumWindows(cb, (&mut scan as *mut Scan) as isize);
+    }
     scan.windows
 }
-pub fn wait_process(handle:Handle,timeout:Duration)->Result<bool>{
-    let ms=timeout.as_millis().clamp(1,u32::MAX as u128-1)as u32;
-    match unsafe{WaitForSingleObject(handle,ms)}{0=>Ok(true),258=>Ok(false),_=>Err(last())}
+pub fn wait_process(handle: Handle, timeout: Duration) -> Result<bool> {
+    let ms = timeout.as_millis().clamp(1, u32::MAX as u128 - 1) as u32;
+    match unsafe { WaitForSingleObject(handle, ms) } {
+        0 => Ok(true),
+        258 => Ok(false),
+        _ => Err(last()),
+    }
 }

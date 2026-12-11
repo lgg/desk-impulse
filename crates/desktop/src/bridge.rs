@@ -99,7 +99,7 @@ fn send_inner(
     socket.set_read_timeout(Some(timeout))?;
     socket.set_write_timeout(Some(timeout))?;
     let request = json!({"token":e.token,"body":body});
-    write_socket_frame(&mut socket,&request,deadline,control)?;
+    write_socket_frame(&mut socket, &request, deadline, control)?;
     let reply = read_socket_frame(&mut socket, deadline, control, MAX)?;
     ensure!(
         reply["token"].as_str() == Some(e.token.as_str()),
@@ -123,24 +123,40 @@ fn send_control(e: &Endpoint, body: Value, c: &Control<'_>) -> Result<Value> {
     c.check().map_err(|s| anyhow!("{s:?}"))?;
     result
 }
-fn inventory(es:&[Endpoint],profile:Option<&str>,c:&Control<'_>)->Result<Vec<(Endpoint,Vec<TabId>)>>{
-    let mut found=Vec::new();
-    for e in es.iter().filter(|e|profile.is_none_or(|p|p==e.profile)){
-        c.check().map_err(|s|anyhow!("{s:?}"))?;
-        if let Ok(v)=send_control(e,json!({"op":"list"}),c){
-            let mut tabs:Vec<TabId>=serde_json::from_value(v)?;
-            tabs.retain(|t|t.profile==e.profile&&safe_id(&t.session)&&t.tab>=0&&t.window>=0);
-            found.push((e.clone(),tabs));
+fn inventory(
+    es: &[Endpoint],
+    profile: Option<&str>,
+    c: &Control<'_>,
+) -> Result<Vec<(Endpoint, Vec<TabId>)>> {
+    let mut found = Vec::new();
+    for e in es.iter().filter(|e| profile.is_none_or(|p| p == e.profile)) {
+        c.check().map_err(|s| anyhow!("{s:?}"))?;
+        if let Ok(v) = send_control(e, json!({"op":"list"}), c) {
+            let mut tabs: Vec<TabId> = serde_json::from_value(v)?;
+            tabs.retain(|t| {
+                t.profile == e.profile && safe_id(&t.session) && t.tab >= 0 && t.window >= 0
+            });
+            found.push((e.clone(), tabs));
         }
     }
-    c.check().map_err(|s|anyhow!("{s:?}"))?;
-    ensure!(!found.is_empty(),"Chrome bridge disconnected. Load the extension and register its native host.");
+    c.check().map_err(|s| anyhow!("{s:?}"))?;
+    ensure!(
+        !found.is_empty(),
+        "Chrome bridge disconnected. Load the extension and register its native host."
+    );
     Ok(found)
 }
-pub fn tabs(c:&Control<'_>)->Result<Vec<TabId>>{
-    let mut tabs:Vec<_>=inventory(&endpoints()?,None,c)?.into_iter().flat_map(|(_,tabs)|tabs).collect();
-    tabs.sort_by(|a,b|(&a.profile,&a.session,a.window,a.tab).cmp(&(&b.profile,&b.session,b.window,b.tab)));
-    tabs.dedup_by(|a,b|a.profile==b.profile&&a.session==b.session&&a.window==b.window&&a.tab==b.tab);
+pub fn tabs(c: &Control<'_>) -> Result<Vec<TabId>> {
+    let mut tabs: Vec<_> = inventory(&endpoints()?, None, c)?
+        .into_iter()
+        .flat_map(|(_, tabs)| tabs)
+        .collect();
+    tabs.sort_by(|a, b| {
+        (&a.profile, &a.session, a.window, a.tab).cmp(&(&b.profile, &b.session, b.window, b.tab))
+    });
+    tabs.dedup_by(|a, b| {
+        a.profile == b.profile && a.session == b.session && a.window == b.window && a.tab == b.tab
+    });
     Ok(tabs)
 }
 pub fn action(
@@ -155,10 +171,25 @@ pub fn action(
     let es = endpoints()?;
     let mut selected_endpoint = None;
     if selected.is_some() || matches!(mode, BrowserMode::FocusOnly | BrowserMode::FocusOrOpen) {
-        let scanned=inventory(&es,selected.map(|s|s.profile.as_str()).or(profile),c)?;
-        let mut candidates:Vec<_>=scanned.iter().flat_map(|(e,tabs)|tabs.iter().map(move|t|(e,t))).filter(|(_,t)|exact_url(&t.url,url)&&selected.is_none_or(|s|t.profile==s.profile&&t.session==s.session&&t.window==s.window&&t.tab==s.tab)).collect();
-        candidates.sort_by(|(ea,a),(eb,b)|(&a.profile,&a.session,a.window,a.tab,ea.port).cmp(&(&b.profile,&b.session,b.window,b.tab,eb.port)));
-        if let Some(&(e,t))=candidates.first(){
+        let scanned = inventory(&es, selected.map(|s| s.profile.as_str()).or(profile), c)?;
+        let mut candidates: Vec<_> = scanned
+            .iter()
+            .flat_map(|(e, tabs)| tabs.iter().map(move |t| (e, t)))
+            .filter(|(_, t)| {
+                exact_url(&t.url, url)
+                    && selected.is_none_or(|s| {
+                        t.profile == s.profile
+                            && t.session == s.session
+                            && t.window == s.window
+                            && t.tab == s.tab
+                    })
+            })
+            .collect();
+        candidates.sort_by(|(ea, a), (eb, b)| {
+            (&a.profile, &a.session, a.window, a.tab, ea.port)
+                .cmp(&(&b.profile, &b.session, b.window, b.tab, eb.port))
+        });
+        if let Some(&(e, t)) = candidates.first() {
             let result: TabId = serde_json::from_value(send_control(
                 e,
                 json!({"op":"focus","tab":t.tab,"window":t.window,"url":t.url,"session":t.session}),
@@ -179,11 +210,17 @@ pub fn action(
             selected.is_none() && *mode != BrowserMode::FocusOnly,
             "Exact browser tab not found"
         );
-        selected_endpoint=es.iter().find(|e|scanned.iter().any(|(live,_)|live.port==e.port&&live.token==e.token));
+        selected_endpoint = es.iter().find(|e| {
+            scanned
+                .iter()
+                .any(|(live, _)| live.port == e.port && live.token == e.token)
+        });
     }
     for e in &es {
-        if selected_endpoint.is_some(){break;}
-        c.check().map_err(|s|anyhow!("{s:?}"))?;
+        if selected_endpoint.is_some() {
+            break;
+        }
+        c.check().map_err(|s| anyhow!("{s:?}"))?;
         if profile.is_none_or(|p| p == e.profile)
             && send_control(e, json!({"op":"ping"}), c).is_ok()
         {
@@ -255,11 +292,17 @@ pub fn register(id: &str) -> Result<()> {
         )?,
     )?;
     fs::write(p.join("extension-id.txt"), id)?;
-    crate::win::registry_set(r"Software\Google\Chrome\NativeMessagingHosts\space.deskimpulse.bridge",None,manifest.as_os_str())?;
+    crate::win::registry_set(
+        r"Software\Google\Chrome\NativeMessagingHosts\space.deskimpulse.bridge",
+        None,
+        manifest.as_os_str(),
+    )?;
     Ok(())
 }
 pub fn unregister() -> Result<()> {
-    crate::win::registry_delete_key(r"Software\Google\Chrome\NativeMessagingHosts\space.deskimpulse.bridge")?;
+    crate::win::registry_delete_key(
+        r"Software\Google\Chrome\NativeMessagingHosts\space.deskimpulse.bridge",
+    )?;
     let p = user_dir()?;
     for name in ["native-host.json", "extension-id.txt"] {
         let _ = fs::remove_file(p.join(name));
@@ -386,7 +429,12 @@ pub fn native_host(origin: &str) -> Result<()> {
             }
         };
         let reply = json!({"token":endpoint.token,"ok":response["ok"],"result":response["result"],"error":response["error"]});
-        let _=write_socket_frame(&mut socket,&reply,Instant::now()+Duration::from_secs(2),None);
+        let _ = write_socket_frame(
+            &mut socket,
+            &reply,
+            Instant::now() + Duration::from_secs(2),
+            None,
+        );
     }
     Ok(())
 }
@@ -499,26 +547,67 @@ mod deadline_tests {
     }
 }
 
-pub(crate) fn write_socket_frame(socket:&mut TcpStream,value:&Value,deadline:Instant,control:Option<&Control<'_>>)->Result<()>{
-    let mut bytes=serde_json::to_vec(value)?;bytes.push(b'\n');ensure!(bytes.len()<=MAX,"IPC frame too large");
-    let mut offset=0;
-    while offset<bytes.len(){
-        if let Some(c)=control{c.check().map_err(|s|anyhow!("{s:?}"))?;}
-        let remaining=deadline.saturating_duration_since(Instant::now());ensure!(!remaining.is_zero(),"IPC write deadline expired");
-        socket.set_write_timeout(Some(if control.is_some(){remaining.min(Duration::from_millis(100))}else{remaining}))?;
-        match socket.write(&bytes[offset..]){Ok(0)=>bail!("IPC peer closed"),Ok(n)=>offset+=n,Err(e)if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut|io::ErrorKind::Interrupted)=>continue,Err(e)=>return Err(e.into())}
+pub(crate) fn write_socket_frame(
+    socket: &mut TcpStream,
+    value: &Value,
+    deadline: Instant,
+    control: Option<&Control<'_>>,
+) -> Result<()> {
+    let mut bytes = serde_json::to_vec(value)?;
+    bytes.push(b'\n');
+    ensure!(bytes.len() <= MAX, "IPC frame too large");
+    let mut offset = 0;
+    while offset < bytes.len() {
+        if let Some(c) = control {
+            c.check().map_err(|s| anyhow!("{s:?}"))?;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "IPC write deadline expired");
+        socket.set_write_timeout(Some(if control.is_some() {
+            remaining.min(Duration::from_millis(100))
+        } else {
+            remaining
+        }))?;
+        match socket.write(&bytes[offset..]) {
+            Ok(0) => bail!("IPC peer closed"),
+            Ok(n) => offset += n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(())
 }
 
-#[cfg(test)]mod write_deadline_tests{
+#[cfg(test)]
+mod write_deadline_tests {
     use super::*;
-    #[test]fn cancelled_write_does_not_send_request(){
-        let listener=TcpListener::bind(("127.0.0.1",0)).unwrap();
-        let mut client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let(mut peer,_)=listener.accept().unwrap();
-        let cancel=std::sync::atomic::AtomicBool::new(true);let c=Control{cancelled:&cancel,deadline:Instant::now()+Duration::from_secs(2)};
-        assert!(write_socket_frame(&mut client,&json!({"op":"test"}),c.deadline,Some(&c)).is_err());
-        peer.set_nonblocking(true).unwrap();let mut b=[0];assert_eq!(peer.read(&mut b).unwrap_err().kind(),io::ErrorKind::WouldBlock);
+    #[test]
+    fn cancelled_write_does_not_send_request() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let c = Control {
+            cancelled: &cancel,
+            deadline: Instant::now() + Duration::from_secs(2),
+        };
+        assert!(
+            write_socket_frame(&mut client, &json!({"op":"test"}), c.deadline, Some(&c)).is_err()
+        );
+        peer.set_nonblocking(true).unwrap();
+        let mut b = [0];
+        assert_eq!(
+            peer.read(&mut b).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 }
