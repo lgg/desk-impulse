@@ -83,9 +83,8 @@ fn selected(
         },
     }
     .ok_or_else(|| anyhow!("Window target missing"))?;
-    win::windows()
-        .into_iter()
-        .find(|w| &w.id == id)
+    win::window(id.handle as win::Hwnd)
+        .filter(|w| &w.id == id)
         .ok_or_else(|| anyhow!("Window closed, inaccessible or changed"))
 }
 fn basename(s: &str) -> String {
@@ -144,6 +143,11 @@ impl Launched {
             Self::Shell(p) => win::pid(p),
         }
     }
+    fn wait_interval(&self,timeout:Duration)->Result<bool>{
+        use std::os::windows::io::AsRawHandle;
+        let h=match self{Self::Child(p)=>p.as_raw_handle()as win::Handle,Self::Shell(p)=>p.0};
+        win::wait_process(h,timeout)
+    }
     fn exit(&mut self) -> Result<Option<i32>> {
         match self {
             Self::Child(p) => Ok(p.try_wait()?.map(|s| s.code().unwrap_or(-1))),
@@ -160,10 +164,12 @@ fn correlate(
 ) -> Result<Window> {
     // Require a new live window belonging to the actual spawned process; never move an unrelated existing window.
     let deadline = (std::time::Instant::now() + Duration::from_secs(12)).min(c.deadline);
+    let pid=p.pid();
+    ensure!(pid!=0,"Launched process identity unavailable");
     while std::time::Instant::now() < deadline {
         interrupted(c)?;
-        let mut candidates = win::windows().into_iter().filter(|w| {
-            w.id.pid == p.pid() && matches(w, exe, elevated) && !before.iter().any(|b| b.id == w.id)
+        let mut candidates = win::windows_for_pid(pid).into_iter().filter(|w| {
+            matches(w, exe, elevated) && !before.iter().any(|b| b.id == w.id)
         });
         if let Some(w) = candidates.next() {
             ensure!(
@@ -270,7 +276,7 @@ impl Windows {
             } => {
                 let before = win::windows();
                 if *mode != LaunchMode::AlwaysNew {
-                    let mru = win::recent();
+                    let mru = win::recent_from(&before);
                     let found = mru
                         .iter()
                         .chain(before.iter())
@@ -349,7 +355,7 @@ impl Windows {
                         )
                         .with_output(Output::ExitCode(code)));
                     }
-                    std::thread::sleep(Duration::from_millis(40));
+                    let _=p.wait_interval(c.deadline.saturating_duration_since(std::time::Instant::now()).min(Duration::from_millis(100)))?;
                 }
             }
             Action::Browser {
@@ -388,7 +394,7 @@ impl Windows {
                 let created_window = out.created_window;
                 let mut native = None;
                 if needs_window && out.focused {
-                    let end = std::time::Instant::now() + Duration::from_secs(3);
+                    let end = (std::time::Instant::now() + Duration::from_secs(3)).min(c.deadline);
                     while std::time::Instant::now() < end {
                         interrupted(c)?;
                         let fg = unsafe { win::GetForegroundWindow() } as u64;

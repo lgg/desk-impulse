@@ -2,6 +2,10 @@
 
 Code audit, responsiveness and reliability update.
 
+- Bound and coalesce UI notifications; eliminate idle forwarding thread and tray pointer-motion wakes.
+- Deduplicate inventory requests and isolate them from settings and actions; use native registry writes and lower-cost window identity queries.
+- Fail closed on expired hotkey registration requests.
+
 - Isolate action execution from settings/control operations; invalidate queued actions on settings changes; defer window scans until settings are opened.
 
 - Remove full configuration cloning during UI rendering and action execution; skip rendering when hidden and use theme-change notifications.

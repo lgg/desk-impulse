@@ -58,6 +58,7 @@ async function execute(m) {
 }
 let retryDelay = 1000;
 let retries=0;
+let readyAt=0;
 const MAX_RETRIES=5;
 function scheduleReconnect(){clearTimeout(reconnect);if(retries>=MAX_RETRIES){return;}retries++;reconnect=setTimeout(connect,retryDelay);retryDelay=Math.min(retryDelay*2,30000);}
 function reconnectNow(){clearTimeout(reconnect);retries=0;retryDelay=1000;connect();}
@@ -73,14 +74,17 @@ async function connect() {
   const p = chrome.runtime.connectNative("space.deskimpulse.bridge");
   port=p;
   p.onMessage.addListener(async m => {
-    if(m.op === "ready"){retryDelay=1000;retries=0;return;}
+    if(m.op === "ready"){readyAt=Date.now();return;}
     if(typeof m.request !== "string")return;
     try {const result=await execute(m);p.postMessage({request:m.request,ok:true,result});}
     catch(e){try{p.postMessage({request:m.request,ok:false,error:String(e.message||"Browser operation failed").slice(0,200)});}catch{}}
   });
   p.onDisconnect.addListener(()=>{
     void chrome.runtime.lastError;
-    if(port===p)port=null;
+    if(port!==p)return;
+    port=null;
+    if(readyAt && Date.now()-readyAt>=60000){retryDelay=1000;retries=0;}
+    readyAt=0;
     scheduleReconnect();
   });
   p.postMessage({op:"hello",profile});
