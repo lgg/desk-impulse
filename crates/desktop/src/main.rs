@@ -5,6 +5,11 @@
 #[cfg(windows)] mod ui;
 #[cfg(windows)] mod bridge;
 #[cfg(windows)]
-fn main(){ if let Err(e)=runtime::main(){win::alert("DeskImpulse",&e.to_string());} }
+fn main(){
+    let arg=std::env::args().nth(1).unwrap_or_default();
+    let cli=matches!(arg.as_str(),"--list"|"--run"|"--version"|"--self-test");let host=arg.starts_with("chrome-extension://");
+    if cli{win::attach_console();}
+    if let Err(e)=runtime::main(){if cli||host{eprintln!("{e}");std::process::exit(1)}else{win::alert("DeskImpulse",&e.to_string());}}
+}
 #[cfg(not(windows))]
 fn main(){eprintln!("DeskImpulse native capabilities are not supported on this platform.");std::process::exit(1);}

@@ -163,5 +163,14 @@
   "Appearance": "Appearance",
   "Actions": "Actions",
   "Resume": "Resume",
-  "Pause": "Pause"
+  "Pause": "Pause",
+  "Durable exact match": "Durable exact match",
+  "Match executable, exact title and elevation; ambiguity is rejected.": "Match executable, exact title and elevation; ambiguity is rejected.",
+  "Placement requires an unambiguous native window and may report a partial result.": "Placement requires an unambiguous native window and may report a partial result.",
+  "Add output": "Add output",
+  "Remove this action from dependent workflows and layouts first": "Remove this action from dependent workflows and layouts first",
+  "Remove actions referencing this snippet first": "Remove actions referencing this snippet first",
+  "Display identity is ambiguous; naming is disabled until a stable device ID is available.": "Display identity is ambiguous; naming is disabled until a stable device ID is available.",
+  "Rebind display and dependent actions": "Rebind display and dependent actions",
+  "Display rebound; save changes to apply": "Display rebound; save changes to apply"
 }

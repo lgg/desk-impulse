@@ -8,7 +8,7 @@ pub enum Job {
     Scan, Identify, Tabs, Pause(bool), Import(PathBuf), Export(PathBuf), Register(String), Unregister,
 }
 pub enum Event {
-    Applied(Settings), Status(String), Outcome(String,Outcome), Inventory(Vec<Window>,Vec<Display>), Tabs(Vec<TabId>), Paused(bool),
+    Show, Applied(Settings), Status(String), Outcome(String,Outcome), Inventory(Vec<Window>,Vec<Display>,std::collections::BTreeMap<String,Vec<u8>>), Tabs(Vec<TabId>), Paused(bool),
 }
 pub struct Client {
     pub jobs:SyncSender<Job>,pub events:Receiver<Event>,pub cancel:Arc<AtomicBool>,pub path:PathBuf,pub initial:Settings,
@@ -75,9 +75,10 @@ fn config_path()->Result<PathBuf>{
     Ok(bridge::user_dir()?.join("settings.json"))
 }
 fn startup(enable:bool)->Result<()>{
-    let mut cmd=std::process::Command::new("reg.exe");
+    use std::os::windows::process::CommandExt;
+    let mut cmd=std::process::Command::new("reg.exe");cmd.creation_flags(0x08000000);
     if enable{let exe=std::env::current_exe()?;let quoted=format!("\"{}\" --tray",exe.display());cmd.args(["add",r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run","/v","DeskImpulse","/t","REG_SZ","/d",&quoted,"/f"]);}
-    else{let key=r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";if !std::process::Command::new("reg.exe").args(["query",key,"/v","DeskImpulse"]).output()?.status.success(){return Ok(())}cmd.args(["delete",key,"/v","DeskImpulse","/f"]);}
+    else{let key=r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";if !std::process::Command::new("reg.exe").creation_flags(0x08000000).args(["query",key,"/v","DeskImpulse"]).output()?.status.success(){return Ok(())}cmd.args(["delete",key,"/v","DeskImpulse","/f"]);}
     ensure!(cmd.output()?.status.success(),"Could not update Windows startup setting");Ok(())
 }
 fn apply(candidate:Settings,settings:&Arc<RwLock<Settings>>,hot:&HotService,paused:bool,path:&Path)->Result<()>{
@@ -104,7 +105,7 @@ fn worker(rx:Receiver<Job>,events:Sender<Event>,settings:Arc<RwLock<Settings>>,h
                 Job::Import(p)=>{let s=config::read(&p)?;apply(s.clone(),&settings,&hot,paused,&path)?;let _=events.send(Event::Applied(s));}
                 Job::Export(p)=>{let s=settings.read().map_err(|_|anyhow!("Settings lock unavailable"))?.clone();config::save(&p,&s,win::atomic_replace)?;let _=events.send(Event::Status("Settings exported; file contains private snippets and action parameters".into()));}
                 Job::Pause(v)=>{let triggers=if v{vec![]}else{settings.read().map_err(|_|anyhow!("Settings lock unavailable"))?.triggers.clone()};hot.set(triggers)?;paused=v;let _=events.send(Event::Paused(v));}
-                Job::Scan=>{let _=events.send(Event::Inventory(win::windows(),win::displays()));}
+                Job::Scan=>{let windows=win::windows();let mut icons=std::collections::BTreeMap::new();for w in &windows{if !icons.contains_key(&w.executable){if let Some(icon)=win::window_icon(&w.executable){icons.insert(w.executable.clone(),icon);}}}let _=events.send(Event::Inventory(windows,win::displays(),icons));}
                 Job::Identify=>{win::identify_displays()?;let _=events.send(Event::Status("Displays identified".into()));}
                 Job::Tabs=>{let c=Control{cancelled:&cancel,deadline:Instant::now()+Duration::from_secs(15)};cancel.store(false,Ordering::Release);let tabs=bridge::tabs(&c)?;let _=events.send(Event::Tabs(tabs));}
                 Job::Register(id)=>{bridge::register(&id)?;let _=events.send(Event::Status("Native host registered. Reload the Chrome extension.".into()));}
@@ -115,7 +116,7 @@ fn worker(rx:Receiver<Job>,events:Sender<Event>,settings:Arc<RwLock<Settings>>,h
                     let out=engine::run(&mut platform,&s,&id,&ctx,&cancel);
                     if let Some(tx)=response{let _=tx.send(out.clone());}
                     // Keep diagnostics free of raw OS/bridge errors that may contain paths or URLs.
-                    let safe=if matches!(out.status,Status::Success|Status::Partial){out.message.clone()}else{format!("{:?}: action did not complete",out.status)};
+                    let safe=if matches!(out.status,Status::Success|Status::Partial){out.message.clone()}else if ["Window is missing","Window closed","Windows refused","Window minimum","Target display","Display identity","Clipboard is busy","Chrome bridge disconnected","Requested Chrome profile","Exact browser tab","No matching application","No unambiguous","Multiple new windows","Workflow output","Required workflow","No eligible","Action missing","No layout","Durable window"].iter().any(|p|out.message.starts_with(p)){out.message.clone()}else{format!("{:?}: action did not complete",out.status)};
                     let _=events.send(Event::Outcome(id,Outcome{status:out.status.clone(),message:safe,output:None}));
                 }
             }Ok(())
@@ -124,7 +125,7 @@ fn worker(rx:Receiver<Job>,events:Sender<Event>,settings:Arc<RwLock<Settings>>,h
     }
 }
 fn endpoint_path()->Result<PathBuf>{Ok(bridge::user_dir()?.join("instance.json"))}
-fn local_server(jobs:SyncSender<Job>,settings:Arc<RwLock<Settings>>,visible:Arc<AtomicBool>)->Result<PathBuf>{
+fn local_server(jobs:SyncSender<Job>,settings:Arc<RwLock<Settings>>,visible:Arc<AtomicBool>,events:Sender<Event>)->Result<PathBuf>{
     let listener=TcpListener::bind(("127.0.0.1",0))?;
     let endpoint=bridge::Endpoint{port:listener.local_addr()?.port(),token:bridge::token()?,profile:"desktop".into()};
     let path=endpoint_path()?;fs::write(&path,serde_json::to_vec(&endpoint)?)?;
@@ -137,7 +138,7 @@ fn local_server(jobs:SyncSender<Job>,settings:Arc<RwLock<Settings>>,visible:Arc<
             if req["token"].as_str()!=Some(endpoint.token.as_str()){continue}
             let body=&req["body"];
             let result:Result<Value>=(||match body["op"].as_str(){
-                Some("show")=>{visible.store(true,Ordering::Release);Ok(json!(true))},
+                Some("show")=>{visible.store(true,Ordering::Release);let _=events.send(Event::Show);Ok(json!(true))},
                 Some("list")=>{let s=settings.read().map_err(|_|anyhow!("Settings unavailable"))?;Ok(json!(s.actions.iter().map(|a|json!({"id":a.id,"name":a.name})).collect::<Vec<_>>()))},
                 Some("run")=>{let id=body["id"].as_str().ok_or_else(||anyhow!("Action ID required"))?.to_owned();let (tx,rx)=mpsc::channel();jobs.try_send(Job::Run(id,win::snapshot("cli"),Some(tx))).map_err(|_|anyhow!("Action queue is full"))?;let result=rx.recv_timeout(Duration::from_secs(300))?;Ok(json!({"status":result.status,"message":if result.status==Status::Success{"Action completed"}else{"Action did not fully complete"}}))},
                 _=>Err(anyhow!("Unsupported command"))
@@ -153,6 +154,8 @@ fn remote(body:Value)->Result<Value>{
 }
 pub fn main()->Result<()>{
     let args:Vec<String>=std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a|a=="--version"){println!("DeskImpulse {}",env!("CARGO_PKG_VERSION"));return Ok(())}
+    if args.first().is_some_and(|a|a=="--self-test"){let s=Settings::default();s.validate()?;let bytes=serde_json::to_vec(&s)?;config::decode(&bytes)?;ensure!(std::mem::size_of::<usize>()==8,"Portable x64 target required");println!("Self-test passed: schema and x64");return Ok(())}
     if let Some(origin)=args.first().filter(|a|a.starts_with("chrome-extension://")){return bridge::native_host(origin)}
     if args.first().is_some_and(|s|s=="--list"||s=="--run"){
         let body=if args[0]=="--list"{json!({"op":"list"})}else{json!({"op":"run","id":args.get(1).ok_or_else(||anyhow!("Usage: --run ACTION_ID"))?})};
@@ -169,7 +172,7 @@ pub fn main()->Result<()>{
     let hot=start_hotkeys(job_tx.clone(),event_tx.clone())?;
     let paused=match hot.set(initial.triggers.clone()){Ok(())=>false,Err(e)=>{let _=event_tx.send(Event::Status(e.to_string()));true}};
     if recovered{let _=event_tx.send(Event::Status("Recovered settings from backup".into()));}
-    let endpoint=local_server(job_tx.clone(),settings.clone(),visible.clone())?;
+    let endpoint=local_server(job_tx.clone(),settings.clone(),visible.clone(),event_tx.clone())?;
     let worker_path=path.clone();let worker_cancel=cancel.clone();
     std::thread::spawn(move||worker(job_rx,event_tx,settings,hot,worker_cancel,worker_path,paused));
     let client=Client{jobs:job_tx,events:event_rx,cancel,path,initial,visible,paused};

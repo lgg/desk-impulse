@@ -120,7 +120,7 @@ fn monitor_info(m:Handle)->Option<Display>{
         if GetMonitorInfoW(m,&mut info)==0{return None}
         let label=string(&info.device);
         let mut dev:DisplayDevice=std::mem::zeroed();dev.size=std::mem::size_of::<DisplayDevice>() as u32;
-        let id=if EnumDisplayDevicesW(info.device.as_ptr(),0,&mut dev,1)!=0{string(&dev.id)}else{String::new()};
+        let mut ids=Vec::new();for i in 0..16{dev.size=std::mem::size_of::<DisplayDevice>() as u32;if EnumDisplayDevicesW(info.device.as_ptr(),i,&mut dev,1)==0{break}let id=string(&dev.id);if dev.flags&1!=0&&!id.is_empty(){ids.push(id);}}ids.sort();ids.dedup();let id=if ids.len()==1{ids.remove(0)}else{String::new()};
         let mut x=96;let mut y=96;let _=GetDpiForMonitor(m,0,&mut x,&mut y);
         Some(Display{id:if id.is_empty(){format!("session:{label}")}else{id},label,area:info.monitor.into(),work:info.work.into(),dpi:x,primary:info.flags&1!=0})
     }
@@ -130,6 +130,21 @@ pub fn displays()->Vec<Display>{
     let mut list=Vec::new();unsafe{EnumDisplayMonitors(0,std::ptr::null(),cb,(&mut list as *mut Vec<Display>) as isize);}list
 }
 fn display_of(hwnd:Hwnd)->Option<Display>{monitor_info(unsafe{MonitorFromWindow(hwnd,2)})}
+#[repr(C)]#[derive(Default)]struct WindowPlacement{length:u32,flags:u32,show:u32,min:Point,max:Point,normal:R}
+#[repr(C)]#[derive(Default)]struct MinMaxInfo{reserved:Point,max_size:Point,max_position:Point,min_track:Point,max_track:Point}
+#[link(name="user32")]extern "system"{
+    fn GetWindowPlacement(hwnd:Hwnd,placement:*mut WindowPlacement)->Bool;
+    fn SendMessageTimeoutW(hwnd:Hwnd,msg:u32,wparam:usize,lparam:isize,flags:u32,timeout:u32,result:*mut usize)->usize;
+    fn GetSystemMetricsForDpi(index:i32,dpi:u32)->i32;
+}
+fn normal_bounds(hwnd:Hwnd,display:&Display)->Option<Rect>{
+    unsafe{
+        if IsIconic(hwnd)==0&&IsZoomed(hwnd)==0{return bounds(hwnd)}
+        let mut p=WindowPlacement{length:std::mem::size_of::<WindowPlacement>()as u32,..Default::default()};
+        if GetWindowPlacement(hwnd,&mut p)==0{return bounds(hwnd)}
+        let mut r:Rect=p.normal.into();r.x+=display.work.x-display.area.x;r.y+=display.work.y-display.area.y;r.valid().then_some(r)
+    }
+}
 fn bounds(hwnd:Hwnd)->Option<Rect>{unsafe{let mut rect=R::default();if DwmGetWindowAttribute(hwnd,9,(&mut rect as *mut R).cast(),std::mem::size_of::<R>() as u32)<0 && GetWindowRect(hwnd,&mut rect)==0{return None}let r:Rect=rect.into();r.valid().then_some(r)}}
 fn window(hwnd:Hwnd)->Option<Window>{
     unsafe{
@@ -141,7 +156,7 @@ fn window(hwnd:Hwnd)->Option<Window>{
         let mut text=vec![0u16;(len+1) as usize];GetWindowTextW(hwnd,text.as_mut_ptr(),len+1);
         let title=string(&text);if title.is_empty(){return None}
         let (started,executable,elevated)=process(pid)?;
-        let rect=bounds(hwnd)?;let display=display_of(hwnd)?.id;
+        let monitor=display_of(hwnd)?;let rect=normal_bounds(hwnd,&monitor)?;let display=monitor.id;
         Some(Window{id:WindowId{handle:hwnd as u64,pid,started,generation:generation(hwnd)},title,executable,display,rect,elevated,minimized:IsIconic(hwnd)!=0,maximized:IsZoomed(hwnd)!=0,resizable:GetWindowLongPtrW(hwnd,-16)&0x40000!=0})
     }
 }
@@ -187,13 +202,14 @@ pub fn place(id:&WindowId,r:Rect)->Result<()>{
         let right=outer.right-visible.x-visible.w;let bottom=outer.bottom-visible.y-visible.h;
         let resize=GetWindowLongPtrW(h,-16)&0x40000!=0;
         if !resize&&(visible.w>r.w||visible.h>r.h){bail!("Non-resizable window cannot fit target")}
+        if resize{let dpi=display_of(h).map(|d|d.dpi).unwrap_or(96);let mut m=MinMaxInfo::default();m.min_track.x=GetSystemMetricsForDpi(34,dpi);m.min_track.y=GetSystemMetricsForDpi(35,dpi);let mut result=0usize;let _=SendMessageTimeoutW(h,0x24,0,(&mut m as *mut MinMaxInfo)as isize,0x2,100,&mut result);ensure!(r.w+left+right>=m.min_track.x&&r.h+top+bottom>=m.min_track.y,"Window minimum size exceeds target");}
         let flags=0x4|0x10|0x200|if resize{0}else{1};
         if SetWindowPos(h,0,r.x-left,r.y-top,r.w+left+right,r.h+top+bottom,flags)==0{return Err(last())}
         let actual=bounds(h).ok_or_else(||anyhow!("Cannot verify window bounds"))?;
         ensure!((actual.x-r.x).abs()<=4&&(actual.y-r.y).abs()<=4&&(!resize||((actual.w-r.w).abs()<=4&&(actual.h-r.h).abs()<=4)),"Window rejected requested bounds");
     }Ok(())
 }
-pub fn restore_state(w:&Window){if valid(&w.id){unsafe{if w.minimized{ShowWindowAsync(w.id.handle as Hwnd,6);}else if w.maximized{ShowWindowAsync(w.id.handle as Hwnd,3);}}}}
+pub fn restore_state(w:&Window)->Result<()>{ensure!(valid(&w.id),"Window closed");let h=w.id.handle as Hwnd;unsafe{if w.minimized{ShowWindowAsync(h,7);}else if w.maximized{ShowWindowAsync(h,3);}else{return Ok(())}for _ in 0..15{if (w.minimized&&IsIconic(h)!=0)||(w.maximized&&IsZoomed(h)!=0){return Ok(())}std::thread::sleep(Duration::from_millis(15));}}bail!("Window state was not restored")}
 pub fn clipboard(text:&str,control:&desk_impulse_core::engine::Control<'_>)->Result<()>{
     ensure!(!text.contains('\0'),"Clipboard text contains NUL");
     let utf:Vec<u16>=text.encode_utf16().chain(Some(0)).collect();
@@ -267,4 +283,48 @@ pub fn identify_displays()->Result<()>{
     while std::time::Instant::now()<end{let mut msg=Msg::default();unsafe{while PeekMessageW(&mut msg,0,0,0,1)!=0{TranslateMessage(&msg);DispatchMessageW(&msg);}}std::thread::sleep(Duration::from_millis(15));}
     let count=overlays.len();for h in overlays{unsafe{DestroyWindow(h);}}if font!=0{unsafe{DeleteObject(font);}}
     ensure!(count==displays.len(),"Some display overlays failed");Ok(())
+}
+
+#[link(name="kernel32")]extern "system"{fn AttachConsole(process:u32)->Bool;}
+pub fn attach_console(){unsafe{AttachConsole(u32::MAX);}}
+
+pub fn matches_browser_geometry(w:&Window,browser:Rect)->bool{
+    if !browser.valid(){return false}
+    let Some(d)=display_of(w.id.handle as Hwnd)else{return false};
+    // Chromium reports screen DIPs; allow physical coordinates or monitor-relative DIP conversion,
+    // but only with a unique, foreground, process-verified candidate.
+    let scale=f64::from(d.dpi)/96.0;
+    let scaled=Rect{x:d.area.x+((f64::from(browser.x-d.area.x))*scale).round()as i32,y:d.area.y+((f64::from(browser.y-d.area.y))*scale).round()as i32,w:(f64::from(browser.w)*scale).round()as i32,h:(f64::from(browser.h)*scale).round()as i32};
+    let close=|r:Rect| (i64::from(r.x)-i64::from(w.rect.x)).abs()<=18&&(i64::from(r.y)-i64::from(w.rect.y)).abs()<=18&&(i64::from(r.w)-i64::from(w.rect.w)).abs()<=36&&(i64::from(r.h)-i64::from(w.rect.h)).abs()<=36;
+    close(browser)||close(scaled)
+}
+
+#[repr(C)]struct BitmapInfoHeader{size:u32,width:i32,height:i32,planes:u16,bit_count:u16,compression:u32,size_image:u32,x_pels:i32,y_pels:i32,clr_used:u32,clr_important:u32}
+#[repr(C)]struct BitmapInfo{header:BitmapInfoHeader,color:u32}
+#[link(name="shell32")]extern "system"{fn ExtractIconExW(path:*const u16,index:i32,large:*mut Handle,small:*mut Handle,count:u32)->u32;}
+#[link(name="gdi32")]extern "system"{
+    fn CreateCompatibleDC(dc:Handle)->Handle;
+    fn DeleteDC(dc:Handle)->Bool;
+    fn CreateDIBSection(dc:Handle,info:*const BitmapInfo,usage:u32,bits:*mut *mut c_void,section:Handle,offset:u32)->Handle;
+    fn SelectObject(dc:Handle,object:Handle)->Handle;
+}
+#[link(name="user32")]extern "system"{
+    fn DrawIconEx(dc:Handle,x:i32,y:i32,icon:Handle,w:i32,h:i32,step:u32,brush:Handle,flags:u32)->Bool;
+    fn DestroyIcon(icon:Handle)->Bool;
+}
+pub fn window_icon(executable:&str)->Option<Vec<u8>>{
+    if executable.is_empty(){return None}
+    unsafe{
+        let mut icon=0;ExtractIconExW(wide(executable).as_ptr(),0,std::ptr::null_mut(),&mut icon,1);if icon==0{return None}
+        let dc=CreateCompatibleDC(0);if dc==0{DestroyIcon(icon);return None}
+        let info=BitmapInfo{header:BitmapInfoHeader{size:40,width:24,height:-24,planes:1,bit_count:32,compression:0,size_image:0,x_pels:0,y_pels:0,clr_used:0,clr_important:0},color:0};
+        let mut bits=std::ptr::null_mut();let bitmap=CreateDIBSection(dc,&info,0,&mut bits,0,0);
+        let result=if bitmap!=0&&!bits.is_null(){
+            let old=SelectObject(dc,bitmap);std::ptr::write_bytes(bits.cast::<u8>(),0,24*24*4);
+            let result=if DrawIconEx(dc,0,0,icon,24,24,0,0,3)!=0{
+                let mut rgba=std::slice::from_raw_parts(bits.cast::<u8>(),24*24*4).to_vec();let has_alpha=rgba.chunks_exact(4).any(|p|p[3]!=0);
+                for p in rgba.chunks_exact_mut(4){p.swap(0,2);if !has_alpha&&p[..3].iter().any(|x|*x!=0){p[3]=255;}}Some(rgba)
+            }else{None};SelectObject(dc,old);DeleteObject(bitmap);result
+        }else{None};DeleteDC(dc);DestroyIcon(icon);result
+    }
 }

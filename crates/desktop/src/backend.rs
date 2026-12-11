@@ -23,12 +23,13 @@ fn selected(t:&WindowTarget,ctx:&InvocationContext,outputs:&BTreeMap<String,Outp
         let mut matches=win::windows().into_iter().filter(|w|!executable.is_empty()&&w.executable.eq_ignore_ascii_case(executable)&&w.title==*title&&w.elevated==*elevated);
         let w=matches.next().ok_or_else(||anyhow!("Durable window match missing"))?;ensure!(matches.next().is_none(),"Durable window match ambiguous");return Ok(w)
     }
-    let id=match t{WindowTarget::Durable{..}=>None,WindowTarget::Foreground=>ctx.foreground.as_ref(),WindowTarget::Exact(id)=>Some(id),WindowTarget::Output(id)=>match outputs.get(id){Some(Output::Window(w))=>Some(w),_=>None}}.ok_or_else(||anyhow!("Window target missing"))?;
+    let id=match t{WindowTarget::Durable{..}=>None,WindowTarget::Foreground=>ctx.foreground.as_ref(),WindowTarget::Exact(id)=>Some(id),WindowTarget::Output(id)=>match outputs.get(id){Some(Output::Window(w))|Some(Output::Browser{window:Some(w),..})=>Some(w),_=>None}}.ok_or_else(||anyhow!("Window target missing"))?;
     win::windows().into_iter().find(|w|&w.id==id).ok_or_else(||anyhow!("Window closed, inaccessible or changed"))
 }
 fn basename(s:&str)->String{Path::new(s).file_name().unwrap_or_default().to_string_lossy().to_lowercase()}
 fn matches(w:&Window,exe:&str,elevated:bool)->bool{
     let candidate=basename(&w.executable);let wanted=basename(exe);
+    if Path::new(exe).parent().is_some_and(|p|!p.as_os_str().is_empty()) {return w.elevated==Some(elevated)&&w.executable.eq_ignore_ascii_case(exe)}
     w.elevated==Some(elevated)&&(candidate==wanted||(!wanted.contains('.')&&candidate==format!("{wanted}.exe"))||(wanted=="wt.exe"&&candidate=="windowsterminal.exe"))
 }
 fn move_near(w:&Window,p:&Placement,ctx:&InvocationContext)->Result<()>{
@@ -59,12 +60,13 @@ fn correlate(before:&[Window],p:&Launched,exe:&str,elevated:bool,c:&Control<'_>)
 impl Windows {
     fn apply(&mut self,moves:Vec<(Window,Rect)>,preserve:bool,c:&Control<'_>)->Outcome{
         if moves.is_empty(){return Outcome::new(Status::Failed,"No eligible windows")}
-        self.undo=moves.iter().map(|(w,_)|w.clone()).collect();let(mut ok,mut fail)=(0,0);
+        let mut undo=Vec::new();let mut verified=Vec::new();let(mut ok,mut fail)=(0,0);
         for (w,r) in &moves{
-            if let Err(status)=c.check(){return Outcome::new(status,format!("Interrupted after {ok} moves; undo is available"))}
-            if win::place(&w.id,*r).is_ok(){ok+=1;if preserve{win::restore_state(w);}}else{fail+=1;}
+            if let Err(status)=c.check(){if !undo.is_empty(){self.undo=undo;}return Outcome::new(status,format!("Interrupted after {ok} moves; undo is available")).with_output(Output::Windows(verified))}
+            if win::place(&w.id,*r).is_ok(){undo.push(w.clone());if preserve&&win::restore_state(w).is_err(){fail+=1;}else{ok+=1;verified.push(w.id.clone());}}else{if win::valid(&w.id){undo.push(w.clone());}fail+=1;}
         }
-        Outcome::new(if fail==0{Status::Success}else if ok>0{Status::Partial}else{Status::Failed},format!("{ok} moved, {fail} failed")).with_output(Output::Windows(moves.into_iter().map(|(w,_)|w.id).collect()))
+        if !undo.is_empty(){self.undo=undo;}
+        Outcome::new(if fail==0{Status::Success}else if ok>0{Status::Partial}else{Status::Failed},format!("{ok} moved, {fail} failed")).with_output(Output::Windows(verified))
     }
     fn perform(&mut self,a:&Action,s:&Settings,ctx:&InvocationContext,o:&BTreeMap<String,Output>,c:&Control<'_>)->Result<Outcome>{
         interrupted(c)?;
@@ -98,32 +100,40 @@ impl Windows {
             },
             Action::Command{executable,args,cwd,elevated}=>{
                 let mut p=launch(executable,args,cwd,*elevated)?;
-                loop{interrupted(c)?;if let Some(code)=p.exit()?{return Ok(Outcome::new(if code==0{Status::Success}else{Status::Failed},format!("Process exit code: {code}")).with_output(Output::ExitCode(code)))}std::thread::sleep(Duration::from_millis(40));}
+                loop{if let Err(status)=c.check(){if let Launched::Child(child)=&mut p{let _=child.kill();let _=child.wait();}return Ok(Outcome::new(status,if *elevated{"Elevated command interrupted; process may still be running"}else{"Command interrupted"}))}if let Some(code)=p.exit()?{return Ok(Outcome::new(if code==0{Status::Success}else{Status::Failed},format!("Process exit code: {code}")).with_output(Output::ExitCode(code)))}std::thread::sleep(Duration::from_millis(40));}
             },
             Action::Browser{url,profile,mode,fallback,system,selected,placement}=>{
                 if *system{ensure!(*mode==BrowserMode::NewTab&&selected.is_none()&&profile.is_none()&&placement.is_none(),"Default handler only supports basic URL opening");win::shell(url,&[],"",false)?;return Ok(Outcome::success("URL handed to the system handler"))}
                 let before=win::windows();
                 let out=bridge::action(url,profile.as_deref(),mode,fallback,selected.as_ref(),c)?;
-                if let Some(p)=placement{
+                let needs_window=*mode==BrowserMode::NewWindow||placement.is_some()||(*mode==BrowserMode::FocusOrOpen&&*fallback==BrowserMode::NewWindow);
+                let mut native=None;
+                if needs_window&&out.focused {
                     let end=std::time::Instant::now()+Duration::from_secs(3);
                     while std::time::Instant::now()<end{
                         interrupted(c)?;
                         let fg=unsafe{win::GetForegroundWindow()} as u64;
-                        let mut candidates=win::windows().into_iter().filter(|w|basename(&w.executable)=="chrome.exe"&&!before.iter().any(|b|b.id==w.id));
-                        if let Some(w)=candidates.next(){if candidates.next().is_none()&&w.id.handle==fg{
-                            return Ok(match move_near(&w,p,ctx){Ok(())=>Outcome::success("Browser tab and new native window verified").with_output(Output::Tab(out)),Err(_)=>Outcome::new(Status::Partial,"Browser tab opened, window placement failed").with_output(Output::Tab(out))});
-                        }}
+                        let mut candidates=win::windows().into_iter().filter(|w|basename(&w.executable)=="chrome.exe"&&out.window_bounds.is_some_and(|r|win::matches_browser_geometry(w,r))&&(!before.iter().any(|b|b.id==w.id)||placement.as_ref().is_some_and(|p|p.move_existing)));
+                        if let Some(w)=candidates.next(){if candidates.next().is_none()&&w.id.handle==fg{native=Some(w);break}}
                         std::thread::sleep(Duration::from_millis(80));
                     }
-                    if p.move_existing || *mode==BrowserMode::NewWindow{return Ok(Outcome::new(Status::Partial,"Browser action completed; native window identity could not be verified").with_output(Output::Tab(out)))}
                 }
-                Ok(Outcome::success("Browser tab operation completed").with_output(Output::Tab(out)))
+                let output=Output::Browser{tab:out,window:native.as_ref().map(|w|w.id.clone())};
+                if let Some(p)=placement{
+                    if let Some(w)=native.as_ref(){if move_near(w,p,ctx).is_err(){return Ok(Outcome::new(Status::Partial,"Browser tab opened, window placement failed").with_output(output))}}
+                    else if p.move_existing||*mode==BrowserMode::NewWindow{return Ok(Outcome::new(Status::Partial,"Browser action completed; native window identity could not be verified").with_output(output))}
+                }
+                if *mode==BrowserMode::NewWindow&&native.is_none(){return Ok(Outcome::new(Status::Partial,"Browser created a window; native identity not verified").with_output(output))}
+                Ok(Outcome::success("Browser tab operation completed").with_output(output))
             },
             Action::Arrange{selection,display,layout,gap,padding}=>{
-                let d=target(display,ctx,None)?;let all=if selection.rule==Selection::Recent{win::recent()}else{win::windows()};
+                let d=target(display,ctx,None)?;let all=if selection.rule==Selection::WorkflowOutputs{
+                    let mut ids=Vec::new();for id in &selection.outputs{match o.get(id){Some(Output::Window(w))|Some(Output::Browser{window:Some(w),..})=>{if !ids.contains(w){ids.push(w.clone())}},Some(Output::Windows(ws))=>for w in ws{if !ids.contains(w){ids.push(w.clone())}},_=>bail!("Required workflow window output missing")}}
+                    let live=win::windows();let mut result=Vec::new();for id in ids{result.push(live.iter().find(|w|w.id==id).ok_or_else(||anyhow!("Workflow output window is no longer live"))?.clone());}result
+                }else if selection.rule==Selection::Recent{win::recent()}else{win::windows()};
                 let ws=geometry::select(&all,selection,if selection.rule==Selection::Visible{Some(d.id.as_str())}else{None});
-                let cells=geometry::cells(d.work,layout,ws.len(),*gap,*padding)?;
-                Ok(self.apply(ws.into_iter().zip(cells).collect(),false,c))
+                let count=ws.len();let cells=geometry::cells(d.work,layout,count,*gap,*padding)?;
+                let mut out=self.apply(ws.into_iter().zip(cells).collect(),false,c);if count<selection.count&&out.status==Status::Success{out.status=Status::Partial;out.message=format!("Only {count} of {} requested windows available; {}",selection.count,out.message);}Ok(out)
             },
             Action::Transfer{window,display,group,include_minimized}=>{
                 let w=selected(window,ctx,o)?;let src=named(&w.display)?;let dst=named(display)?;ensure!(src.id!=dst.id,"Window already on target display");
@@ -139,7 +149,7 @@ impl Windows {
             Action::Undo=>{
                 ensure!(!self.undo.is_empty(),"No layout operation to undo");
                 let(mut ok,mut failed)=(0,Vec::new());
-                for w in self.undo.drain(..){if c.check().is_err()||named(&w.display).is_err()||win::place(&w.id,w.rect).is_err(){failed.push(w)}else{win::restore_state(&w);ok+=1;}}
+                for w in self.undo.drain(..){if c.check().is_err()||named(&w.display).is_err()||win::place(&w.id,w.rect).is_err()||win::restore_state(&w).is_err(){failed.push(w)}else{ok+=1;}}
                 self.undo=failed;Ok(Outcome::new(if self.undo.is_empty(){Status::Success}else if ok>0{Status::Partial}else{Status::Failed},format!("{ok} restored; {} remaining",self.undo.len())))
             },Action::Workflow{..}=>bail!("Workflow must run through action engine")
         }

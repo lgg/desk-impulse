@@ -1,0 +1,33 @@
+# User guide
+
+## Windows portable
+
+Extract the entire ZIP into a writable directory and run DeskImpulse.exe. The app does not require administrator privileges for ordinary operations. A first launch has no automatically registered shortcuts. Create actions, record a shortcut, and save changes. Closing the settings window leaves the tray application running; use Quit in the tray to exit. Pause disables global registrations.
+
+Settings are stored in DeskImpulse-data/settings.json beside the executable when writable; otherwise in %LOCALAPPDATA%/DeskImpulse/settings.json. The backup is settings.json.bak. Browser and instance metadata remain in LocalAppData regardless of portable configuration location. Import validates schema, references and shortcut conflicts. Exports contain configured text, commands and URLs: treat them as private files.
+
+## Snippets
+
+Open Snippets, create a named multiline entry, then Bind shortcut. In Actions record the desired modifier/key combination and save. The action copies the configured Unicode text, without pasting, reading existing clipboard contents, opening a launcher, or storing clipboard history. Disable, edit or remove shortcut bindings in Actions. Delete dependent actions before deleting a snippet.
+
+## Applications and windows
+
+Choose a launch recipe or enter an executable, each argument separately, and an optional working directory. Select always-new, focus-only, focus-or-launch or toggle. Elevated launches request Windows UAC; no bypass or general privileged helper is installed. Windows may block activation/placement of elevated or unrelated windows; the application reports failures rather than silently manipulating another window. Terminal's process delegation may make a newly opened window ambiguous.
+
+Refresh windows for the picker. Specific-window bindings are session-scoped, including process start and window generation; Durable exact match explicitly uses executable/title/elevation and refuses ambiguous matches. Smart placement uses invocation cursor/foreground context, the work area and verified native geometry.
+
+## Browser
+
+Default handler opens HTTP(S) URLs without changing Windows association or routing. For exact matching, install the unpacked Chrome companion from browser/chrome and register its exact ID in Settings; reload the extension. See browser/chrome/README.md. Choose profile, URL policy, optional pinned session tab, and fallback. If Chrome is not connected, advanced actions return an error. Native placement requires a unique foreground Chrome HWND whose geometry agrees with the extension response; otherwise it is skipped or reported partial.
+
+## Layouts and displays
+
+Refresh inventory, identify monitors and assign names to unique stable device IDs. If a named display disappears, operations fail rather than use a different display. The Displays screen permits explicit rebinding of a disconnected name and updates its dependent action references. A monitor without a stable identity is not eligible for persistent naming.
+
+Choose actual activation history (since start), current Z-order, visible windows on target display or specific workflow output handles. Configure count, columns/rows/grid, padding and gap. Move or swap display groups using initial geometry snapshots; Undo restores the previous layout as far as Windows permits. Inaccessible, non-resizable or minimum-size-constrained windows may produce partial results.
+
+## Workflows and CLI
+
+Create individual actions first; create a Workflow with ordered steps, conditions, timeouts and stop/continue policy. Layouts can refer to outputs of earlier window-producing actions. The worker processes a bounded queue. Cancellation is cooperative; a Windows UAC prompt or a Chrome call may not be immediately interruptible. Cancelling an ordinary command attempts to terminate its launched child; elevated process cancellation cannot be guaranteed.
+
+With DeskImpulse running, use `DeskImpulse.exe --list` and `DeskImpulse.exe --run ACTION_ID`. A local same-user loopback endpoint with a random token accepts only list, show and configured action IDs. It does not expose an elevated shell endpoint. Exit codes distinguish successful and incomplete action results.

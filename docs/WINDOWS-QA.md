@@ -1,0 +1,25 @@
+# Windows verification and release gate
+
+## Automated checks
+
+The single Windows x64 workflow normalizes Rust formatting and generates the initial Cargo.lock if needed, commits those generated changes, then runs fmt, clippy correctness, workspace tests, JavaScript syntax validation, locked release build and executable self-test. A portable ZIP, SHA256 and tested source tree identifier are produced only after checks pass. Publication reuses the tested artifact and rejects a tree mismatch, avoiding a second compilation.
+
+This document does not assert that any run has passed. The authoritative evidence is the linked GitHub Actions run and the published artifact.
+
+## Interactive acceptance checklist (not yet executed)
+
+- Clean Windows 10/11 installation: extracted portable app, light/dark/system appearance, small/large settings, keyboard navigation, tray hide/show, pause/resume, single instance and clean exit.
+- Register, reassign and conflict-test hotkeys with two displays and a closed settings window. Confirm no repeating action while held and previous registration retained on conflict.
+- Copy Unicode, CRLF, whitespace and multiline code through a snippet shortcut; test busy clipboard, restart, duplicate, delete, import/export and no focus/paste/history side effects.
+- Normal/elevated Windows Terminal and Task Manager, UAC rejection, singleton/delegated launch behavior, exact selected HWND, reuse protection, foreground restrictions and cursor placement.
+- Mouse, Alt+Tab and taskbar activation history vs Z-order; 2/3/4 columns, 6/8/10 grids, min-size and non-resizable constraints, undo and partial failures.
+- Physical dual-display swap both directions, mixed DPI/resolution/orientation, negative origins, work areas, disconnect/reconnect, identical monitors and explicit remapping.
+- Chrome unpacked setup, profile selection, exact query/fragment/order match, duplicates, pinned tab closure/restart, replace/new tab/new window, default handler preservation, disconnected bridge and native placement.
+- Workflow output handles, cancellation, timeout, failure policy, CLI execution, redacted diagnostics and responsiveness with blocked native actions.
+- Confirm true black dark canvas, warm accent, logo, tray and accessibility; capture actual screenshots only after interactive validation.
+
+Hosted Windows is not proof of interactive desktop, physical displays, UAC or installed Chrome. Record actual observed results before closing acceptance issues. No macOS/Linux builds or fake manual evidence.
+
+## Known technical limitations requiring verification
+
+Window foreground restrictions and elevation/UIPI are OS-enforced. Native window correlation refuses ambiguity; Terminal aliases and delegated launches may report a failed correlation despite the external application opening. Chromium logical-to-physical geometry can be ambiguous on mixed-DPI displays and must be validated interactively. Display device identity depends on Windows reporting a unique active monitor interface. The source does not claim that every graphics driver or virtual-desktop configuration is supported.

@@ -76,21 +76,24 @@ pub fn register(id:&str)->Result<()>{
     let manifest=p.join("native-host.json");
     fs::write(&manifest,serde_json::to_vec_pretty(&json!({"name":"space.deskimpulse.bridge","description":"DeskImpulse local browser bridge","path":exe,"type":"stdio","allowed_origins":[format!("chrome-extension://{id}/")]}))?)?;
     fs::write(p.join("extension-id.txt"),id)?;
-    let status=std::process::Command::new("reg.exe").args(["add",r"HKCU\Software\Google\Chrome\NativeMessagingHosts\space.deskimpulse.bridge","/ve","/t","REG_SZ","/d"]).arg(&manifest).arg("/f").status()?;
+    use std::os::windows::process::CommandExt;
+    let status=std::process::Command::new("reg.exe").creation_flags(0x08000000).args(["add",r"HKCU\Software\Google\Chrome\NativeMessagingHosts\space.deskimpulse.bridge","/ve","/t","REG_SZ","/d"]).arg(&manifest).arg("/f").status()?;
     ensure!(status.success(),"Could not register Chrome native host");Ok(())
 }
 pub fn unregister()->Result<()>{
-    let status=std::process::Command::new("reg.exe").args(["delete",r"HKCU\Software\Google\Chrome\NativeMessagingHosts\space.deskimpulse.bridge","/f"]).status()?;
+    use std::os::windows::process::CommandExt;
+    let status=std::process::Command::new("reg.exe").creation_flags(0x08000000).args(["delete",r"HKCU\Software\Google\Chrome\NativeMessagingHosts\space.deskimpulse.bridge","/f"]).status()?;
     ensure!(status.success(),"Native host registry removal failed");
     let p=user_dir()?;for name in ["native-host.json","extension-id.txt"]{let _=fs::remove_file(p.join(name));}Ok(())
 }
 pub fn native_host(origin:&str)->Result<()>{
     ensure!(origin==format!("chrome-extension://{}/",installed_id()?),"Unrecognized native messaging origin");
     let (tx,rx)=mpsc::sync_channel::<Value>(8);
-    std::thread::spawn(move||{let stdin=io::stdin();let mut input=stdin.lock();while let Ok(v)=native_read(&mut input){if tx.send(v).is_err(){break}}});
+    let wake_port=std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0));let wake=wake_port.clone();
+    std::thread::spawn(move||{let stdin=io::stdin();let mut input=stdin.lock();while let Ok(v)=native_read(&mut input){if tx.send(v).is_err(){break}}drop(tx);let port=wake.load(std::sync::atomic::Ordering::Acquire);if port!=0{let _=TcpStream::connect(("127.0.0.1",port));}});
     let hello=rx.recv_timeout(Duration::from_secs(10))?;let profile=hello["profile"].as_str().ok_or_else(||anyhow!("Missing profile identity"))?.to_owned();
     ensure!(hello["op"]=="hello"&&safe_id(&profile),"Invalid browser handshake");
-    let listener=TcpListener::bind(("127.0.0.1",0))?;listener.set_nonblocking(true)?;
+    let listener=TcpListener::bind(("127.0.0.1",0))?;wake_port.store(listener.local_addr()?.port(),std::sync::atomic::Ordering::Release);
     let endpoint=Endpoint{port:listener.local_addr()?.port(),token:token()?,profile:profile.clone()};
     let path=dir()?.join(format!("{profile}-{}.json",std::process::id()));fs::write(&path,serde_json::to_vec(&endpoint)?)?;
     struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_file(&self.0);}}let _cleanup=Cleanup(path);
@@ -98,7 +101,8 @@ pub fn native_host(origin:&str)->Result<()>{
     loop{
         match rx.try_recv(){Err(mpsc::TryRecvError::Disconnected)=>break,_=>{}}
         if installed_id().ok().as_deref()!=Some(origin.trim_start_matches("chrome-extension://").trim_end_matches('/')){break}
-        let (mut socket,_)=match listener.accept(){Ok(s)=>s,Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{std::thread::sleep(Duration::from_millis(100));continue},Err(e)=>return Err(e.into())};
+        let (mut socket,_)=match listener.accept(){Ok(s)=>s,Err(e)=>return Err(e.into())};
+        if matches!(rx.try_recv(),Err(mpsc::TryRecvError::Disconnected)){break}
         socket.set_read_timeout(Some(Duration::from_secs(2)))?;socket.set_write_timeout(Some(Duration::from_secs(2)))?;
         let req=match read_line(&mut socket){Ok(v)=>v,Err(_)=>continue};
         if req["token"].as_str()!=Some(endpoint.token.as_str()){continue}

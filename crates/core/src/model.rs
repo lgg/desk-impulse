@@ -8,18 +8,18 @@ pub const PROTOCOL: u32 = 1;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowId { pub handle: u64, pub pid: u32, pub started: u64, #[serde(default)] pub generation: u64 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Window {
     pub id: WindowId, pub title: String, pub executable: String,
     pub display: String, pub rect: Rect, pub elevated: Option<bool>,
     pub minimized: bool, pub maximized: bool, pub resizable: bool,
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Display {
     pub id: String, pub label: String, pub area: Rect, pub work: Rect,
     pub dpi: u32, pub primary: bool,
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct InvocationContext {
     pub timestamp_ms: u64, pub cursor: [i32; 2],
     pub foreground: Option<WindowId>, pub cursor_display: Option<Display>,
@@ -50,9 +50,9 @@ impl Hotkey {
         }); p.join("+")
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TriggerSpec { pub id: String, pub enabled: bool, pub kind: TriggerKind, pub action: String }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Snippet { pub id: String, pub name: String, pub text: String }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Theme { System, Light, Dark }
@@ -60,25 +60,25 @@ pub enum Theme { System, Light, Dark }
 pub enum LaunchMode { AlwaysNew, FocusOnly, FocusOrLaunch, Toggle }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DisplayTarget { Cursor, Foreground, Existing, Primary, Named(String) }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Placement { pub display: DisplayTarget, pub move_existing: bool, pub size: Option<[i32;2]>, pub center: bool }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Selection { Recent, ZOrder, Visible }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WindowSelection { pub rule: Selection, pub count: usize, pub executable_filter: String, pub include_minimized: bool }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Selection { Recent, ZOrder, Visible, WorkflowOutputs }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowSelection { pub rule: Selection, pub count: usize, pub executable_filter: String, pub include_minimized: bool, #[serde(default)] pub outputs: Vec<String> }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Layout { Columns(usize), Rows(usize), Grid { columns: usize, rows: usize }, Auto }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BrowserMode { NewTab, NewWindow, ReplaceTab, FocusOnly, FocusOrOpen }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TabId { pub profile: String, #[serde(default)] pub session: String, pub window: i64, pub tab: i64, pub url: String }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TabId { pub profile: String, #[serde(default)] pub session: String, pub window: i64, pub tab: i64, pub url: String, #[serde(default)] pub window_bounds: Option<Rect>, #[serde(default)] pub focused: bool }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum WindowTarget { Foreground, Exact(WindowId), Durable { executable: String, title: String, elevated: Option<bool> }, Output(String) }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Condition { Always, WindowExists(WindowTarget), DisplayExists(String), UrlExists(String), PreviousSucceeded }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Step { pub action: String, pub condition: Condition, pub continue_on_error: bool, pub timeout_ms: u64 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag="type", rename_all="snake_case")]
 pub enum Action {
     CopySnippet { snippet: String },
@@ -92,26 +92,26 @@ pub enum Action {
     Command { executable: String, args: Vec<String>, cwd: String, elevated: bool },
     Workflow { steps: Vec<Step> },
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActionSpec { pub id: String, pub name: String, pub action: Action }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status { Success, Partial, Failed, Unsupported, Cancelled, Timeout }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum Output { Window(WindowId), Tab(TabId), Windows(Vec<WindowId>), ExitCode(i32) }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Output { Window(WindowId), Tab(TabId), Browser { tab: TabId, window: Option<WindowId> }, Windows(Vec<WindowId>), ExitCode(i32) }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Outcome { pub status: Status, pub message: String, pub output: Option<Output> }
 impl Outcome {
     pub fn new(status: Status, message: impl Into<String>) -> Self { Self { status, message: message.into(), output: None } }
     pub fn success(message: impl Into<String>) -> Self { Self::new(Status::Success,message) }
     pub fn with_output(mut self, output: Output) -> Self { self.output=Some(output); self }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProviderDescriptor { pub namespace: String, pub version: String, pub protocol: u32, pub action_ids: Vec<String>, pub capabilities: Vec<String>, pub permissions: Vec<String>, pub parameter_schema: serde_json::Value }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CommandIntent { pub alias: String, pub parameters: BTreeMap<String,serde_json::Value> }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExtensionManifest { pub provider: String, pub version: String, pub protocol_min: u32, pub protocol_max: u32, pub os: String, pub arch: String, pub artifact: String, pub sha256: String, pub capabilities: Vec<String> }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     pub schema: u32, pub theme: Theme, pub actions: Vec<ActionSpec>,
     pub triggers: Vec<TriggerSpec>, pub snippets: Vec<Snippet>,
@@ -148,8 +148,9 @@ impl Settings {
             match &a.action {
                 Action::CopySnippet{snippet} => ensure!(self.snippets.iter().any(|s|&s.id==snippet),"Missing snippet"),
                 Action::Launch{executable,args,cwd,..}|Action::Command{executable,args,cwd,..} => ensure!(!executable.trim().is_empty() && !executable.contains('\0') && !cwd.contains('\0') && args.iter().all(|s|!s.contains('\0')),"Invalid executable or arguments"),
-                Action::Browser{url,fallback,..} => { ensure!(valid_web_url(url),"HTTP or HTTPS URL required"); ensure!(matches!(fallback,BrowserMode::NewTab|BrowserMode::NewWindow|BrowserMode::ReplaceTab),"Invalid fallback"); },
+                Action::Browser{url,fallback,mode,system,profile,selected,placement} => { ensure!(valid_web_url(url),"HTTP or HTTPS URL required"); ensure!(matches!(fallback,BrowserMode::NewTab|BrowserMode::NewWindow|BrowserMode::ReplaceTab),"Invalid fallback"); if *system{ensure!(*mode==BrowserMode::NewTab&&profile.is_none()&&selected.is_none()&&placement.is_none(),"Default handler only supports basic opening");} },
                 Action::Arrange{selection,layout,gap,padding,..} => {
+                    ensure!(selection.rule!=Selection::WorkflowOutputs||(!selection.outputs.is_empty()&&selection.outputs.iter().all(|id|self.actions.iter().any(|a|&a.id==id))),"Workflow layout requires valid outputs");
                     ensure!((1..=64).contains(&selection.count) && (0..=200).contains(gap) && (0..=200).contains(padding),"Invalid layout limits");
                     let n=match layout {Layout::Columns(n)|Layout::Rows(n)=>*n,Layout::Grid{columns,rows}=>columns.saturating_mul(*rows),Layout::Auto=>1};
                     ensure!((1..=64).contains(&n),"Invalid layout dimensions");
@@ -178,3 +179,24 @@ mod tests {
     }
     #[test] fn invalid_hotkey() { assert!(Hotkey{modifiers:0,key:65}.validate().is_err()); }
 }
+
+impl Settings {
+    pub fn rebind_display(&mut self,old:&str,new:&str)->Result<()> {
+        ensure!(old!=new&&!new.is_empty()&&!new.starts_with("session:")&&!self.display_names.contains_key(new),"Target display is not eligible for rebinding");
+        let name=self.display_names.remove(old).ok_or_else(||anyhow::anyhow!("Saved display name is missing"))?;
+        self.display_names.insert(new.to_owned(),name);
+        fn replace(id:&mut String,old:&str,new:&str){if id==old{*id=new.into();}}
+        fn target(t:&mut DisplayTarget,old:&str,new:&str){if let DisplayTarget::Named(id)=t{replace(id,old,new)}}
+        for a in &mut self.actions{
+            match &mut a.action{
+                Action::Launch{placement,..}|Action::Focus{placement,..}|Action::Browser{placement,..}=>if let Some(p)=placement{target(&mut p.display,old,new)},
+                Action::Arrange{display,..}=>target(display,old,new),
+                Action::Transfer{display,..}=>replace(display,old,new),
+                Action::Swap{first,second,..}=>{replace(first,old,new);replace(second,old,new);}
+                Action::Workflow{steps}=>for step in steps{if let Condition::DisplayExists(id)=&mut step.condition{replace(id,old,new);}},
+                _=>{}
+            }
+        }Ok(())
+    }
+}
+#[cfg(test)]mod rebind_tests{use super::*;#[test]fn explicit_rebind(){let mut s=Settings::default();s.display_names.insert("old".into(),"Office".into());s.actions.push(ActionSpec{id:"move".into(),name:"Move".into(),action:Action::Transfer{window:WindowTarget::Foreground,display:"old".into(),group:false,include_minimized:false}});s.rebind_display("old","new").unwrap();assert_eq!(s.display_names.get("new").unwrap(),"Office");assert!(matches!(&s.actions[0].action,Action::Transfer{display,..}if display=="new"));assert!(s.validate().is_ok());}}

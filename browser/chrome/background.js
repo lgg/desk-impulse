@@ -10,6 +10,14 @@ async function identity() {
   return id;
 }
 function asTab(t) { return {profile,session,window:t.windowId,tab:t.id,url:t.url || t.pendingUrl || ""}; }
+async function asResult(t) {
+  const w = await chrome.windows.get(t.windowId);
+  return {...asTab(t), focused: !!w.focused, window_bounds: [w.left,w.top,w.width,w.height].every(Number.isFinite) ? {x:w.left,y:w.top,w:w.width,h:w.height}:null};
+}
+async function focusWindow(id) {
+  const w=await chrome.windows.get(id);
+  await chrome.windows.update(id,w.state==="minimized"?{state:"normal",focused:true}:{focused:true});
+}
 function allowed(url) { const u = new URL(url); return ["http:","https:"].includes(u.protocol) && !u.username && !u.password; }
 async function execute(m) {
   if (m.op === "ping") return true;
@@ -20,14 +28,14 @@ async function execute(m) {
     const t = await chrome.tabs.get(m.tab);
     if (t.windowId !== m.window || t.url !== m.url) throw Error("Tab changed or closed");
     await chrome.tabs.update(t.id,{active:true});
-    await chrome.windows.update(t.windowId,{focused:true});
-    return asTab(await chrome.tabs.get(t.id));
+    await focusWindow(t.windowId);
+    return asResult(await chrome.tabs.get(t.id));
   }
   if (m.op === "new_window") {
     const w=await chrome.windows.create({url:m.url,focused:true});
     const tabs=await chrome.tabs.query({windowId:w.id,active:true});
     if (tabs.length!==1) throw Error("New window tab not identifiable");
-    return asTab(tabs[0]);
+    return asResult(tabs[0]);
   }
   let w;
   try { w=await chrome.windows.getLastFocused({windowTypes:["normal"]}); } catch {}
@@ -35,7 +43,7 @@ async function execute(m) {
     if(m.op === "replace") throw Error("No active normal browser window");
     w=await chrome.windows.create({url:m.url,focused:true});
     const [t]=await chrome.tabs.query({windowId:w.id,active:true});
-    return asTab(t);
+    return asResult(t);
   }
   let t;
   if (m.op === "new_tab") t=await chrome.tabs.create({windowId:w.id,url:m.url,active:true});
@@ -44,8 +52,8 @@ async function execute(m) {
     if(!active) throw Error("No active tab");
     t=await chrome.tabs.update(active.id,{url:m.url,active:true});
   } else throw Error("Unknown operation");
-  await chrome.windows.update(w.id,{focused:true});
-  return asTab(t);
+  await focusWindow(w.id);
+  return asResult(t);
 }
 let retryDelay = 1000;
 async function connect() {
