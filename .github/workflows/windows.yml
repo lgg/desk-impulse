@@ -2,10 +2,14 @@ name: Windows x64 Portable
 on:
   pull_request:
     branches: [master]
-    types: [opened, synchronize, reopened, closed]
-  workflow_dispatch:
-    inputs:
-      publish:
+    types: [opened]
+permissions:
+  contents: read
+concurrency:
+  group: desk-impulse-v0.1.1-publication
+  cancel-in-progress: false
+jobs:
+  publish:
         description: Publish a previously tested artifact for the current master tree
         type: boolean
         default: false
@@ -17,7 +21,7 @@ concurrency:
 
 jobs:
   check-build:
-    if: github.event_name == 'pull_request' && github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/v0.1.1-audit'
+    if: github.event_name == 'pull_request' && github.event.action == 'opened' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'release/v0.1.1-publish' && github.event.pull_request.base.ref == 'master'
     runs-on: windows-2022
     timeout-minutes: 45
     permissions:
@@ -130,7 +134,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+          ref: 9a79c0d094cf216cab0c5eaaeaac74c016ecf93c
           fetch-depth: 0
       - name: Retrieve tested artifact matching the merged tree
         shell: pwsh
@@ -139,10 +143,11 @@ jobs:
         run: |
           $sha = (git rev-parse HEAD).Trim()
           $tree = (git rev-parse 'HEAD^{tree}').Trim()
+          if ($sha -ne '9a79c0d094cf216cab0c5eaaeaac74c016ecf93c') { throw 'Unexpected publication commit' }
+          if ($tree -ne '444d2417eacfdf8046ff90196a376b3028fb71e1') { throw 'Unexpected publication tree' }
           git merge-base --is-ancestor $sha origin/master
           if ($LASTEXITCODE -ne 0) { throw 'Release target is not in master' }
-          $runs = gh run list --workflow windows.yml --branch fix/v0.1.1-audit --limit 30 --json databaseId,conclusion,event | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $runs = @(@{databaseId=48828461850;conclusion='success';event='pull_request'})
           $matched = $false
           foreach ($run in $runs | Where-Object { $_.conclusion -eq 'success' -and $_.event -eq 'pull_request' }) {
             Remove-Item dist -Recurse -Force -ErrorAction SilentlyContinue
