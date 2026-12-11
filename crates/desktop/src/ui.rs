@@ -1,374 +1,1706 @@
-use crate::{runtime::{Client,Event,Job},win};
-use desk_impulse_core::{*,geometry::{self,Rect}};
-use eframe::egui::{self,Color32,RichText,Ui,Vec2};
-use std::{path::PathBuf,sync::{Arc,atomic::Ordering},time::Duration};
-use tray_icon::{TrayIcon,TrayIconBuilder,Icon,menu::{Menu,MenuItem,MenuEvent}};
-const ACCENT:Color32=Color32::from_rgb(217,119,66);
-const ICON:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/icon.rgba"));
-fn t(key:&str)->String{
+use crate::{
+    runtime::{Client, Event, Job},
+    win,
+};
+use desk_impulse_core::{
+    geometry::{self, Rect},
+    *,
+};
+use eframe::egui::{self, Color32, RichText, Ui, Vec2};
+use std::{
+    path::PathBuf,
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
+use tray_icon::{
+    menu::{Menu, MenuEvent, MenuItem},
+    Icon, TrayIcon, TrayIconBuilder,
+};
+const ACCENT: Color32 = Color32::from_rgb(217, 119, 66);
+const ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon.rgba"));
+fn t(key: &str) -> String {
     use std::sync::OnceLock;
-    static LOCALE:OnceLock<std::collections::BTreeMap<String,String>>=OnceLock::new();
-    LOCALE.get_or_init(||serde_json::from_str(include_str!("../locales/en.json")).unwrap_or_default()).get(key).cloned().unwrap_or_else(||key.to_owned())
+    static LOCALE: OnceLock<std::collections::BTreeMap<String, String>> = OnceLock::new();
+    LOCALE
+        .get_or_init(|| {
+            serde_json::from_str(include_str!("../locales/en.json")).unwrap_or_default()
+        })
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| key.to_owned())
 }
-fn fresh()->String{crate::bridge::token().unwrap_or_else(|_|format!("local-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()))}
-fn new_action(kind:usize,s:&Settings)->Action{
-    let display=s.display_names.keys().next().cloned().unwrap_or_default();
-    match kind{
-        0=>Action::Launch{executable:"wt.exe".into(),args:vec![],cwd:String::new(),mode:LaunchMode::FocusOrLaunch,elevated:false,placement:None},
-        1=>Action::Focus{window:WindowTarget::Foreground,toggle:false,placement:None},
-        2=>Action::Browser{url:"https://example.com/".into(),profile:None,mode:BrowserMode::NewTab,fallback:BrowserMode::NewTab,system:true,selected:None,placement:None},
-        3=>Action::Arrange{selection:WindowSelection{rule:Selection::Recent,count:3,executable_filter:String::new(),include_minimized:false,outputs:vec![]},display:DisplayTarget::Cursor,layout:Layout::Columns(3),gap:8,padding:8},
-        4=>Action::Transfer{window:WindowTarget::Foreground,display,group:false,include_minimized:false},
-        5=>Action::Swap{first:display,second:String::new(),include_minimized:false},
-        6=>Action::CopySnippet{snippet:s.snippets.first().map(|x|x.id.clone()).unwrap_or_default()},
-        7=>Action::Command{executable:String::new(),args:vec![],cwd:String::new(),elevated:false},
-        8=>Action::Workflow{steps:vec![]},
-        _=>Action::Undo
+fn fresh() -> String {
+    crate::bridge::token().unwrap_or_else(|_| {
+        format!(
+            "local-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        )
+    })
+}
+fn new_action(kind: usize, s: &Settings) -> Action {
+    let display = s.display_names.keys().next().cloned().unwrap_or_default();
+    match kind {
+        0 => Action::Launch {
+            executable: "wt.exe".into(),
+            args: vec![],
+            cwd: String::new(),
+            mode: LaunchMode::FocusOrLaunch,
+            elevated: false,
+            placement: None,
+        },
+        1 => Action::Focus {
+            window: WindowTarget::Foreground,
+            toggle: false,
+            placement: None,
+        },
+        2 => Action::Browser {
+            url: "https://example.com/".into(),
+            profile: None,
+            mode: BrowserMode::NewTab,
+            fallback: BrowserMode::NewTab,
+            system: true,
+            selected: None,
+            placement: None,
+        },
+        3 => Action::Arrange {
+            selection: WindowSelection {
+                rule: Selection::Recent,
+                count: 3,
+                executable_filter: String::new(),
+                include_minimized: false,
+                outputs: vec![],
+            },
+            display: DisplayTarget::Cursor,
+            layout: Layout::Columns(3),
+            gap: 8,
+            padding: 8,
+        },
+        4 => Action::Transfer {
+            window: WindowTarget::Foreground,
+            display,
+            group: false,
+            include_minimized: false,
+        },
+        5 => Action::Swap {
+            first: display,
+            second: String::new(),
+            include_minimized: false,
+        },
+        6 => Action::CopySnippet {
+            snippet: s.snippets.first().map(|x| x.id.clone()).unwrap_or_default(),
+        },
+        7 => Action::Command {
+            executable: String::new(),
+            args: vec![],
+            cwd: String::new(),
+            elevated: false,
+        },
+        8 => Action::Workflow { steps: vec![] },
+        _ => Action::Undo,
     }
 }
-const KINDS:[&str;10]=["Application","Window","Browser","Arrange windows","Transfer display","Swap displays","Copy snippet","Command","Workflow","Undo layout"];
-fn kind(a:&Action)->usize{match a{Action::Launch{..}=>0,Action::Focus{..}=>1,Action::Browser{..}=>2,Action::Arrange{..}=>3,Action::Transfer{..}=>4,Action::Swap{..}=>5,Action::CopySnippet{..}=>6,Action::Command{..}=>7,Action::Workflow{..}=>8,Action::Undo=>9}}
-fn section(ui:&mut Ui,title:&str,body:&str){ui.heading(t(title));ui.label(RichText::new(t(body)).weak());ui.add_space(12.0);}
-fn text_field(ui:&mut Ui,label:&str,value:&mut String){ui.label(t(label));ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY));}
-fn multiline(ui:&mut Ui,label:&str,value:&mut String,rows:usize){ui.label(t(label));ui.add(egui::TextEdit::multiline(value).desired_rows(rows).desired_width(f32::INFINITY));}
-fn combo<T:Clone+PartialEq>(ui:&mut Ui,id:&str,label:&str,value:&mut T,choices:&[(T,&str)]){
-    ui.label(t(label));let shown=choices.iter().find(|(v,_)|v==value).map(|(_,l)|t(l)).unwrap_or_else(||t("Select"));
-    egui::ComboBox::from_id_salt(id).selected_text(shown).width(ui.available_width().min(420.0)).show_ui(ui,|ui|{for(v,l)in choices{ui.selectable_value(value,v.clone(),t(l));}});
-}
-fn display_name(id:&str,s:&Settings,displays:&[Display])->String{
-    s.display_names.get(id).cloned().or_else(||displays.iter().find(|d|d.id==id).map(|d|d.label.clone())).unwrap_or_else(||if id.is_empty(){t("Select display")}else{t("Disconnected display")})
-}
-fn display_picker(ui:&mut Ui,id:&str,value:&mut String,s:&Settings,displays:&[Display]){
-    egui::ComboBox::from_id_salt(id).selected_text(display_name(value,s,displays)).width(ui.available_width().min(420.0)).show_ui(ui,|ui|{
-        for d in displays{ui.selectable_value(value,d.id.clone(),display_name(&d.id,s,displays));}
-        for (id,name) in &s.display_names{if !displays.iter().any(|d|&d.id==id){ui.selectable_value(value,id.clone(),format!("{name} · {}",t("Disconnected")));}}
-    });
-}
-fn target_display(ui:&mut Ui,id:&str,v:&mut DisplayTarget,s:&Settings,ds:&[Display],existing:bool){
-    let mut options=vec![(DisplayTarget::Cursor,"Cursor at invocation"),(DisplayTarget::Foreground,"Foreground display"),(DisplayTarget::Primary,"Primary display")];
-    if existing{options.push((DisplayTarget::Existing,"Existing window display"));}
-    options.push((DisplayTarget::Named(match v{DisplayTarget::Named(id)=>id.clone(),_=>String::new()}),"Named display"));
-    combo(ui,id,"Target display",v,&options);
-    if let DisplayTarget::Named(id)=v{display_picker(ui,"named_target",id,s,ds);}
-}
-fn placement(ui:&mut Ui,p:&mut Option<Placement>,s:&Settings,ds:&[Display]){
-    let mut enabled=p.is_some();if ui.checkbox(&mut enabled,t("Smart placement")).changed(){*p=enabled.then(||Placement{display:DisplayTarget::Cursor,move_existing:false,size:None,center:true});}
-    if let Some(p)=p{
-        target_display(ui,"placement_display",&mut p.display,s,ds,true);
-        ui.checkbox(&mut p.move_existing,t("Move reused windows"));
-        ui.checkbox(&mut p.center,t("Center on invocation cursor"));
-        let mut resize=p.size.is_some();if ui.checkbox(&mut resize,t("Set window size")).changed(){p.size=resize.then_some([900,600]);}
-        if let Some(size)=&mut p.size{ui.horizontal(|ui|{ui.add(egui::DragValue::new(&mut size[0]).range(100..=7680).prefix("W "));ui.add(egui::DragValue::new(&mut size[1]).range(100..=4320).prefix("H "));});}
+const KINDS: [&str; 10] = [
+    "Application",
+    "Window",
+    "Browser",
+    "Arrange windows",
+    "Transfer display",
+    "Swap displays",
+    "Copy snippet",
+    "Command",
+    "Workflow",
+    "Undo layout",
+];
+fn kind(a: &Action) -> usize {
+    match a {
+        Action::Launch { .. } => 0,
+        Action::Focus { .. } => 1,
+        Action::Browser { .. } => 2,
+        Action::Arrange { .. } => 3,
+        Action::Transfer { .. } => 4,
+        Action::Swap { .. } => 5,
+        Action::CopySnippet { .. } => 6,
+        Action::Command { .. } => 7,
+        Action::Workflow { .. } => 8,
+        Action::Undo => 9,
     }
 }
-fn window_picker(ui:&mut Ui,v:&mut WindowTarget,windows:&[Window],s:&Settings,query:&mut String,icons:&std::collections::BTreeMap<String,egui::TextureHandle>){
-    ui.horizontal_wrapped(|ui|{
-        if ui.selectable_label(matches!(v,WindowTarget::Foreground),t("Foreground")).clicked(){*v=WindowTarget::Foreground;}
-        if ui.selectable_label(matches!(v,WindowTarget::Exact(_)),t("Specific window")).clicked()&&!matches!(v,WindowTarget::Exact(_)){*v=WindowTarget::Exact(WindowId::default());}
-        if ui.selectable_label(matches!(v,WindowTarget::Durable{..}),t("Durable exact match")).clicked()&&!matches!(v,WindowTarget::Durable{..}){*v=WindowTarget::Durable{executable:String::new(),title:String::new(),elevated:None};}
-        if ui.selectable_label(matches!(v,WindowTarget::Output(_)),t("Workflow output")).clicked()&&!matches!(v,WindowTarget::Output(_)){*v=WindowTarget::Output(String::new());}
-    });
-    match v{
-        WindowTarget::Exact(id)=>{
-            text_field(ui,"Search windows",query);
-            let needle=query.to_lowercase();let shown=windows.iter().find(|w|&w.id==id).map(|w|w.title.clone()).unwrap_or_else(||t("Select live window"));
-            egui::ComboBox::from_id_salt("specific_window").selected_text(shown).width(ui.available_width().min(550.0)).show_ui(ui,|ui|{
-                for w in windows.iter().filter(|w|format!("{} {}",w.title,w.executable).to_lowercase().contains(&needle)){
-                    ui.horizontal(|ui|{if let Some(icon)=icons.get(&w.executable){ui.image((icon.id(),Vec2::splat(18.0)));}ui.selectable_value(id,w.id.clone(),format!("{} · {}{}",w.title,std::path::Path::new(&w.executable).file_name().unwrap_or_default().to_string_lossy(),if w.elevated==Some(true){" · Admin"}else{""}));});
+fn section(ui: &mut Ui, title: &str, body: &str) {
+    ui.heading(t(title));
+    ui.label(RichText::new(t(body)).weak());
+    ui.add_space(12.0);
+}
+fn text_field(ui: &mut Ui, label: &str, value: &mut String) {
+    ui.label(t(label));
+    ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY));
+}
+fn multiline(ui: &mut Ui, label: &str, value: &mut String, rows: usize) {
+    ui.label(t(label));
+    ui.add(
+        egui::TextEdit::multiline(value)
+            .desired_rows(rows)
+            .desired_width(f32::INFINITY),
+    );
+}
+fn combo<T: Clone + PartialEq>(
+    ui: &mut Ui,
+    id: &str,
+    label: &str,
+    value: &mut T,
+    choices: &[(T, &str)],
+) {
+    ui.label(t(label));
+    let shown = choices
+        .iter()
+        .find(|(v, _)| v == value)
+        .map(|(_, l)| t(l))
+        .unwrap_or_else(|| t("Select"));
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(shown)
+        .width(ui.available_width().min(420.0))
+        .show_ui(ui, |ui| {
+            for (v, l) in choices {
+                ui.selectable_value(value, v.clone(), t(l));
+            }
+        });
+}
+fn display_name(id: &str, s: &Settings, displays: &[Display]) -> String {
+    s.display_names
+        .get(id)
+        .cloned()
+        .or_else(|| {
+            displays
+                .iter()
+                .find(|d| d.id == id)
+                .map(|d| d.label.clone())
+        })
+        .unwrap_or_else(|| {
+            if id.is_empty() {
+                t("Select display")
+            } else {
+                t("Disconnected display")
+            }
+        })
+}
+fn display_picker(ui: &mut Ui, id: &str, value: &mut String, s: &Settings, displays: &[Display]) {
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(display_name(value, s, displays))
+        .width(ui.available_width().min(420.0))
+        .show_ui(ui, |ui| {
+            for d in displays {
+                ui.selectable_value(value, d.id.clone(), display_name(&d.id, s, displays));
+            }
+            for (id, name) in &s.display_names {
+                if !displays.iter().any(|d| &d.id == id) {
+                    ui.selectable_value(
+                        value,
+                        id.clone(),
+                        format!("{name} · {}", t("Disconnected")),
+                    );
                 }
+            }
+        });
+}
+fn target_display(
+    ui: &mut Ui,
+    id: &str,
+    v: &mut DisplayTarget,
+    s: &Settings,
+    ds: &[Display],
+    existing: bool,
+) {
+    let mut options = vec![
+        (DisplayTarget::Cursor, "Cursor at invocation"),
+        (DisplayTarget::Foreground, "Foreground display"),
+        (DisplayTarget::Primary, "Primary display"),
+    ];
+    if existing {
+        options.push((DisplayTarget::Existing, "Existing window display"));
+    }
+    options.push((
+        DisplayTarget::Named(match v {
+            DisplayTarget::Named(id) => id.clone(),
+            _ => String::new(),
+        }),
+        "Named display",
+    ));
+    combo(ui, id, "Target display", v, &options);
+    if let DisplayTarget::Named(id) = v {
+        display_picker(ui, "named_target", id, s, ds);
+    }
+}
+fn placement(ui: &mut Ui, p: &mut Option<Placement>, s: &Settings, ds: &[Display]) {
+    let mut enabled = p.is_some();
+    if ui.checkbox(&mut enabled, t("Smart placement")).changed() {
+        *p = enabled.then(|| Placement {
+            display: DisplayTarget::Cursor,
+            move_existing: false,
+            size: None,
+            center: true,
+        });
+    }
+    if let Some(p) = p {
+        target_display(ui, "placement_display", &mut p.display, s, ds, true);
+        ui.checkbox(&mut p.move_existing, t("Move reused windows"));
+        ui.checkbox(&mut p.center, t("Center on invocation cursor"));
+        let mut resize = p.size.is_some();
+        if ui.checkbox(&mut resize, t("Set window size")).changed() {
+            p.size = resize.then_some([900, 600]);
+        }
+        if let Some(size) = &mut p.size {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::DragValue::new(&mut size[0])
+                        .range(100..=7680)
+                        .prefix("W "),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut size[1])
+                        .range(100..=4320)
+                        .prefix("H "),
+                );
             });
         }
-        WindowTarget::Durable{executable,title,elevated}=>{
-            ui.label(t("Match executable, exact title and elevation; ambiguity is rejected."));
-            text_field(ui,"Search windows",query);
-            egui::ComboBox::from_id_salt("durable_window").selected_text(if title.is_empty(){t("Select live window")}else{title.clone()}).show_ui(ui,|ui|{
-                for w in windows.iter().filter(|w|format!("{} {}",w.title,w.executable).to_lowercase().contains(&query.to_lowercase())){
-                    if ui.selectable_label(false,&w.title).clicked(){*executable=w.executable.clone();*title=w.title.clone();*elevated=w.elevated;}
-                }
-            });
-        }
-        WindowTarget::Output(id)=>action_picker(ui,"output_target",id,s),
-        _=>{}
     }
 }
-fn action_picker(ui:&mut Ui,id:&str,value:&mut String,s:&Settings){
-    let title=s.actions.iter().find(|a|&a.id==value).map(|a|a.name.clone()).unwrap_or_else(||t("Select action"));
-    egui::ComboBox::from_id_salt(id).selected_text(title).width(ui.available_width().min(500.0)).show_ui(ui,|ui|{for a in &s.actions{if !matches!(a.action,Action::Workflow{..}){ui.selectable_value(value,a.id.clone(),&a.name);}}});
-}
-fn args_editor(ui:&mut Ui,args:&mut Vec<String>){
-    ui.label(t("Arguments · one field per argument"));
-    let mut remove=None;
-    for (i,arg) in args.iter_mut().enumerate(){ui.horizontal(|ui|{ui.add(egui::TextEdit::singleline(arg).desired_width((ui.available_width()-42.0).max(80.0)));if ui.small_button("−").clicked(){remove=Some(i);}});}
-    if let Some(i)=remove{args.remove(i);}
-    if ui.button(t("Add argument")).clicked(){args.push(String::new());}
-}
-fn preview(ui:&mut Ui,layout:&Layout,count:usize,gap:i32,padding:i32){
-    let w=ui.available_width().min(480.0);let(rect,_)=ui.allocate_exact_size(Vec2::new(w,140.0),egui::Sense::hover());
-    ui.painter().rect_filled(rect,8.0,ui.visuals().faint_bg_color);
-    let area=Rect{x:0,y:0,w:1000,h:480};if let Ok(cells)=geometry::cells(area,layout,count,gap,padding){
-        for(i,c)in cells.iter().enumerate(){let p=rect.min+Vec2::new(c.x as f32/1000.0*w,c.y as f32/480.0*140.0);let r=egui::Rect::from_min_size(p,Vec2::new(c.w as f32/1000.0*w,c.h as f32/480.0*140.0)).shrink(2.0);ui.painter().rect_filled(r,5.0,ACCENT.gamma_multiply(0.55));ui.painter().text(r.center(),egui::Align2::CENTER_CENTER,(i+1).to_string(),egui::FontId::proportional(14.0),ui.visuals().text_color());}
-    }
-}
-fn edit_action(ui:&mut Ui,a:&mut Action,s:&Settings,windows:&[Window],ds:&[Display],tabs:&[TabId],query:&mut String,icons:&std::collections::BTreeMap<String,egui::TextureHandle>){
-    match a{
-        Action::Launch{executable,args,cwd,mode,elevated,placement:p}=>{
-            ui.horizontal_wrapped(|ui|{for (label,exe,admin)in[("Terminal","wt.exe",false),("Admin Terminal","wt.exe",true),("Task Manager","taskmgr.exe",true),("Chrome","chrome.exe",false)]{if ui.button(t(label)).clicked(){*executable=exe.into();*elevated=admin;*mode=LaunchMode::FocusOrLaunch;}}});
-            text_field(ui,"Executable or full path",executable);args_editor(ui,args);text_field(ui,"Working directory (optional)",cwd);
-            combo(ui,"launch_mode","Launch policy",mode,&[(LaunchMode::AlwaysNew,"Always new"),(LaunchMode::FocusOnly,"Focus only"),(LaunchMode::FocusOrLaunch,"Focus or launch"),(LaunchMode::Toggle,"Toggle visibility")]);
-            ui.checkbox(elevated,t("Run elevated (UAC)"));placement(ui,p,s,ds);
+fn window_picker(
+    ui: &mut Ui,
+    v: &mut WindowTarget,
+    windows: &[Window],
+    s: &Settings,
+    query: &mut String,
+    icons: &std::collections::BTreeMap<String, egui::TextureHandle>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .selectable_label(matches!(v, WindowTarget::Foreground), t("Foreground"))
+            .clicked()
+        {
+            *v = WindowTarget::Foreground;
         }
-        Action::Focus{window,toggle,placement:p}=>{window_picker(ui,window,windows,s,query,icons);ui.checkbox(toggle,t("Toggle visibility"));placement(ui,p,s,ds);}
-        Action::Browser{url,profile,mode,fallback,system,selected,placement:p}=>{
-            text_field(ui,"HTTP(S) URL",url);
-            if ui.checkbox(system,t("Use Windows default URL handler")).changed()&&*system{*mode=BrowserMode::NewTab;*profile=None;*selected=None;*p=None;}
-            if !*system{
-                combo(ui,"browser_mode","Browser policy",mode,&[(BrowserMode::NewTab,"New tab"),(BrowserMode::NewWindow,"New window"),(BrowserMode::ReplaceTab,"Replace active tab"),(BrowserMode::FocusOnly,"Focus exact URL only"),(BrowserMode::FocusOrOpen,"Focus exact URL or open")]);
-                if *mode==BrowserMode::FocusOrOpen{combo(ui,"fallback","Fallback",fallback,&[(BrowserMode::NewTab,"New tab"),(BrowserMode::NewWindow,"New window"),(BrowserMode::ReplaceTab,"Replace active tab")]);}
-                egui::ComboBox::from_id_salt("profile").selected_text(profile.as_deref().unwrap_or("Any connected profile")).show_ui(ui,|ui|{
-                    ui.selectable_value(profile,None,t("Any connected profile"));
-                    let mut profiles:Vec<_>=tabs.iter().map(|t|t.profile.clone()).collect();profiles.sort();profiles.dedup();for p in profiles{ui.selectable_value(profile,Some(p.clone()),p);}
-                });
-                text_field(ui,"Search tabs",query);
-                let shown=selected.as_ref().map(|t|t.url.as_str()).unwrap_or("No pinned tab");
-                egui::ComboBox::from_id_salt("tab_pick").selected_text(shown).width(ui.available_width().min(500.0)).show_ui(ui,|ui|{
-                    if ui.selectable_label(selected.is_none(),t("No pinned tab")).clicked(){*selected=None;}
-                    for tab in tabs.iter().filter(|tab|tab.url.to_lowercase().contains(&query.to_lowercase())){
-                        if ui.selectable_label(selected.as_ref().is_some_and(|x|x.tab==tab.tab&&x.profile==tab.profile),&tab.url).clicked(){*selected=Some(tab.clone());*profile=Some(tab.profile.clone());*url=tab.url.clone();*mode=BrowserMode::FocusOnly;}
+        if ui
+            .selectable_label(matches!(v, WindowTarget::Exact(_)), t("Specific window"))
+            .clicked()
+            && !matches!(v, WindowTarget::Exact(_))
+        {
+            *v = WindowTarget::Exact(WindowId::default());
+        }
+        if ui
+            .selectable_label(
+                matches!(v, WindowTarget::Durable { .. }),
+                t("Durable exact match"),
+            )
+            .clicked()
+            && !matches!(v, WindowTarget::Durable { .. })
+        {
+            *v = WindowTarget::Durable {
+                executable: String::new(),
+                title: String::new(),
+                elevated: None,
+            };
+        }
+        if ui
+            .selectable_label(matches!(v, WindowTarget::Output(_)), t("Workflow output"))
+            .clicked()
+            && !matches!(v, WindowTarget::Output(_))
+        {
+            *v = WindowTarget::Output(String::new());
+        }
+    });
+    match v {
+        WindowTarget::Exact(id) => {
+            text_field(ui, "Search windows", query);
+            let needle = query.to_lowercase();
+            let shown = windows
+                .iter()
+                .find(|w| &w.id == id)
+                .map(|w| w.title.clone())
+                .unwrap_or_else(|| t("Select live window"));
+            egui::ComboBox::from_id_salt("specific_window")
+                .selected_text(shown)
+                .width(ui.available_width().min(550.0))
+                .show_ui(ui, |ui| {
+                    for w in windows.iter().filter(|w| {
+                        format!("{} {}", w.title, w.executable)
+                            .to_lowercase()
+                            .contains(&needle)
+                    }) {
+                        ui.horizontal(|ui| {
+                            if let Some(icon) = icons.get(&w.executable) {
+                                ui.image((icon.id(), Vec2::splat(18.0)));
+                            }
+                            ui.selectable_value(
+                                id,
+                                w.id.clone(),
+                                format!(
+                                    "{} · {}{}",
+                                    w.title,
+                                    std::path::Path::new(&w.executable)
+                                        .file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy(),
+                                    if w.elevated == Some(true) {
+                                        " · Admin"
+                                    } else {
+                                        ""
+                                    }
+                                ),
+                            );
+                        });
                     }
-                });placement(ui,p,s,ds);
-                if p.is_some(){ui.label(RichText::new(t("Placement requires an unambiguous native window and may report a partial result.")).weak());}
+                });
+        }
+        WindowTarget::Durable {
+            executable,
+            title,
+            elevated,
+        } => {
+            ui.label(t(
+                "Match executable, exact title and elevation; ambiguity is rejected.",
+            ));
+            text_field(ui, "Search windows", query);
+            egui::ComboBox::from_id_salt("durable_window")
+                .selected_text(if title.is_empty() {
+                    t("Select live window")
+                } else {
+                    title.clone()
+                })
+                .show_ui(ui, |ui| {
+                    for w in windows.iter().filter(|w| {
+                        format!("{} {}", w.title, w.executable)
+                            .to_lowercase()
+                            .contains(&query.to_lowercase())
+                    }) {
+                        if ui.selectable_label(false, &w.title).clicked() {
+                            *executable = w.executable.clone();
+                            *title = w.title.clone();
+                            *elevated = w.elevated;
+                        }
+                    }
+                });
+        }
+        WindowTarget::Output(id) => action_picker(ui, "output_target", id, s),
+        _ => {}
+    }
+}
+fn action_picker(ui: &mut Ui, id: &str, value: &mut String, s: &Settings) {
+    let title = s
+        .actions
+        .iter()
+        .find(|a| &a.id == value)
+        .map(|a| a.name.clone())
+        .unwrap_or_else(|| t("Select action"));
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(title)
+        .width(ui.available_width().min(500.0))
+        .show_ui(ui, |ui| {
+            for a in &s.actions {
+                if !matches!(a.action, Action::Workflow { .. }) {
+                    ui.selectable_value(value, a.id.clone(), &a.name);
+                }
+            }
+        });
+}
+fn args_editor(ui: &mut Ui, args: &mut Vec<String>) {
+    ui.label(t("Arguments · one field per argument"));
+    let mut remove = None;
+    for (i, arg) in args.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(arg)
+                    .desired_width((ui.available_width() - 42.0).max(80.0)),
+            );
+            if ui.small_button("−").clicked() {
+                remove = Some(i);
+            }
+        });
+    }
+    if let Some(i) = remove {
+        args.remove(i);
+    }
+    if ui.button(t("Add argument")).clicked() {
+        args.push(String::new());
+    }
+}
+fn preview(ui: &mut Ui, layout: &Layout, count: usize, gap: i32, padding: i32) {
+    let w = ui.available_width().min(480.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 140.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, 8.0, ui.visuals().faint_bg_color);
+    let area = Rect {
+        x: 0,
+        y: 0,
+        w: 1000,
+        h: 480,
+    };
+    if let Ok(cells) = geometry::cells(area, layout, count, gap, padding) {
+        for (i, c) in cells.iter().enumerate() {
+            let p = rect.min + Vec2::new(c.x as f32 / 1000.0 * w, c.y as f32 / 480.0 * 140.0);
+            let r = egui::Rect::from_min_size(
+                p,
+                Vec2::new(c.w as f32 / 1000.0 * w, c.h as f32 / 480.0 * 140.0),
+            )
+            .shrink(2.0);
+            ui.painter()
+                .rect_filled(r, 5.0, ACCENT.gamma_multiply(0.55));
+            ui.painter().text(
+                r.center(),
+                egui::Align2::CENTER_CENTER,
+                (i + 1).to_string(),
+                egui::FontId::proportional(14.0),
+                ui.visuals().text_color(),
+            );
+        }
+    }
+}
+fn edit_action(
+    ui: &mut Ui,
+    a: &mut Action,
+    s: &Settings,
+    windows: &[Window],
+    ds: &[Display],
+    tabs: &[TabId],
+    query: &mut String,
+    icons: &std::collections::BTreeMap<String, egui::TextureHandle>,
+) {
+    match a {
+        Action::Launch {
+            executable,
+            args,
+            cwd,
+            mode,
+            elevated,
+            placement: p,
+        } => {
+            ui.horizontal_wrapped(|ui| {
+                for (label, exe, admin) in [
+                    ("Terminal", "wt.exe", false),
+                    ("Admin Terminal", "wt.exe", true),
+                    ("Task Manager", "taskmgr.exe", true),
+                    ("Chrome", "chrome.exe", false),
+                ] {
+                    if ui.button(t(label)).clicked() {
+                        *executable = exe.into();
+                        *elevated = admin;
+                        *mode = LaunchMode::FocusOrLaunch;
+                    }
+                }
+            });
+            text_field(ui, "Executable or full path", executable);
+            args_editor(ui, args);
+            text_field(ui, "Working directory (optional)", cwd);
+            combo(
+                ui,
+                "launch_mode",
+                "Launch policy",
+                mode,
+                &[
+                    (LaunchMode::AlwaysNew, "Always new"),
+                    (LaunchMode::FocusOnly, "Focus only"),
+                    (LaunchMode::FocusOrLaunch, "Focus or launch"),
+                    (LaunchMode::Toggle, "Toggle visibility"),
+                ],
+            );
+            ui.checkbox(elevated, t("Run elevated (UAC)"));
+            placement(ui, p, s, ds);
+        }
+        Action::Focus {
+            window,
+            toggle,
+            placement: p,
+        } => {
+            window_picker(ui, window, windows, s, query, icons);
+            ui.checkbox(toggle, t("Toggle visibility"));
+            placement(ui, p, s, ds);
+        }
+        Action::Browser {
+            url,
+            profile,
+            mode,
+            fallback,
+            system,
+            selected,
+            placement: p,
+        } => {
+            text_field(ui, "HTTP(S) URL", url);
+            if ui
+                .checkbox(system, t("Use Windows default URL handler"))
+                .changed()
+                && *system
+            {
+                *mode = BrowserMode::NewTab;
+                *profile = None;
+                *selected = None;
+                *p = None;
+            }
+            if !*system {
+                combo(
+                    ui,
+                    "browser_mode",
+                    "Browser policy",
+                    mode,
+                    &[
+                        (BrowserMode::NewTab, "New tab"),
+                        (BrowserMode::NewWindow, "New window"),
+                        (BrowserMode::ReplaceTab, "Replace active tab"),
+                        (BrowserMode::FocusOnly, "Focus exact URL only"),
+                        (BrowserMode::FocusOrOpen, "Focus exact URL or open"),
+                    ],
+                );
+                if *mode == BrowserMode::FocusOrOpen {
+                    combo(
+                        ui,
+                        "fallback",
+                        "Fallback",
+                        fallback,
+                        &[
+                            (BrowserMode::NewTab, "New tab"),
+                            (BrowserMode::NewWindow, "New window"),
+                            (BrowserMode::ReplaceTab, "Replace active tab"),
+                        ],
+                    );
+                }
+                egui::ComboBox::from_id_salt("profile")
+                    .selected_text(profile.as_deref().unwrap_or("Any connected profile"))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(profile, None, t("Any connected profile"));
+                        let mut profiles: Vec<_> = tabs.iter().map(|t| t.profile.clone()).collect();
+                        profiles.sort();
+                        profiles.dedup();
+                        for p in profiles {
+                            ui.selectable_value(profile, Some(p.clone()), p);
+                        }
+                    });
+                text_field(ui, "Search tabs", query);
+                let shown = selected
+                    .as_ref()
+                    .map(|t| t.url.as_str())
+                    .unwrap_or("No pinned tab");
+                egui::ComboBox::from_id_salt("tab_pick")
+                    .selected_text(shown)
+                    .width(ui.available_width().min(500.0))
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(selected.is_none(), t("No pinned tab"))
+                            .clicked()
+                        {
+                            *selected = None;
+                        }
+                        for tab in tabs
+                            .iter()
+                            .filter(|tab| tab.url.to_lowercase().contains(&query.to_lowercase()))
+                        {
+                            if ui
+                                .selectable_label(
+                                    selected.as_ref().is_some_and(|x| {
+                                        x.tab == tab.tab && x.profile == tab.profile
+                                    }),
+                                    &tab.url,
+                                )
+                                .clicked()
+                            {
+                                *selected = Some(tab.clone());
+                                *profile = Some(tab.profile.clone());
+                                *url = tab.url.clone();
+                                *mode = BrowserMode::FocusOnly;
+                            }
+                        }
+                    });
+                placement(ui, p, s, ds);
+                if p.is_some() {
+                    ui.label(RichText::new(t("Placement requires an unambiguous native window and may report a partial result.")).weak());
+                }
             }
         }
-        Action::Arrange{selection,display,layout,gap,padding}=>{
-            combo(ui,"selection","Window selection",&mut selection.rule,&[(Selection::Recent,"Actual activation history"),(Selection::ZOrder,"Current Z-order"),(Selection::Visible,"Visible windows on target display"),(Selection::WorkflowOutputs,"Specific workflow outputs")]);
-            if selection.rule==Selection::WorkflowOutputs{let mut remove=None;for(i,id)in selection.outputs.iter_mut().enumerate(){ui.push_id(i,|ui|{action_picker(ui,"layout_output",id,s);if ui.small_button(t("Remove")).clicked(){remove=Some(i);}});}if let Some(i)=remove{selection.outputs.remove(i);}if ui.button(t("Add output")).clicked(){selection.outputs.push(String::new());}}
-            ui.horizontal(|ui|{ui.label(t("Window count"));ui.add(egui::DragValue::new(&mut selection.count).range(1..=64));});
-            text_field(ui,"Executable filter (optional)",&mut selection.executable_filter);ui.checkbox(&mut selection.include_minimized,t("Include minimized windows"));
-            target_display(ui,"layout_target",display,s,ds,false);
-            let mut k=match layout{Layout::Columns(_)=>0,Layout::Rows(_)=>1,Layout::Grid{..}=>2,Layout::Auto=>3};let old=k;
-            combo(ui,"layout_kind","Layout",&mut k,&[(0,"Columns"),(1,"Rows"),(2,"Grid"),(3,"Automatic grid")]);
-            if k!=old{*layout=match k{0=>Layout::Columns(3),1=>Layout::Rows(2),2=>Layout::Grid{columns:3,rows:2},_=>Layout::Auto};}
-            match layout{Layout::Columns(n)|Layout::Rows(n)=>{ui.add(egui::DragValue::new(n).range(1..=64));},Layout::Grid{columns,rows}=>{ui.horizontal(|ui|{ui.add(egui::DragValue::new(columns).range(1..=8).prefix("Columns "));ui.add(egui::DragValue::new(rows).range(1..=8).prefix("Rows "));});},_=>{}}
-            ui.horizontal(|ui|{ui.add(egui::DragValue::new(gap).range(0..=200).prefix("Gap "));ui.add(egui::DragValue::new(padding).range(0..=200).prefix("Padding "));});preview(ui,layout,selection.count,*gap,*padding);
+        Action::Arrange {
+            selection,
+            display,
+            layout,
+            gap,
+            padding,
+        } => {
+            combo(
+                ui,
+                "selection",
+                "Window selection",
+                &mut selection.rule,
+                &[
+                    (Selection::Recent, "Actual activation history"),
+                    (Selection::ZOrder, "Current Z-order"),
+                    (Selection::Visible, "Visible windows on target display"),
+                    (Selection::WorkflowOutputs, "Specific workflow outputs"),
+                ],
+            );
+            if selection.rule == Selection::WorkflowOutputs {
+                let mut remove = None;
+                for (i, id) in selection.outputs.iter_mut().enumerate() {
+                    ui.push_id(i, |ui| {
+                        action_picker(ui, "layout_output", id, s);
+                        if ui.small_button(t("Remove")).clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = remove {
+                    selection.outputs.remove(i);
+                }
+                if ui.button(t("Add output")).clicked() {
+                    selection.outputs.push(String::new());
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.label(t("Window count"));
+                ui.add(egui::DragValue::new(&mut selection.count).range(1..=64));
+            });
+            text_field(
+                ui,
+                "Executable filter (optional)",
+                &mut selection.executable_filter,
+            );
+            ui.checkbox(
+                &mut selection.include_minimized,
+                t("Include minimized windows"),
+            );
+            target_display(ui, "layout_target", display, s, ds, false);
+            let mut k = match layout {
+                Layout::Columns(_) => 0,
+                Layout::Rows(_) => 1,
+                Layout::Grid { .. } => 2,
+                Layout::Auto => 3,
+            };
+            let old = k;
+            combo(
+                ui,
+                "layout_kind",
+                "Layout",
+                &mut k,
+                &[
+                    (0, "Columns"),
+                    (1, "Rows"),
+                    (2, "Grid"),
+                    (3, "Automatic grid"),
+                ],
+            );
+            if k != old {
+                *layout = match k {
+                    0 => Layout::Columns(3),
+                    1 => Layout::Rows(2),
+                    2 => Layout::Grid {
+                        columns: 3,
+                        rows: 2,
+                    },
+                    _ => Layout::Auto,
+                };
+            }
+            match layout {
+                Layout::Columns(n) | Layout::Rows(n) => {
+                    ui.add(egui::DragValue::new(n).range(1..=64));
+                }
+                Layout::Grid { columns, rows } => {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(columns)
+                                .range(1..=8)
+                                .prefix("Columns "),
+                        );
+                        ui.add(egui::DragValue::new(rows).range(1..=8).prefix("Rows "));
+                    });
+                }
+                _ => {}
+            }
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(gap).range(0..=200).prefix("Gap "));
+                ui.add(
+                    egui::DragValue::new(padding)
+                        .range(0..=200)
+                        .prefix("Padding "),
+                );
+            });
+            preview(ui, layout, selection.count, *gap, *padding);
         }
-        Action::Transfer{window,display,group,include_minimized}=>{window_picker(ui,window,windows,s,query,icons);ui.label(t("Destination display"));display_picker(ui,"transfer",display,s,ds);ui.checkbox(group,t("Move entire display group"));ui.checkbox(include_minimized,t("Include minimized windows"));}
-        Action::Swap{first,second,include_minimized}=>{ui.label(t("First display"));display_picker(ui,"first",first,s,ds);ui.label(t("Second display"));display_picker(ui,"second",second,s,ds);ui.checkbox(include_minimized,t("Include minimized windows"));}
-        Action::CopySnippet{snippet}=>{
-            let title=s.snippets.iter().find(|x|&x.id==snippet).map(|x|x.name.clone()).unwrap_or_else(||t("Select snippet"));
-            egui::ComboBox::from_id_salt("snippet_select").selected_text(title).show_ui(ui,|ui|{for x in &s.snippets{ui.selectable_value(snippet,x.id.clone(),&x.name);}});
+        Action::Transfer {
+            window,
+            display,
+            group,
+            include_minimized,
+        } => {
+            window_picker(ui, window, windows, s, query, icons);
+            ui.label(t("Destination display"));
+            display_picker(ui, "transfer", display, s, ds);
+            ui.checkbox(group, t("Move entire display group"));
+            ui.checkbox(include_minimized, t("Include minimized windows"));
+        }
+        Action::Swap {
+            first,
+            second,
+            include_minimized,
+        } => {
+            ui.label(t("First display"));
+            display_picker(ui, "first", first, s, ds);
+            ui.label(t("Second display"));
+            display_picker(ui, "second", second, s, ds);
+            ui.checkbox(include_minimized, t("Include minimized windows"));
+        }
+        Action::CopySnippet { snippet } => {
+            let title = s
+                .snippets
+                .iter()
+                .find(|x| &x.id == snippet)
+                .map(|x| x.name.clone())
+                .unwrap_or_else(|| t("Select snippet"));
+            egui::ComboBox::from_id_salt("snippet_select")
+                .selected_text(title)
+                .show_ui(ui, |ui| {
+                    for x in &s.snippets {
+                        ui.selectable_value(snippet, x.id.clone(), &x.name);
+                    }
+                });
             ui.label(RichText::new(t("Copies configured text only. No paste or history.")).weak());
         }
-        Action::Command{executable,args,cwd,elevated}=>{text_field(ui,"Executable or full path",executable);args_editor(ui,args);text_field(ui,"Working directory (optional)",cwd);ui.checkbox(elevated,t("Run elevated (UAC)"));}
-        Action::Workflow{steps}=>{
-            let mut remove=None;let mut move_step=None;
-            let len=steps.len();
-            for(i,step)in steps.iter_mut().enumerate(){ui.push_id(i,|ui|{ui.group(|ui|{
-                ui.horizontal(|ui|{ui.strong(format!("{} {}",t("Step"),i+1));if ui.small_button("↑").clicked()&&i>0{move_step=Some((i,i-1));}if ui.small_button("↓").clicked()&&i+1<len{move_step=Some((i,i+1));}if ui.small_button("−").clicked(){remove=Some(i);}});
-                action_picker(ui,"step",&mut step.action,s);
-                let mut k=match step.condition{Condition::Always=>0,Condition::WindowExists(_)=>1,Condition::DisplayExists(_)=>2,Condition::UrlExists(_)=>3,Condition::PreviousSucceeded=>4};let old=k;
-                combo(ui,"condition","Condition",&mut k,&[(0,"Always"),(1,"Window exists"),(2,"Display available"),(3,"Exact URL exists"),(4,"Previous succeeded")]);
-                if k!=old{step.condition=match k{1=>Condition::WindowExists(WindowTarget::Foreground),2=>Condition::DisplayExists(String::new()),3=>Condition::UrlExists("https://example.com/".into()),4=>Condition::PreviousSucceeded,_=>Condition::Always};}
-                match &mut step.condition{Condition::WindowExists(w)=>window_picker(ui,w,windows,s,query,icons),Condition::DisplayExists(d)=>display_picker(ui,"condition_display",d,s,ds),Condition::UrlExists(url)=>text_field(ui,"Exact URL",url),_=>{}}
-                ui.add(egui::DragValue::new(&mut step.timeout_ms).range(1..=300000).suffix(" ms"));ui.checkbox(&mut step.continue_on_error,t("Continue on error"));
-            });});}
-            if let Some(i)=remove{steps.remove(i);}else if let Some((a,b))=move_step{steps.swap(a,b);}
-            if ui.button(t("Add workflow step")).clicked(){steps.push(Step{action:String::new(),condition:Condition::Always,continue_on_error:false,timeout_ms:15000});}
+        Action::Command {
+            executable,
+            args,
+            cwd,
+            elevated,
+        } => {
+            text_field(ui, "Executable or full path", executable);
+            args_editor(ui, args);
+            text_field(ui, "Working directory (optional)", cwd);
+            ui.checkbox(elevated, t("Run elevated (UAC)"));
         }
-        Action::Undo=>{ui.label(t("Restore the previous layout or display transfer."));}
+        Action::Workflow { steps } => {
+            let mut remove = None;
+            let mut move_step = None;
+            let len = steps.len();
+            for (i, step) in steps.iter_mut().enumerate() {
+                ui.push_id(i, |ui| {
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong(format!("{} {}", t("Step"), i + 1));
+                            if ui.small_button("↑").clicked() && i > 0 {
+                                move_step = Some((i, i - 1));
+                            }
+                            if ui.small_button("↓").clicked() && i + 1 < len {
+                                move_step = Some((i, i + 1));
+                            }
+                            if ui.small_button("−").clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                        action_picker(ui, "step", &mut step.action, s);
+                        let mut k = match step.condition {
+                            Condition::Always => 0,
+                            Condition::WindowExists(_) => 1,
+                            Condition::DisplayExists(_) => 2,
+                            Condition::UrlExists(_) => 3,
+                            Condition::PreviousSucceeded => 4,
+                        };
+                        let old = k;
+                        combo(
+                            ui,
+                            "condition",
+                            "Condition",
+                            &mut k,
+                            &[
+                                (0, "Always"),
+                                (1, "Window exists"),
+                                (2, "Display available"),
+                                (3, "Exact URL exists"),
+                                (4, "Previous succeeded"),
+                            ],
+                        );
+                        if k != old {
+                            step.condition = match k {
+                                1 => Condition::WindowExists(WindowTarget::Foreground),
+                                2 => Condition::DisplayExists(String::new()),
+                                3 => Condition::UrlExists("https://example.com/".into()),
+                                4 => Condition::PreviousSucceeded,
+                                _ => Condition::Always,
+                            };
+                        }
+                        match &mut step.condition {
+                            Condition::WindowExists(w) => {
+                                window_picker(ui, w, windows, s, query, icons)
+                            }
+                            Condition::DisplayExists(d) => {
+                                display_picker(ui, "condition_display", d, s, ds)
+                            }
+                            Condition::UrlExists(url) => text_field(ui, "Exact URL", url),
+                            _ => {}
+                        }
+                        ui.add(
+                            egui::DragValue::new(&mut step.timeout_ms)
+                                .range(1..=300000)
+                                .suffix(" ms"),
+                        );
+                        ui.checkbox(&mut step.continue_on_error, t("Continue on error"));
+                    });
+                });
+            }
+            if let Some(i) = remove {
+                steps.remove(i);
+            } else if let Some((a, b)) = move_step {
+                steps.swap(a, b);
+            }
+            if ui.button(t("Add workflow step")).clicked() {
+                steps.push(Step {
+                    action: String::new(),
+                    condition: Condition::Always,
+                    continue_on_error: false,
+                    timeout_ms: 15000,
+                });
+            }
+        }
+        Action::Undo => {
+            ui.label(t("Restore the previous layout or display transfer."));
+        }
     }
 }
-struct Desktop{
-    client:Client,draft:Settings,saved:Settings,page:usize,action:Option<String>,snippet:Option<String>,filter:String,picker_filter:String,
-    windows:Vec<Window>,displays:Vec<Display>,tabs:Vec<TabId>,icons:std::collections::BTreeMap<String,egui::TextureHandle>,new_kind:usize,recording:Option<String>,record_ready:bool,record_new:bool,rebind:std::collections::BTreeMap<String,String>,
-    status:String,history:Vec<String>,path:String,extension_id:String,paused:bool,theme:Option<bool>,quit:bool,shown:bool,
-    _tray:TrayIcon,open:MenuItem,pause:MenuItem,exit:MenuItem,menu_events:std::sync::mpsc::Receiver<MenuEvent>,tray_events:std::sync::mpsc::Receiver<tray_icon::TrayIconEvent>,brand:egui::TextureHandle,
+struct Desktop {
+    client: Client,
+    draft: Settings,
+    saved: Settings,
+    page: usize,
+    action: Option<String>,
+    snippet: Option<String>,
+    filter: String,
+    picker_filter: String,
+    windows: Vec<Window>,
+    displays: Vec<Display>,
+    tabs: Vec<TabId>,
+    icons: std::collections::BTreeMap<String, egui::TextureHandle>,
+    new_kind: usize,
+    recording: Option<String>,
+    record_ready: bool,
+    record_new: bool,
+    rebind: std::collections::BTreeMap<String, String>,
+    status: String,
+    history: Vec<String>,
+    path: String,
+    extension_id: String,
+    paused: bool,
+    theme: Option<bool>,
+    quit: bool,
+    shown: bool,
+    _tray: TrayIcon,
+    open: MenuItem,
+    pause: MenuItem,
+    exit: MenuItem,
+    menu_events: std::sync::mpsc::Receiver<MenuEvent>,
+    tray_events: std::sync::mpsc::Receiver<tray_icon::TrayIconEvent>,
+    brand: egui::TextureHandle,
 }
-impl Desktop{
-    fn new(mut client:Client,ctx:&egui::Context)->Result<Self,Box<dyn std::error::Error+Send+Sync>>{
-        let(tx,rx)=std::sync::mpsc::channel();let from_worker=std::mem::replace(&mut client.events,rx);let wake=ctx.clone();std::thread::spawn(move||{while let Ok(ev)=from_worker.recv(){if tx.send(ev).is_err(){break}wake.request_repaint();}});
-        let(menu_tx,menu_events)=std::sync::mpsc::channel();let wake=ctx.clone();MenuEvent::set_event_handler(Some(move|event|{let _=menu_tx.send(event);wake.request_repaint();}));
-        let(tray_tx,tray_events)=std::sync::mpsc::channel();let wake=ctx.clone();tray_icon::TrayIconEvent::set_event_handler(Some(move|event|{let _=tray_tx.send(event);wake.request_repaint();}));
-        let brand=ctx.load_texture("brand",egui::ColorImage::from_rgba_unmultiplied([128,128],ICON),Default::default());
-        let menu=Menu::new();let open=MenuItem::new(t("Open DeskImpulse"),true,None);let pause=MenuItem::new(t("Pause / resume shortcuts"),true,None);let exit=MenuItem::new(t("Quit"),true,None);
-        menu.append_items(&[&open,&pause,&exit])?;
-        let icon=Icon::from_rgba(ICON.to_vec(),128,128)?;
-        let tray=TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("DeskImpulse").with_icon(icon).build()?;
-        let draft=client.initial.clone();let paused=client.paused;let shown=client.visible.load(Ordering::Acquire);
-        let _=client.submit(Job::Scan);
-        Ok(Self{saved:draft.clone(),draft,client,page:0,action:None,snippet:None,filter:String::new(),picker_filter:String::new(),windows:vec![],displays:vec![],tabs:vec![],icons:Default::default(),new_kind:0,recording:None,record_ready:false,record_new:false,rebind:Default::default(),status:t("Ready"),history:vec![],path:String::new(),extension_id:String::new(),paused,theme:None,quit:false,shown,_tray:tray,open,pause,exit,menu_events,tray_events,brand})
-    }
-    fn submit(&mut self,job:Job){if !self.client.submit(job){self.status=t("Action queue is full");}else{self.status=t("Working…");}}
-    fn dirty(&self)->bool{self.draft!=self.saved}
-    fn theme(&mut self,ctx:&egui::Context){
-        let dark=match self.draft.theme{Theme::Dark=>true,Theme::Light=>false,Theme::System=>win::system_dark()};
-        if self.theme==Some(dark){return}self.theme=Some(dark);
-        let mut v=if dark{egui::Visuals::dark()}else{egui::Visuals::light()};
-        v.panel_fill=if dark{Color32::BLACK}else{Color32::from_rgb(249,249,247)};
-        v.window_fill=v.panel_fill;v.extreme_bg_color=if dark{Color32::from_gray(12)}else{Color32::WHITE};
-        v.faint_bg_color=if dark{Color32::from_gray(22)}else{Color32::from_gray(236)};
-        v.selection.bg_fill=ACCENT.gamma_multiply(if dark{0.6}else{0.4});v.selection.stroke=egui::Stroke::new(1.0,if dark{Color32::WHITE}else{Color32::BLACK});
-        v.hyperlink_color=if dark{Color32::from_rgb(255,178,114)}else{Color32::from_rgb(150,66,23)};
-        ctx.set_visuals(v);ctx.style_mut(|s|{s.spacing.item_spacing=Vec2::new(10.0,9.0);s.spacing.button_padding=Vec2::new(11.0,7.0);});
-    }
-    fn events(&mut self,ctx:&egui::Context){
-        while let Ok(event)=self.client.events.try_recv(){match event{
-            Event::Show=>{},
-            Event::Applied(s)=>{self.saved=s.clone();self.draft=s;self.status=t("Saved");}
-            Event::Status(s)=>self.status=s,
-            Event::Outcome(id,out)=>{let name=self.saved.actions.iter().find(|a|a.id==id).map(|a|a.name.clone()).unwrap_or_else(||t("Action"));let msg=format!("{} · {:?} · {}",name,out.status,out.message);self.status=msg.clone();self.history.insert(0,msg);self.history.truncate(100);}
-            Event::Inventory(w,d,icons)=>{self.windows=w;self.displays=d;self.icons=icons.into_iter().filter(|(_,bytes)|bytes.len()==24*24*4).map(|(exe,bytes)|{let tex=ctx.load_texture(format!("window-{exe}"),egui::ColorImage::from_rgba_unmultiplied([24,24],&bytes),Default::default());(exe,tex)}).collect();self.status=t("Inventory refreshed");}
-            Event::Tabs(tabs)=>{self.tabs=tabs;self.status=t("Browser tabs refreshed");}
-            Event::Paused(v)=>{self.paused=v;self.status=t(if v{"Shortcuts paused"}else{"Shortcuts active"});}
-        }}
-    }
-    fn actions(&mut self,ui:&mut Ui){
-        section(ui,"Actions & shortcuts","One shortcut. One intentional action.");
-        ui.horizontal_wrapped(|ui|{
-            egui::ComboBox::from_id_salt("new_type").selected_text(t(KINDS[self.new_kind])).show_ui(ui,|ui|{for(i,k)in KINDS.iter().enumerate(){ui.selectable_value(&mut self.new_kind,i,t(k));}});
-            if ui.button(t("New action")).clicked(){let id=fresh();let action=new_action(self.new_kind,&self.draft);self.draft.actions.push(ActionSpec{id:id.clone(),name:t(KINDS[self.new_kind]),action});self.action=Some(id);}
-            if ui.button(t("Refresh windows")).clicked(){self.submit(Job::Scan);}
-            if ui.button(t("Refresh tabs")).clicked(){self.submit(Job::Tabs);}
+impl Desktop {
+    fn new(
+        mut client: Client,
+        ctx: &egui::Context,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let from_worker = std::mem::replace(&mut client.events, rx);
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            while let Ok(ev) = from_worker.recv() {
+                if tx.send(ev).is_err() {
+                    break;
+                }
+                wake.request_repaint();
+            }
         });
-        text_field(ui,"Search actions",&mut self.filter);
-        for a in self.draft.actions.iter().filter(|a|a.name.to_lowercase().contains(&self.filter.to_lowercase())){
-            let hot=self.draft.triggers.iter().find(|x|x.action==a.id).and_then(|x|match &x.kind{TriggerKind::Hotkey(h)=>Some(h.label()),_=>None}).unwrap_or_default();
-            if ui.selectable_label(self.action.as_ref()==Some(&a.id),format!("{}  ·  {}  {}",a.name,t(KINDS[kind(&a.action)]),hot)).clicked(){self.action=Some(a.id.clone());}
-        }
-        let Some(id)=self.action.clone()else{return};
-        let Some(index)=self.draft.actions.iter().position(|a|a.id==id)else{return};
-        ui.separator();let mut duplicate=false;let mut delete=false;let mut run=false;let snapshot=self.draft.clone();
-        let a=&mut self.draft.actions[index];text_field(ui,"Action name",&mut a.name);
-        ui.horizontal_wrapped(|ui|{duplicate=ui.button(t("Duplicate")).clicked();delete=ui.button(t("Delete")).clicked();run=ui.add_enabled(self.saved.actions.iter().any(|a|a.id==id),egui::Button::new(t("Run saved action"))).clicked();});
-        edit_action(ui,&mut a.action,&snapshot,&self.windows,&self.displays,&self.tabs,&mut self.picker_filter,&self.icons);
-        ui.separator();ui.strong(t("Global shortcuts"));
-        let mut remove=None;let mut rec=None;let mut is_new=false;
-        for trigger in self.draft.triggers.iter_mut().filter(|x|x.action==id){ui.push_id(&trigger.id,|ui|{ui.horizontal_wrapped(|ui|{
-            ui.checkbox(&mut trigger.enabled,t("Enabled"));
-            if let TriggerKind::Hotkey(h)=&trigger.kind{if ui.button(h.label()).clicked(){rec=Some(trigger.id.clone());}}
-            if ui.small_button(t("Remove")).clicked(){remove=Some(trigger.id.clone());}
-        });});}
-        if let Some(x)=remove{self.draft.triggers.retain(|t|t.id!=x);}
-        if ui.button(t("Record shortcut")).clicked(){let trigger_id=fresh();self.draft.triggers.push(TriggerSpec{id:trigger_id.clone(),enabled:false,kind:TriggerKind::Hotkey(Hotkey{modifiers:9,key:65}),action:id.clone()});rec=Some(trigger_id);is_new=true;}
-        if let Some(x)=rec{self.recording=Some(x);self.record_ready=false;self.record_new=is_new;win::RECORDING.store(true,Ordering::Release);}
-        if duplicate{let mut a=self.draft.actions[index].clone();a.id=fresh();a.name=format!("{} · {}",a.name,t("Copy"));self.action=Some(a.id.clone());self.draft.actions.push(a);}
-        if delete{if self.draft.actions.iter().any(|a|matches!(&a.action,Action::Workflow{steps} if steps.iter().any(|s|s.action==id))||matches!(&a.action,Action::Arrange{selection,..} if selection.outputs.contains(&id))){self.status=t("Remove this action from dependent workflows and layouts first");}else{self.draft.actions.remove(index);self.draft.triggers.retain(|t|t.action!=id);self.action=None;}}
-        if run{self.submit(Job::Run(id,win::snapshot("ui"),None));}
+        let (menu_tx, menu_events) = std::sync::mpsc::channel();
+        let wake = ctx.clone();
+        MenuEvent::set_event_handler(Some(move |event| {
+            let _ = menu_tx.send(event);
+            wake.request_repaint();
+        }));
+        let (tray_tx, tray_events) = std::sync::mpsc::channel();
+        let wake = ctx.clone();
+        tray_icon::TrayIconEvent::set_event_handler(Some(move |event| {
+            let _ = tray_tx.send(event);
+            wake.request_repaint();
+        }));
+        let brand = ctx.load_texture(
+            "brand",
+            egui::ColorImage::from_rgba_unmultiplied([128, 128], ICON),
+            Default::default(),
+        );
+        let menu = Menu::new();
+        let open = MenuItem::new(t("Open DeskImpulse"), true, None);
+        let pause = MenuItem::new(t("Pause / resume shortcuts"), true, None);
+        let exit = MenuItem::new(t("Quit"), true, None);
+        menu.append_items(&[&open, &pause, &exit])?;
+        let icon = Icon::from_rgba(ICON.to_vec(), 128, 128)?;
+        let tray = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_tooltip("DeskImpulse")
+            .with_icon(icon)
+            .build()?;
+        let draft = client.initial.clone();
+        let paused = client.paused;
+        let shown = client.visible.load(Ordering::Acquire);
+        let _ = client.submit(Job::Scan);
+        Ok(Self {
+            saved: draft.clone(),
+            draft,
+            client,
+            page: 0,
+            action: None,
+            snippet: None,
+            filter: String::new(),
+            picker_filter: String::new(),
+            windows: vec![],
+            displays: vec![],
+            tabs: vec![],
+            icons: Default::default(),
+            new_kind: 0,
+            recording: None,
+            record_ready: false,
+            record_new: false,
+            rebind: Default::default(),
+            status: t("Ready"),
+            history: vec![],
+            path: String::new(),
+            extension_id: String::new(),
+            paused,
+            theme: None,
+            quit: false,
+            shown,
+            _tray: tray,
+            open,
+            pause,
+            exit,
+            menu_events,
+            tray_events,
+            brand,
+        })
     }
-    fn snippets(&mut self,ui:&mut Ui){
-        section(ui,"Snippets","Copy exact text, code or multiline content without opening a launcher.");
-        if ui.button(t("New snippet")).clicked(){let id=fresh();self.draft.snippets.push(Snippet{id:id.clone(),name:t("New snippet"),text:String::new()});self.snippet=Some(id);}
-        text_field(ui,"Search snippets",&mut self.filter);
-        for s in self.draft.snippets.iter().filter(|s|s.name.to_lowercase().contains(&self.filter.to_lowercase())){if ui.selectable_label(self.snippet.as_ref()==Some(&s.id),&s.name).clicked(){self.snippet=Some(s.id.clone());}}
-        let Some(id)=self.snippet.clone()else{return};let Some(i)=self.draft.snippets.iter().position(|s|s.id==id)else{return};
-        ui.separator();text_field(ui,"Snippet name",&mut self.draft.snippets[i].name);multiline(ui,"Exact text",&mut self.draft.snippets[i].text,10);
-        let(mut dup,mut del,mut bind)=(false,false,false);
-        ui.horizontal_wrapped(|ui|{dup=ui.button(t("Duplicate")).clicked();del=ui.button(t("Delete")).clicked();bind=ui.button(t("Bind shortcut")).clicked();});
-        if dup{let mut s=self.draft.snippets[i].clone();s.id=fresh();s.name=format!("{} · {}",s.name,t("Copy"));self.snippet=Some(s.id.clone());self.draft.snippets.push(s);}
-        if del{if self.draft.actions.iter().any(|a|matches!(&a.action,Action::CopySnippet{snippet} if snippet==&id)){self.status=t("Remove actions referencing this snippet first");}else{self.draft.snippets.remove(i);self.snippet=None;}}
-        if bind&&!del{
-            let existing=self.draft.actions.iter().find(|a|matches!(&a.action,Action::CopySnippet{snippet} if snippet==&id)).map(|a|a.id.clone());
-            let action=existing.unwrap_or_else(||{let action=fresh();let name=self.draft.snippets[i].name.clone();self.draft.actions.push(ActionSpec{id:action.clone(),name,action:Action::CopySnippet{snippet:id}});action});
-            self.action=Some(action);self.page=0;self.filter.clear();
+    fn submit(&mut self, job: Job) {
+        if !self.client.submit(job) {
+            self.status = t("Action queue is full");
+        } else {
+            self.status = t("Working…");
         }
     }
-    fn displays(&mut self,ui:&mut Ui){
-        section(ui,"Displays","Name physical displays and use their identity in shortcuts.");
-        ui.horizontal(|ui|{if ui.button(t("Refresh displays")).clicked(){self.submit(Job::Scan);}if ui.button(t("Identify displays")).clicked(){self.submit(Job::Identify);}});
-        if !self.displays.is_empty(){
-            let l=self.displays.iter().map(|d|d.area.x).min().unwrap_or(0);let top=self.displays.iter().map(|d|d.area.y).min().unwrap_or(0);
-            let r=self.displays.iter().map(|d|d.area.x+d.area.w).max().unwrap_or(1);let b=self.displays.iter().map(|d|d.area.y+d.area.h).max().unwrap_or(1);
-            let scale=(ui.available_width().min(550.0)/(r-l).max(1)as f32).min(200.0/(b-top).max(1)as f32);
-            let(rect,_)=ui.allocate_exact_size(Vec2::new((r-l)as f32*scale,(b-top)as f32*scale),egui::Sense::hover());
-            for (i,d) in self.displays.iter().enumerate(){let rr=egui::Rect::from_min_size(rect.min+Vec2::new((d.area.x-l)as f32*scale,(d.area.y-top)as f32*scale),Vec2::new(d.area.w as f32*scale,d.area.h as f32*scale)).shrink(3.0);ui.painter().rect_filled(rr,6.0,ACCENT.gamma_multiply(0.4));ui.painter().text(rr.center(),egui::Align2::CENTER_CENTER,format!("{}",i+1),egui::FontId::proportional(20.0),ui.visuals().text_color());}
+    fn dirty(&self) -> bool {
+        self.draft != self.saved
+    }
+    fn theme(&mut self, ctx: &egui::Context) {
+        let dark = match self.draft.theme {
+            Theme::Dark => true,
+            Theme::Light => false,
+            Theme::System => win::system_dark(),
+        };
+        if self.theme == Some(dark) {
+            return;
         }
-        for(i,d)in self.displays.iter().enumerate(){ui.group(|ui|{ui.strong(format!("{} · {} × {} · {} DPI",i+1,d.area.w,d.area.h,d.dpi));ui.label(&d.label);
+        self.theme = Some(dark);
+        let mut v = if dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        };
+        v.panel_fill = if dark {
+            Color32::BLACK
+        } else {
+            Color32::from_rgb(249, 249, 247)
+        };
+        v.window_fill = v.panel_fill;
+        v.extreme_bg_color = if dark {
+            Color32::from_gray(12)
+        } else {
+            Color32::WHITE
+        };
+        v.faint_bg_color = if dark {
+            Color32::from_gray(22)
+        } else {
+            Color32::from_gray(236)
+        };
+        v.selection.bg_fill = ACCENT.gamma_multiply(if dark { 0.6 } else { 0.4 });
+        v.selection.stroke =
+            egui::Stroke::new(1.0, if dark { Color32::WHITE } else { Color32::BLACK });
+        v.hyperlink_color = if dark {
+            Color32::from_rgb(255, 178, 114)
+        } else {
+            Color32::from_rgb(150, 66, 23)
+        };
+        ctx.set_visuals(v);
+        ctx.style_mut(|s| {
+            s.spacing.item_spacing = Vec2::new(10.0, 9.0);
+            s.spacing.button_padding = Vec2::new(11.0, 7.0);
+        });
+    }
+    fn events(&mut self, ctx: &egui::Context) {
+        while let Ok(event) = self.client.events.try_recv() {
+            match event {
+                Event::Show => {}
+                Event::Applied(s) => {
+                    self.saved = s.clone();
+                    self.draft = s;
+                    self.status = t("Saved");
+                }
+                Event::Status(s) => self.status = s,
+                Event::Outcome(id, out) => {
+                    let name = self
+                        .saved
+                        .actions
+                        .iter()
+                        .find(|a| a.id == id)
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| t("Action"));
+                    let msg = format!("{} · {:?} · {}", name, out.status, out.message);
+                    self.status = msg.clone();
+                    self.history.insert(0, msg);
+                    self.history.truncate(100);
+                }
+                Event::Inventory(w, d, icons) => {
+                    self.windows = w;
+                    self.displays = d;
+                    self.icons = icons
+                        .into_iter()
+                        .filter(|(_, bytes)| bytes.len() == 24 * 24 * 4)
+                        .map(|(exe, bytes)| {
+                            let tex = ctx.load_texture(
+                                format!("window-{exe}"),
+                                egui::ColorImage::from_rgba_unmultiplied([24, 24], &bytes),
+                                Default::default(),
+                            );
+                            (exe, tex)
+                        })
+                        .collect();
+                    self.status = t("Inventory refreshed");
+                }
+                Event::Tabs(tabs) => {
+                    self.tabs = tabs;
+                    self.status = t("Browser tabs refreshed");
+                }
+                Event::Paused(v) => {
+                    self.paused = v;
+                    self.status = t(if v {
+                        "Shortcuts paused"
+                    } else {
+                        "Shortcuts active"
+                    });
+                }
+            }
+        }
+    }
+    fn actions(&mut self, ui: &mut Ui) {
+        section(
+            ui,
+            "Actions & shortcuts",
+            "One shortcut. One intentional action.",
+        );
+        ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt("new_type")
+                .selected_text(t(KINDS[self.new_kind]))
+                .show_ui(ui, |ui| {
+                    for (i, k) in KINDS.iter().enumerate() {
+                        ui.selectable_value(&mut self.new_kind, i, t(k));
+                    }
+                });
+            if ui.button(t("New action")).clicked() {
+                let id = fresh();
+                let action = new_action(self.new_kind, &self.draft);
+                self.draft.actions.push(ActionSpec {
+                    id: id.clone(),
+                    name: t(KINDS[self.new_kind]),
+                    action,
+                });
+                self.action = Some(id);
+            }
+            if ui.button(t("Refresh windows")).clicked() {
+                self.submit(Job::Scan);
+            }
+            if ui.button(t("Refresh tabs")).clicked() {
+                self.submit(Job::Tabs);
+            }
+        });
+        text_field(ui, "Search actions", &mut self.filter);
+        for a in self
+            .draft
+            .actions
+            .iter()
+            .filter(|a| a.name.to_lowercase().contains(&self.filter.to_lowercase()))
+        {
+            let hot = self
+                .draft
+                .triggers
+                .iter()
+                .find(|x| x.action == a.id)
+                .and_then(|x| match &x.kind {
+                    TriggerKind::Hotkey(h) => Some(h.label()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            if ui
+                .selectable_label(
+                    self.action.as_ref() == Some(&a.id),
+                    format!("{}  ·  {}  {}", a.name, t(KINDS[kind(&a.action)]), hot),
+                )
+                .clicked()
+            {
+                self.action = Some(a.id.clone());
+            }
+        }
+        let Some(id) = self.action.clone() else {
+            return;
+        };
+        let Some(index) = self.draft.actions.iter().position(|a| a.id == id) else {
+            return;
+        };
+        ui.separator();
+        let mut duplicate = false;
+        let mut delete = false;
+        let mut run = false;
+        let snapshot = self.draft.clone();
+        let a = &mut self.draft.actions[index];
+        text_field(ui, "Action name", &mut a.name);
+        ui.horizontal_wrapped(|ui| {
+            duplicate = ui.button(t("Duplicate")).clicked();
+            delete = ui.button(t("Delete")).clicked();
+            run = ui
+                .add_enabled(
+                    self.saved.actions.iter().any(|a| a.id == id),
+                    egui::Button::new(t("Run saved action")),
+                )
+                .clicked();
+        });
+        edit_action(
+            ui,
+            &mut a.action,
+            &snapshot,
+            &self.windows,
+            &self.displays,
+            &self.tabs,
+            &mut self.picker_filter,
+            &self.icons,
+        );
+        ui.separator();
+        ui.strong(t("Global shortcuts"));
+        let mut remove = None;
+        let mut rec = None;
+        let mut is_new = false;
+        for trigger in self.draft.triggers.iter_mut().filter(|x| x.action == id) {
+            ui.push_id(&trigger.id, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut trigger.enabled, t("Enabled"));
+                    if let TriggerKind::Hotkey(h) = &trigger.kind {
+                        if ui.button(h.label()).clicked() {
+                            rec = Some(trigger.id.clone());
+                        }
+                    }
+                    if ui.small_button(t("Remove")).clicked() {
+                        remove = Some(trigger.id.clone());
+                    }
+                });
+            });
+        }
+        if let Some(x) = remove {
+            self.draft.triggers.retain(|t| t.id != x);
+        }
+        if ui.button(t("Record shortcut")).clicked() {
+            let trigger_id = fresh();
+            self.draft.triggers.push(TriggerSpec {
+                id: trigger_id.clone(),
+                enabled: false,
+                kind: TriggerKind::Hotkey(Hotkey {
+                    modifiers: 9,
+                    key: 65,
+                }),
+                action: id.clone(),
+            });
+            rec = Some(trigger_id);
+            is_new = true;
+        }
+        if let Some(x) = rec {
+            self.recording = Some(x);
+            self.record_ready = false;
+            self.record_new = is_new;
+            win::RECORDING.store(true, Ordering::Release);
+        }
+        if duplicate {
+            let mut a = self.draft.actions[index].clone();
+            a.id = fresh();
+            a.name = format!("{} · {}", a.name, t("Copy"));
+            self.action = Some(a.id.clone());
+            self.draft.actions.push(a);
+        }
+        if delete {
+            if self.draft.actions.iter().any(|a|matches!(&a.action,Action::Workflow{steps} if steps.iter().any(|s|s.action==id))||matches!(&a.action,Action::Arrange{selection,..} if selection.outputs.contains(&id))){self.status=t("Remove this action from dependent workflows and layouts first");}else{self.draft.actions.remove(index);self.draft.triggers.retain(|t|t.action!=id);self.action=None;}
+        }
+        if run {
+            self.submit(Job::Run(id, win::snapshot("ui"), None));
+        }
+    }
+    fn snippets(&mut self, ui: &mut Ui) {
+        section(
+            ui,
+            "Snippets",
+            "Copy exact text, code or multiline content without opening a launcher.",
+        );
+        if ui.button(t("New snippet")).clicked() {
+            let id = fresh();
+            self.draft.snippets.push(Snippet {
+                id: id.clone(),
+                name: t("New snippet"),
+                text: String::new(),
+            });
+            self.snippet = Some(id);
+        }
+        text_field(ui, "Search snippets", &mut self.filter);
+        for s in self
+            .draft
+            .snippets
+            .iter()
+            .filter(|s| s.name.to_lowercase().contains(&self.filter.to_lowercase()))
+        {
+            if ui
+                .selectable_label(self.snippet.as_ref() == Some(&s.id), &s.name)
+                .clicked()
+            {
+                self.snippet = Some(s.id.clone());
+            }
+        }
+        let Some(id) = self.snippet.clone() else {
+            return;
+        };
+        let Some(i) = self.draft.snippets.iter().position(|s| s.id == id) else {
+            return;
+        };
+        ui.separator();
+        text_field(ui, "Snippet name", &mut self.draft.snippets[i].name);
+        multiline(ui, "Exact text", &mut self.draft.snippets[i].text, 10);
+        let (mut dup, mut del, mut bind) = (false, false, false);
+        ui.horizontal_wrapped(|ui| {
+            dup = ui.button(t("Duplicate")).clicked();
+            del = ui.button(t("Delete")).clicked();
+            bind = ui.button(t("Bind shortcut")).clicked();
+        });
+        if dup {
+            let mut s = self.draft.snippets[i].clone();
+            s.id = fresh();
+            s.name = format!("{} · {}", s.name, t("Copy"));
+            self.snippet = Some(s.id.clone());
+            self.draft.snippets.push(s);
+        }
+        if del {
+            if self
+                .draft
+                .actions
+                .iter()
+                .any(|a| matches!(&a.action,Action::CopySnippet{snippet} if snippet==&id))
+            {
+                self.status = t("Remove actions referencing this snippet first");
+            } else {
+                self.draft.snippets.remove(i);
+                self.snippet = None;
+            }
+        }
+        if bind && !del {
+            let existing = self
+                .draft
+                .actions
+                .iter()
+                .find(|a| matches!(&a.action,Action::CopySnippet{snippet} if snippet==&id))
+                .map(|a| a.id.clone());
+            let action = existing.unwrap_or_else(|| {
+                let action = fresh();
+                let name = self.draft.snippets[i].name.clone();
+                self.draft.actions.push(ActionSpec {
+                    id: action.clone(),
+                    name,
+                    action: Action::CopySnippet { snippet: id },
+                });
+                action
+            });
+            self.action = Some(action);
+            self.page = 0;
+            self.filter.clear();
+        }
+    }
+    fn displays(&mut self, ui: &mut Ui) {
+        section(
+            ui,
+            "Displays",
+            "Name physical displays and use their identity in shortcuts.",
+        );
+        ui.horizontal(|ui| {
+            if ui.button(t("Refresh displays")).clicked() {
+                self.submit(Job::Scan);
+            }
+            if ui.button(t("Identify displays")).clicked() {
+                self.submit(Job::Identify);
+            }
+        });
+        if !self.displays.is_empty() {
+            let l = self.displays.iter().map(|d| d.area.x).min().unwrap_or(0);
+            let top = self.displays.iter().map(|d| d.area.y).min().unwrap_or(0);
+            let r = self
+                .displays
+                .iter()
+                .map(|d| d.area.x + d.area.w)
+                .max()
+                .unwrap_or(1);
+            let b = self
+                .displays
+                .iter()
+                .map(|d| d.area.y + d.area.h)
+                .max()
+                .unwrap_or(1);
+            let scale = (ui.available_width().min(550.0) / (r - l).max(1) as f32)
+                .min(200.0 / (b - top).max(1) as f32);
+            let (rect, _) = ui.allocate_exact_size(
+                Vec2::new((r - l) as f32 * scale, (b - top) as f32 * scale),
+                egui::Sense::hover(),
+            );
+            for (i, d) in self.displays.iter().enumerate() {
+                let rr = egui::Rect::from_min_size(
+                    rect.min
+                        + Vec2::new(
+                            (d.area.x - l) as f32 * scale,
+                            (d.area.y - top) as f32 * scale,
+                        ),
+                    Vec2::new(d.area.w as f32 * scale, d.area.h as f32 * scale),
+                )
+                .shrink(3.0);
+                ui.painter()
+                    .rect_filled(rr, 6.0, ACCENT.gamma_multiply(0.4));
+                ui.painter().text(
+                    rr.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{}", i + 1),
+                    egui::FontId::proportional(20.0),
+                    ui.visuals().text_color(),
+                );
+            }
+        }
+        for (i, d) in self.displays.iter().enumerate() {
+            ui.group(|ui|{ui.strong(format!("{} · {} × {} · {} DPI",i+1,d.area.w,d.area.h,d.dpi));ui.label(&d.label);
             if d.id.starts_with("session:"){ui.label(t("Display identity is ambiguous; naming is disabled until a stable device ID is available."));return;}
             let mut name=self.draft.display_names.get(&d.id).cloned().unwrap_or_default();
             ui.add(egui::TextEdit::singleline(&mut name).hint_text(t("Custom display name")).desired_width(f32::INFINITY));
             if name.trim().is_empty(){self.draft.display_names.remove(&d.id);}else{self.draft.display_names.insert(d.id.clone(),name);}
-        });}
-        let missing:Vec<_>=self.draft.display_names.iter().filter(|(id,_)|!self.displays.iter().any(|d|&d.id==*id)).map(|(id,name)|(id.clone(),name.clone())).collect();
-        for(id,name)in missing{ui.push_id(&id,|ui|{
-            ui.label(format!("{name} · {}",t("Disconnected")));
-            let value=self.rebind.entry(id.clone()).or_default();
-            egui::ComboBox::from_id_salt("rebind").selected_text(display_name(value,&self.draft,&self.displays)).show_ui(ui,|ui|{
-                for d in self.displays.iter().filter(|d|!d.id.starts_with("session:")&&!self.draft.display_names.contains_key(&d.id)){ui.selectable_value(value,d.id.clone(),&d.label);}
+        });
+        }
+        let missing: Vec<_> = self
+            .draft
+            .display_names
+            .iter()
+            .filter(|(id, _)| !self.displays.iter().any(|d| &d.id == *id))
+            .map(|(id, name)| (id.clone(), name.clone()))
+            .collect();
+        for (id, name) in missing {
+            ui.push_id(&id, |ui| {
+                ui.label(format!("{name} · {}", t("Disconnected")));
+                let value = self.rebind.entry(id.clone()).or_default();
+                egui::ComboBox::from_id_salt("rebind")
+                    .selected_text(display_name(value, &self.draft, &self.displays))
+                    .show_ui(ui, |ui| {
+                        for d in self.displays.iter().filter(|d| {
+                            !d.id.starts_with("session:")
+                                && !self.draft.display_names.contains_key(&d.id)
+                        }) {
+                            ui.selectable_value(value, d.id.clone(), &d.label);
+                        }
+                    });
+                if ui
+                    .add_enabled(
+                        !value.is_empty(),
+                        egui::Button::new(t("Rebind display and dependent actions")),
+                    )
+                    .clicked()
+                {
+                    let new = value.clone();
+                    let mut candidate = self.draft.clone();
+                    match candidate
+                        .rebind_display(&id, &new)
+                        .and_then(|_| candidate.validate())
+                    {
+                        Ok(()) => {
+                            self.draft = candidate;
+                            self.status = t("Display rebound; save changes to apply");
+                        }
+                        Err(err) => self.status = err.to_string(),
+                    }
+                }
             });
-            if ui.add_enabled(!value.is_empty(),egui::Button::new(t("Rebind display and dependent actions"))).clicked(){let new=value.clone();let mut candidate=self.draft.clone();match candidate.rebind_display(&id,&new).and_then(|_|candidate.validate()){Ok(())=>{self.draft=candidate;self.status=t("Display rebound; save changes to apply");},Err(err)=>self.status=err.to_string()}}
-        });}
+        }
     }
-    fn settings(&mut self,ui:&mut Ui){
-        section(ui,"Settings","Local-first. No accounts, telemetry or clipboard history.");
-        combo(ui,"theme","Appearance",&mut self.draft.theme,&[(Theme::System,"System"),(Theme::Light,"Light"),(Theme::Dark,"Dark")]);
-        ui.checkbox(&mut self.draft.autostart,t("Start with Windows"));
-        ui.label(t("Configuration location"));ui.monospace(self.client.path.display().to_string());
-        ui.separator();ui.heading(t("Chrome companion"));ui.label(t("Load browser/chrome unpacked in Chrome, then enter its extension ID."));
-        text_field(ui,"Extension ID",&mut self.extension_id);
-        ui.horizontal_wrapped(|ui|{if ui.button(t("Register native host")).clicked(){self.submit(Job::Register(self.extension_id.clone()));}if ui.button(t("Unregister native host")).clicked(){self.submit(Job::Unregister);}if ui.button(t("Refresh tabs")).clicked(){self.submit(Job::Tabs);}});
-        ui.separator();ui.heading(t("Import / export"));ui.label(t("Exports include private snippet text and action parameters. Keep them private."));
-        text_field(ui,"JSON file path",&mut self.path);
-        ui.horizontal_wrapped(|ui|{if ui.button(t("Import")).clicked()&&!self.path.trim().is_empty(){self.submit(Job::Import(PathBuf::from(&self.path)));}if ui.button(t("Export")).clicked()&&!self.path.trim().is_empty(){self.submit(Job::Export(PathBuf::from(&self.path)));}});
-        ui.separator();ui.label(format!("DeskImpulse {}",env!("CARGO_PKG_VERSION")));ui.label(t("Windows 10 / 11 · x64 Portable"));
-    }
-    fn diagnostics(&mut self,ui:&mut Ui){
-        section(ui,"Diagnostics","Recent action outcomes. No snippet contents, URL history or captured keystrokes.");
-        ui.horizontal_wrapped(|ui|{if ui.button(t("Clear results")).clicked(){self.history.clear();}if ui.button(t("Cancel active action")).clicked(){self.client.cancel.store(true,Ordering::Release);}});
-        for row in &self.history{ui.label(row);}
-    }
-    fn recorder(&mut self,ctx:&egui::Context){
-        let Some(id)=self.recording.clone()else{return};
-        if !self.shown||!ctx.input(|i|i.viewport().focused.unwrap_or(true)){if self.record_new{self.draft.triggers.retain(|t|t.id!=id);}self.recording=None;win::RECORDING.store(false,Ordering::Release);return}
-        let mut done=false;let mut captured=false;
-        egui::Window::new(t("Record shortcut")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER,Vec2::ZERO).show(ctx,|ui|{
-            ui.label(t("Press a modifier and a key. Escape cancels."));
-            if ui.button(t("Cancel")).clicked(){done=true;}
-            if !self.record_ready{if !win::any_record_key(){self.record_ready=true;}}
-            else if win::escape_pressed(){done=true;}
-            else if let Some(key)=win::record_key(){
-                let duplicate=self.draft.triggers.iter().any(|x|x.id!=id&&x.enabled&&matches!(&x.kind,TriggerKind::Hotkey(h) if h==&key));
-                if duplicate{self.status=t("Shortcut already assigned");self.record_ready=false;}
-                else if let Some(trigger)=self.draft.triggers.iter_mut().find(|x|x.id==id){trigger.kind=TriggerKind::Hotkey(key);trigger.enabled=true;done=true;captured=true;}
+    fn settings(&mut self, ui: &mut Ui) {
+        section(
+            ui,
+            "Settings",
+            "Local-first. No accounts, telemetry or clipboard history.",
+        );
+        combo(
+            ui,
+            "theme",
+            "Appearance",
+            &mut self.draft.theme,
+            &[
+                (Theme::System, "System"),
+                (Theme::Light, "Light"),
+                (Theme::Dark, "Dark"),
+            ],
+        );
+        ui.checkbox(&mut self.draft.autostart, t("Start with Windows"));
+        ui.label(t("Configuration location"));
+        ui.monospace(self.client.path.display().to_string());
+        ui.separator();
+        ui.heading(t("Chrome companion"));
+        ui.label(t(
+            "Load browser/chrome unpacked in Chrome, then enter its extension ID.",
+        ));
+        text_field(ui, "Extension ID", &mut self.extension_id);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(t("Register native host")).clicked() {
+                self.submit(Job::Register(self.extension_id.clone()));
+            }
+            if ui.button(t("Unregister native host")).clicked() {
+                self.submit(Job::Unregister);
+            }
+            if ui.button(t("Refresh tabs")).clicked() {
+                self.submit(Job::Tabs);
             }
         });
-        if done{if self.record_new&&!captured{self.draft.triggers.retain(|t|t.id!=id);}self.recording=None;self.record_new=false;win::RECORDING.store(false,Ordering::Release);}
+        ui.separator();
+        ui.heading(t("Import / export"));
+        ui.label(t(
+            "Exports include private snippet text and action parameters. Keep them private.",
+        ));
+        text_field(ui, "JSON file path", &mut self.path);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(t("Import")).clicked() && !self.path.trim().is_empty() {
+                self.submit(Job::Import(PathBuf::from(&self.path)));
+            }
+            if ui.button(t("Export")).clicked() && !self.path.trim().is_empty() {
+                self.submit(Job::Export(PathBuf::from(&self.path)));
+            }
+        });
+        ui.separator();
+        ui.label(format!("DeskImpulse {}", env!("CARGO_PKG_VERSION")));
+        ui.label(t("Windows 10 / 11 · x64 Portable"));
+    }
+    fn diagnostics(&mut self, ui: &mut Ui) {
+        section(
+            ui,
+            "Diagnostics",
+            "Recent action outcomes. No snippet contents, URL history or captured keystrokes.",
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(t("Clear results")).clicked() {
+                self.history.clear();
+            }
+            if ui.button(t("Cancel active action")).clicked() {
+                self.client.cancel.store(true, Ordering::Release);
+            }
+        });
+        for row in &self.history {
+            ui.label(row);
+        }
+    }
+    fn recorder(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.recording.clone() else {
+            return;
+        };
+        if !self.shown || !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
+            if self.record_new {
+                self.draft.triggers.retain(|t| t.id != id);
+            }
+            self.recording = None;
+            win::RECORDING.store(false, Ordering::Release);
+            return;
+        }
+        let mut done = false;
+        let mut captured = false;
+        egui::Window::new(t("Record shortcut"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(t("Press a modifier and a key. Escape cancels."));
+                if ui.button(t("Cancel")).clicked() {
+                    done = true;
+                }
+                if !self.record_ready {
+                    if !win::any_record_key() {
+                        self.record_ready = true;
+                    }
+                } else if win::escape_pressed() {
+                    done = true;
+                } else if let Some(key) = win::record_key() {
+                    let duplicate = self.draft.triggers.iter().any(|x| {
+                        x.id != id
+                            && x.enabled
+                            && matches!(&x.kind,TriggerKind::Hotkey(h) if h==&key)
+                    });
+                    if duplicate {
+                        self.status = t("Shortcut already assigned");
+                        self.record_ready = false;
+                    } else if let Some(trigger) =
+                        self.draft.triggers.iter_mut().find(|x| x.id == id)
+                    {
+                        trigger.kind = TriggerKind::Hotkey(key);
+                        trigger.enabled = true;
+                        done = true;
+                        captured = true;
+                    }
+                }
+            });
+        if done {
+            if self.record_new && !captured {
+                self.draft.triggers.retain(|t| t.id != id);
+            }
+            self.recording = None;
+            self.record_new = false;
+            win::RECORDING.store(false, Ordering::Release);
+        }
         ctx.request_repaint_after(Duration::from_millis(25));
     }
 }
-impl eframe::App for Desktop{
-    fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){
-        self.events(ctx);self.theme(ctx);
-        while let Ok(e)=self.menu_events.try_recv(){
-            if e.id==self.open.id().clone(){self.client.visible.store(true,Ordering::Release);}
-            else if e.id==self.pause.id().clone(){self.submit(Job::Pause(!self.paused));}
-            else if e.id==self.exit.id().clone(){self.quit=true;ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
+impl eframe::App for Desktop {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.events(ctx);
+        self.theme(ctx);
+        while let Ok(e) = self.menu_events.try_recv() {
+            if e.id == self.open.id().clone() {
+                self.client.visible.store(true, Ordering::Release);
+            } else if e.id == self.pause.id().clone() {
+                self.submit(Job::Pause(!self.paused));
+            } else if e.id == self.exit.id().clone() {
+                self.quit = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
-        while let Ok(e)=self.tray_events.try_recv(){
-            if matches!(e,tray_icon::TrayIconEvent::DoubleClick{..}){self.client.visible.store(true,Ordering::Release);}
+        while let Ok(e) = self.tray_events.try_recv() {
+            if matches!(e, tray_icon::TrayIconEvent::DoubleClick { .. }) {
+                self.client.visible.store(true, Ordering::Release);
+            }
         }
-        if ctx.input(|i|i.viewport().close_requested())&&!self.quit{
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.client.visible.store(false,Ordering::Release);if self.record_new{if let Some(id)=&self.recording{self.draft.triggers.retain(|t|&t.id!=id);}}self.recording=None;self.record_new=false;win::RECORDING.store(false,Ordering::Release);
+            self.client.visible.store(false, Ordering::Release);
+            if self.record_new {
+                if let Some(id) = &self.recording {
+                    self.draft.triggers.retain(|t| &t.id != id);
+                }
+            }
+            self.recording = None;
+            self.record_new = false;
+            win::RECORDING.store(false, Ordering::Release);
         }
-        let visible=self.client.visible.load(Ordering::Acquire);
-        if self.shown!=visible{ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));if visible{ctx.send_viewport_cmd(egui::ViewportCommand::Focus);}self.shown=visible;}
-        let wide=ctx.input(|i|i.screen_rect().width())>750.0;
-        let names=["Actions","Snippets","Displays","Settings","Diagnostics"];
-        egui::TopBottomPanel::top("header").show(ctx,|ui|{ui.horizontal_wrapped(|ui|{
-            ui.image((self.brand.id(),Vec2::splat(30.0)));ui.heading(RichText::new("DeskImpulse").size(23.0).strong());ui.label(RichText::new(env!("CARGO_PKG_VERSION")).weak());
-            if ui.button(t(if self.paused{"Resume"}else{"Pause"})).clicked(){self.submit(Job::Pause(!self.paused));}
-            if ui.add_enabled(self.dirty(),egui::Button::new(t("Save changes")).fill(ACCENT.gamma_multiply(0.55))).clicked(){self.submit(Job::Apply(self.draft.clone()));}
-            if ui.add_enabled(self.dirty(),egui::Button::new(t("Discard changes"))).clicked(){self.draft=self.saved.clone();}
-        });if !wide{ui.horizontal_wrapped(|ui|{for(i,name)in names.iter().enumerate(){if ui.selectable_label(self.page==i,t(name)).clicked(){self.page=i;self.filter.clear();}}});}});
-        if wide{egui::SidePanel::left("nav").default_width(175.0).resizable(false).show(ctx,|ui|{ui.add_space(18.0);for(i,name)in names.iter().enumerate(){if ui.selectable_label(self.page==i,t(name)).clicked(){self.page=i;self.filter.clear();}}});}
-        egui::TopBottomPanel::bottom("status").show(ctx,|ui|{ui.horizontal_wrapped(|ui|{ui.label(RichText::new(&self.status).weak());if self.dirty(){ui.label(RichText::new(t("Unsaved")).color(ACCENT));}});});
-        egui::CentralPanel::default().show(ctx,|ui|{egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui,|ui|{ui.set_max_width(850.0);ui.add_space(14.0);match self.page{0=>self.actions(ui),1=>self.snippets(ui),2=>self.displays(ui),3=>self.settings(ui),_=>self.diagnostics(ui)}});});
+        let visible = self.client.visible.load(Ordering::Acquire);
+        if self.shown != visible {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
+            if visible {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            self.shown = visible;
+        }
+        let wide = ctx.input(|i| i.screen_rect().width()) > 750.0;
+        let names = ["Actions", "Snippets", "Displays", "Settings", "Diagnostics"];
+        egui::TopBottomPanel::top("header").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.image((self.brand.id(), Vec2::splat(30.0)));
+                ui.heading(RichText::new("DeskImpulse").size(23.0).strong());
+                ui.label(RichText::new(env!("CARGO_PKG_VERSION")).weak());
+                if ui
+                    .button(t(if self.paused { "Resume" } else { "Pause" }))
+                    .clicked()
+                {
+                    self.submit(Job::Pause(!self.paused));
+                }
+                if ui
+                    .add_enabled(
+                        self.dirty(),
+                        egui::Button::new(t("Save changes")).fill(ACCENT.gamma_multiply(0.55)),
+                    )
+                    .clicked()
+                {
+                    self.submit(Job::Apply(self.draft.clone()));
+                }
+                if ui
+                    .add_enabled(self.dirty(), egui::Button::new(t("Discard changes")))
+                    .clicked()
+                {
+                    self.draft = self.saved.clone();
+                }
+            });
+            if !wide {
+                ui.horizontal_wrapped(|ui| {
+                    for (i, name) in names.iter().enumerate() {
+                        if ui.selectable_label(self.page == i, t(name)).clicked() {
+                            self.page = i;
+                            self.filter.clear();
+                        }
+                    }
+                });
+            }
+        });
+        if wide {
+            egui::SidePanel::left("nav")
+                .default_width(175.0)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.add_space(18.0);
+                    for (i, name) in names.iter().enumerate() {
+                        if ui.selectable_label(self.page == i, t(name)).clicked() {
+                            self.page = i;
+                            self.filter.clear();
+                        }
+                    }
+                });
+        }
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(&self.status).weak());
+                if self.dirty() {
+                    ui.label(RichText::new(t("Unsaved")).color(ACCENT));
+                }
+            });
+        });
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_max_width(850.0);
+                    ui.add_space(14.0);
+                    match self.page {
+                        0 => self.actions(ui),
+                        1 => self.snippets(ui),
+                        2 => self.displays(ui),
+                        3 => self.settings(ui),
+                        _ => self.diagnostics(ui),
+                    }
+                });
+        });
         self.recorder(ctx);
-        if visible&&self.draft.theme==Theme::System{ctx.request_repaint_after(Duration::from_secs(1));}
+        if visible && self.draft.theme == Theme::System {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
     }
 }
-pub fn run(client:Client)->anyhow::Result<()>{
-    let initial=client.visible.load(Ordering::Acquire);
-    let icon=Arc::new(egui::IconData{rgba:ICON.to_vec(),width:128,height:128});
-    let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1050.0,750.0]).with_min_inner_size([440.0,400.0]).with_visible(initial).with_icon(icon),..Default::default()};
-    eframe::run_native("DeskImpulse",options,Box::new(move|cc|Ok(Box::new(Desktop::new(client,&cc.egui_ctx)?)))).map_err(|e|anyhow::anyhow!("{e}"))
+pub fn run(client: Client) -> anyhow::Result<()> {
+    let initial = client.visible.load(Ordering::Acquire);
+    let icon = Arc::new(egui::IconData {
+        rgba: ICON.to_vec(),
+        width: 128,
+        height: 128,
+    });
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1050.0, 750.0])
+            .with_min_inner_size([440.0, 400.0])
+            .with_visible(initial)
+            .with_icon(icon),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "DeskImpulse",
+        options,
+        Box::new(move |cc| Ok(Box::new(Desktop::new(client, &cc.egui_ctx)?))),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))
 }
