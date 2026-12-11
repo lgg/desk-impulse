@@ -57,7 +57,7 @@ jobs:
             if ($testedCommit -notmatch '^[0-9a-f]{40}$') { throw 'Invalid tested commit identity' }
             $testedTree = gh api "repos/$env:GITHUB_REPOSITORY/git/commits/$testedCommit" --jq '.tree.sha'
             if ($LASTEXITCODE -ne 0 -or "$testedTree".Trim() -ne $tree) { throw 'Tested commit tree mismatch' }
-            $archive = 'dist/DeskImpulse-v0.1.10-windows-x64-portable.zip'
+            $archive = 'dist/DeskImpulse-v0.1.11-windows-x64-portable.zip'
             if (!(Test-Path $archive) -or !(Test-Path "$archive.sha256")) { continue }
             $expected = ((Get-Content "$archive.sha256" -Raw).Trim() -split '\s+')[0]
             if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Matching artifact checksum mismatch' }
@@ -85,7 +85,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $versions = @($meta.packages | ForEach-Object { $_.version } | Sort-Object -Unique)
           $companion = (Get-Content browser/chrome/manifest.json -Raw | ConvertFrom-Json).version
-          if ($versions.Count -ne 1 -or $versions[0] -ne "0.1.10" -or $companion -ne $versions[0]) { throw "Workspace, release and companion versions disagree" }
+          if ($versions.Count -ne 1 -or $versions[0] -ne "0.1.11" -or $companion -ne $versions[0]) { throw "Workspace, release and companion versions disagree" }
           $sources = Get-ChildItem crates -Recurse -Filter *.rs
           $violations = $sources | Select-String -Pattern '#\s*\[\s*(allow|expect|ignore)\b|\b(todo|unimplemented)!\s*\('
           if ($violations) { $violations | Write-Output; throw 'Source contains a suppressed lint, skipped test or unfinished implementation' }
@@ -105,11 +105,14 @@ jobs:
         run: |
           cargo build --release --locked --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $probe = Resolve-Path target/x86_64-pc-windows-msvc/release/desk-impulse-terminal-probe.exe
+          $probeVersion = & $probe --version
+          if ($LASTEXITCODE -ne 0 -or "$probeVersion".Trim() -ne 'DeskImpulseTerminalProbe.exe 0.1.11') { throw 'Terminal helper version mismatch' }
           $exe = Resolve-Path target/x86_64-pc-windows-msvc/release/desk-impulse.exe
           $p = Start-Process -FilePath $exe -ArgumentList '--self-test' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Executable self-test failed: $($p.ExitCode)" }
           $version = Start-Process -FilePath $exe -ArgumentList "--version" -RedirectStandardOutput "$env:RUNNER_TEMP/deskimpulse-version.txt" -Wait -PassThru
-          if ($version.ExitCode -ne 0 -or (Get-Content "$env:RUNNER_TEMP/deskimpulse-version.txt" -Raw).Trim() -ne "DeskImpulse 0.1.10") { throw "Executable version mismatch" }
+          if ($version.ExitCode -ne 0 -or (Get-Content "$env:RUNNER_TEMP/deskimpulse-version.txt" -Raw).Trim() -ne "DeskImpulse 0.1.11") { throw "Executable version mismatch" }
       - name: Package portable release and dependency notices
         if: steps.reuse.outputs.matched != 'true'
         shell: pwsh
@@ -117,6 +120,7 @@ jobs:
           $package = 'dist/DeskImpulse'
           New-Item -ItemType Directory -Force $package, "$package/licenses" | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/desk-impulse.exe "$package/DeskImpulse.exe"
+          Copy-Item target/x86_64-pc-windows-msvc/release/desk-impulse-terminal-probe.exe "$package/DeskImpulseTerminalProbe.exe"
           Copy-Item README.md,CHANGELOG.md "$package/"
           Copy-Item docs/USER-GUIDE.md,docs/WINDOWS-QA.md,docs/AUDIT-v0.1.1.md,docs/AUDIT-RESPONSIVENESS.md,docs/AUDIT-COMMENTS.md "$package/"
           Copy-Item browser "$package/browser" -Recurse
@@ -133,14 +137,16 @@ jobs:
             }
           }
           $notice | Set-Content "$package/THIRD_PARTY_NOTICES.txt" -Encoding utf8
-          $archive = 'dist/DeskImpulse-v0.1.10-windows-x64-portable.zip'
+          $archive = 'dist/DeskImpulse-v0.1.11-windows-x64-portable.zip'
           Compress-Archive -Path "$package/*" -DestinationPath $archive -CompressionLevel Optimal
           $digest = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           "$digest  $(Split-Path $archive -Leaf)" | Set-Content "$archive.sha256" -Encoding ascii
           git rev-parse HEAD | Set-Content dist/tested-commit.txt -Encoding ascii
           git rev-parse 'HEAD^{tree}' | Set-Content dist/tested-tree.txt -Encoding ascii
           Expand-Archive $archive dist/verify
-          if (!(Test-Path dist/verify/DeskImpulse.exe) -or !(Test-Path dist/verify/browser/chrome/manifest.json)) { throw 'Portable ZIP is missing required files' }
+          if (!(Test-Path dist/verify/DeskImpulse.exe) -or !(Test-Path dist/verify/DeskImpulseTerminalProbe.exe) -or !(Test-Path dist/verify/browser/chrome/manifest.json)) { throw 'Portable ZIP is missing required files' }
+          $probeVersion = & (Resolve-Path dist/verify/DeskImpulseTerminalProbe.exe) --version
+          if ($LASTEXITCODE -ne 0 -or "$probeVersion".Trim() -ne 'DeskImpulseTerminalProbe.exe 0.1.11') { throw 'Packaged Terminal helper version mismatch' }
           $test = Start-Process -FilePath (Resolve-Path dist/verify/DeskImpulse.exe) -ArgumentList '--self-test' -Wait -PassThru
           if ($test.ExitCode -ne 0) { throw 'Packaged executable self-test failed' }
       - uses: actions/upload-artifact@v4
@@ -194,16 +200,16 @@ jobs:
             break
           }
           if (!$matched) { throw 'No passing artifact matches the merged source tree; no release was published' }
-          $archive = Get-Item dist/DeskImpulse-v0.1.10-windows-x64-portable.zip
+          $archive = Get-Item dist/DeskImpulse-v0.1.11-windows-x64-portable.zip
           $checksum = Get-Item "$($archive.FullName).sha256"
           $expected = ((Get-Content $checksum -Raw).Trim() -split '\s+')[0]
           if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Artifact checksum mismatch' }
-          gh release view v0.1.10 --json tagName 2>$null
-          if ($LASTEXITCODE -eq 0) { throw 'v0.1.10 already exists; refusing to overwrite it' }
-          $tag = git ls-remote --tags origin refs/tags/v0.1.10
+          gh release view v0.1.11 --json tagName 2>$null
+          if ($LASTEXITCODE -eq 0) { throw 'v0.1.11 already exists; refusing to overwrite it' }
+          $tag = git ls-remote --tags origin refs/tags/v0.1.11
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($tag -and (($tag -split '\s+')[0] -ne $sha)) { throw 'Existing v0.1.10 tag points to another commit' }
-          gh release create v0.1.10 $archive.FullName $checksum.FullName --target $sha --title 'DeskImpulse v0.1.10' --notes-file CHANGELOG.md
+          if ($tag -and (($tag -split '\s+')[0] -ne $sha)) { throw 'Existing v0.1.11 tag points to another commit' }
+          gh release create v0.1.11 $archive.FullName $checksum.FullName --target $sha --title 'DeskImpulse v0.1.11' --notes-file CHANGELOG.md
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          gh release view v0.1.10 --json tagName,isDraft,assets,url
+          gh release view v0.1.11 --json tagName,isDraft,assets,url
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

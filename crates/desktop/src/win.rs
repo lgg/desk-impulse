@@ -92,6 +92,8 @@ struct ShellInfo {
 extern "system" {
     fn EnumWindows(cb: extern "system" fn(Hwnd, isize) -> Bool, data: isize) -> Bool;
     fn GetWindowTextLengthW(hwnd: Hwnd) -> i32;
+    fn GetClassNameW(hwnd: Hwnd, name: *mut u16, count: i32) -> i32;
+    fn GetAncestor(hwnd: Hwnd, flags: u32) -> Hwnd;
     fn GetWindowTextW(hwnd: Hwnd, text: *mut u16, count: i32) -> i32;
     fn IsWindow(hwnd: Hwnd) -> Bool;
     fn IsWindowVisible(hwnd: Hwnd) -> Bool;
@@ -707,6 +709,38 @@ fn window_cached(hwnd: Hwnd, cache: &mut ScanCache) -> Option<Window> {
         })
     }
 }
+pub fn terminal_owner(console: Hwnd) -> Option<Hwnd> {
+    // SAFETY: Win32 window handles are borrowed; the class buffer lives through the call.
+    unsafe {
+        if console == 0 || IsWindow(console) == 0 {
+            return None;
+        }
+        let owner = GetAncestor(console, 3);
+        if owner == 0 || owner == console || IsWindow(owner) == 0 {
+            return None;
+        }
+        let mut name = [0u16; 128];
+        let len = GetClassNameW(owner, name.as_mut_ptr(), name.len() as i32);
+        (len > 0
+            && String::from_utf16_lossy(&name[..len as usize])
+                == crate::terminal_protocol::HOST_CLASS)
+            .then_some(owner)
+    }
+}
+
+pub fn all_window_handles() -> Result<Vec<u64>> {
+    extern "system" fn cb(hwnd: Hwnd, data: isize) -> Bool {
+        // SAFETY: EnumWindows synchronously borrows the unique live vector below.
+        let handles = unsafe { &mut *(data as *mut Vec<u64>) };
+        handles.push(hwnd as u64);
+        1
+    }
+    let mut handles = Vec::<u64>::new();
+    let completed = unsafe { EnumWindows(cb, (&mut handles as *mut Vec<u64>) as isize) };
+    ensure!(completed != 0, "Window enumeration incomplete");
+    Ok(handles)
+}
+
 fn complete_windows(completed: bool, windows: Vec<Window>) -> Result<Vec<Window>> {
     ensure!(completed, "Window enumeration incomplete");
     Ok(windows)

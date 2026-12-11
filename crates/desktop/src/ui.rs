@@ -1,4 +1,5 @@
 use crate::{
+    locale::t,
     runtime::{Client, Event, Job},
     win,
 };
@@ -18,17 +19,6 @@ use tray_icon::{
 };
 const ACCENT: Color32 = Color32::from_rgb(217, 119, 66);
 const ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon.rgba"));
-fn t(key: &str) -> String {
-    use std::sync::OnceLock;
-    static LOCALE: OnceLock<std::collections::BTreeMap<String, String>> = OnceLock::new();
-    LOCALE
-        .get_or_init(|| {
-            serde_json::from_str(include_str!("../locales/en.json")).unwrap_or_default()
-        })
-        .get(key)
-        .cloned()
-        .unwrap_or_else(|| key.to_owned())
-}
 fn fresh() -> String {
     crate::bridge::token().unwrap_or_else(|_| {
         format!(

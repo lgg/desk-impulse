@@ -4,7 +4,13 @@ mod backend;
 #[cfg(windows)]
 mod bridge;
 #[cfg(windows)]
+mod locale;
+#[cfg(windows)]
 mod runtime;
+#[cfg(windows)]
+mod terminal;
+#[cfg(windows)]
+mod terminal_protocol;
 #[cfg(windows)]
 mod ui;
 #[cfg(windows)]

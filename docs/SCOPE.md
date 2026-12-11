@@ -1,6 +1,6 @@
 # DeskImpulse — v0.1.0 scope
 
-Status: see [the latest published Windows portable release](https://github.com/lgg/desk-impulse/releases/latest) and its release evidence. Source version and release availability are separate. Physical acceptance and delegated Terminal HWND correlation remain open; browser workflow layout uses exact browser window IDs rather than HWND inference. Standalone local-first Windows 10/11 x64 Portable Rust app; no dependency on Flow Launcher. English UI only for v0.1.0, with all user-facing strings externalized into locale resources. macOS/Ubuntu are planned, not supported in this release.
+Status: see [the latest published Windows portable release](https://github.com/lgg/desk-impulse/releases/latest) and its release evidence. Source version and release availability are separate. Physical acceptance remains open. The standard Terminal recipe has an explicit console-owner receipt implementation; custom delegated commands and hosts without the owner relation remain fail-closed. Browser workflow layout uses exact browser window IDs rather than HWND inference. Standalone local-first Windows 10/11 x64 Portable Rust app; no dependency on Flow Launcher. English UI only for v0.1.0, with all user-facing strings externalized into locale resources. macOS/Ubuntu are planned, not supported in this release.
 
 ## Product experience
 
