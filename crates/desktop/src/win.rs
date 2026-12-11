@@ -790,7 +790,11 @@ pub fn snapshot(source: &str) -> InvocationContext {
                 .as_millis() as u64,
             cursor: [p.x, p.y],
             foreground: identity(fg),
-            cursor_display: (monitor != 0).then(|| monitor_info(monitor)).flatten(),
+            cursor_display: if monitor != 0 {
+                monitor_info(monitor)
+            } else {
+                None
+            },
             foreground_display: display_of(fg),
             source: source.into(),
         }
@@ -2186,10 +2190,7 @@ mod snapshot_cursor_tests {
     #[test]
     fn live_process_probe_verifies_current_birth() {
         let pid = std::process::id();
-        assert_eq!(
-            live_process_birth(pid).unwrap(),
-            process_started(pid)
-        );
+        assert_eq!(live_process_birth(pid).unwrap(), process_started(pid));
         assert!(live_process_birth(0).is_err());
     }
 }

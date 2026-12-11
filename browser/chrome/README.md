@@ -10,3 +10,5 @@ Basic URL opening does not require the extension and uses the existing Windows d
 Limitations to verify: physical window placement after new Chrome window creation, exact focus across profiles, and native host startup/reconnect on installed Chrome versions. Extension loading is manual; no store publication is claimed.
 
 If connection attempts stop after five retries, click the DeskImpulse extension icon to reconnect. The companion does not retry indefinitely when the native host is unavailable.
+
+If an invalid or unreadable bridge descriptor prevents discovery, close Chrome profiles and DeskImpulse, then restart them. If a damaged descriptor persists, inspect the JSON descriptors under %LOCALAPPDATA%/DeskImpulse/bridge and remove only the confirmed abandoned or damaged descriptor with the corresponding native host stopped. Do not remove settings or the native-host manifest. Discovery intentionally refuses to select another profile while metadata cannot be verified.

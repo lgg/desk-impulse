@@ -30,6 +30,11 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
+      - name: Verify immutable source revision
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -ne "${{ github.event.pull_request.head.sha || github.sha }}") { throw "Source revision changed; refusing stale build" }
+          if (!(Test-Path Cargo.lock)) { throw "Tracked Cargo.lock required" }
       - name: Reuse an already validated identical source tree
         id: reuse
         if: github.event_name != 'pull_request'
@@ -38,14 +43,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tree = (git rev-parse 'HEAD^{tree}').Trim()
-          $runs = gh run list --workflow windows.yml --status success --limit 30 --json databaseId,event | ConvertFrom-Json
+          $runs = gh run list --workflow windows.yml --status success --limit 30 --json databaseId,event,headSha | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect prior validation runs' }
           foreach ($run in $runs | Where-Object { $_.event -in @('pull_request','push','workflow_dispatch') }) {
-            Remove-Item dist -Recurse -Force -ErrorAction SilentlyContinue
+            $candidateTree = gh api "repos/$env:GITHUB_REPOSITORY/git/commits/$($run.headSha)" --jq '.tree.sha'
+            if ($LASTEXITCODE -ne 0 -or "$candidateTree".Trim() -ne $tree) { continue }
+            if (Test-Path dist) { Remove-Item dist -Recurse -Force -ErrorAction Stop }
             gh run download $run.databaseId --name desk-impulse-windows-x64 --dir dist
             if ($LASTEXITCODE -ne 0) { continue }
             if (!(Test-Path dist/tested-tree.txt) -or !(Test-Path dist/tested-commit.txt)) { continue }
             if ((Get-Content dist/tested-tree.txt -Raw).Trim() -ne $tree) { continue }
+            $testedCommit = (Get-Content dist/tested-commit.txt -Raw).Trim()
+            if ($testedCommit -notmatch '^[0-9a-f]{40}$') { throw 'Invalid tested commit identity' }
+            $testedTree = gh api "repos/$env:GITHUB_REPOSITORY/git/commits/$testedCommit" --jq '.tree.sha'
+            if ($LASTEXITCODE -ne 0 -or "$testedTree".Trim() -ne $tree) { throw 'Tested commit tree mismatch' }
             $archive = 'dist/DeskImpulse-v0.1.6-windows-x64-portable.zip'
             if (!(Test-Path $archive) -or !(Test-Path "$archive.sha256")) { continue }
             $expected = ((Get-Content "$archive.sha256" -Raw).Trim() -split '\s+')[0]
@@ -54,7 +65,7 @@ jobs:
             Write-Output "Reusing exact tested tree $tree from run $($run.databaseId)"
             exit 0
           }
-          Remove-Item dist -Recurse -Force -ErrorAction SilentlyContinue
+          if (Test-Path dist) { Remove-Item dist -Recurse -Force -ErrorAction Stop }
           "matched=false" >> $env:GITHUB_OUTPUT
       - name: Install Rust toolchain components
         if: steps.reuse.outputs.matched != 'true'
@@ -64,11 +75,6 @@ jobs:
           rustup default stable-x86_64-pc-windows-msvc
           rustup component add rustfmt clippy
           rustup target add x86_64-pc-windows-msvc
-      - name: Verify immutable source revision
-        shell: pwsh
-        run: |
-          if ((git rev-parse HEAD).Trim() -ne "${{ github.event.pull_request.head.sha || github.sha }}") { throw "Source revision changed; refusing stale build" }
-          if (!(Test-Path Cargo.lock)) { throw "Tracked Cargo.lock required" }
       - name: Validate source and execute tests
         if: steps.reuse.outputs.matched != 'true'
         shell: pwsh
@@ -169,15 +175,23 @@ jobs:
           $tree = (git rev-parse 'HEAD^{tree}').Trim()
           git merge-base --is-ancestor $sha origin/master
           if ($LASTEXITCODE -ne 0) { throw 'Release target is not in master' }
-          $runs = gh run list --workflow windows.yml --status success --limit 30 --json databaseId,conclusion,event | ConvertFrom-Json
+          $runs = gh run list --workflow windows.yml --status success --limit 30 --json databaseId,conclusion,event,headSha | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $matched = $false
           foreach ($run in $runs | Where-Object { $_.conclusion -eq 'success' -and $_.event -in @('pull_request', 'workflow_dispatch', 'push') }) {
-            Remove-Item dist -Recurse -Force -ErrorAction SilentlyContinue
+            $candidateTree = gh api "repos/$env:GITHUB_REPOSITORY/git/commits/$($run.headSha)" --jq '.tree.sha'
+            if ($LASTEXITCODE -ne 0 -or "$candidateTree".Trim() -ne $tree) { continue }
+            if (Test-Path dist) { Remove-Item dist -Recurse -Force -ErrorAction Stop }
             gh run download $run.databaseId --name desk-impulse-windows-x64 --dir dist
             if ($LASTEXITCODE -ne 0) { continue }
             if (!(Test-Path dist/tested-tree.txt) -or !(Test-Path dist/tested-commit.txt)) { continue }
-            if ((Get-Content dist/tested-tree.txt -Raw).Trim() -eq $tree) { $matched = $true; break }
+            if ((Get-Content dist/tested-tree.txt -Raw).Trim() -ne $tree) { continue }
+            $testedCommit = (Get-Content dist/tested-commit.txt -Raw).Trim()
+            if ($testedCommit -notmatch '^[0-9a-f]{40}$') { throw 'Invalid tested commit identity' }
+            $testedTree = gh api "repos/$env:GITHUB_REPOSITORY/git/commits/$testedCommit" --jq '.tree.sha'
+            if ($LASTEXITCODE -ne 0 -or "$testedTree".Trim() -ne $tree) { throw 'Tested commit tree mismatch' }
+            $matched = $true
+            break
           }
           if (!$matched) { throw 'No passing artifact matches the merged source tree; no release was published' }
           $archive = Get-Item dist/DeskImpulse-v0.1.6-windows-x64-portable.zip
