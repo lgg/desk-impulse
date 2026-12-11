@@ -34,7 +34,7 @@ See the [user guide](docs/USER-GUIDE.md), [complete scope](docs/SCOPE.md), [road
 
 ## Download
 
-[GitHub Releases](https://github.com/lgg/desk-impulse/releases) is the authoritative source for the Windows x64 portable ZIP and SHA256. The [latest release](https://github.com/lgg/desk-impulse/releases/latest) shows the current published version and its assets. This source tree targets v0.1.9; a source version alone does not establish publication. Review the QA evidence and release notes. Extract the entire archive and run DeskImpulse.exe. No installer or Flow Launcher dependency.
+[GitHub Releases](https://github.com/lgg/desk-impulse/releases) is the authoritative source for the Windows x64 portable ZIP and SHA256. The [latest release](https://github.com/lgg/desk-impulse/releases/latest) shows the current published version and its assets. This source tree targets v0.1.10; a source version alone does not establish publication. Review the QA evidence and release notes. Extract the entire archive and run DeskImpulse.exe. No installer or Flow Launcher dependency.
 
 ## Development
 
