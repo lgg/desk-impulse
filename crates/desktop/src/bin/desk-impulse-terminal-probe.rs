@@ -4,7 +4,7 @@ mod terminal_protocol;
 
 #[cfg(windows)]
 mod native {
-    use super::terminal_protocol::{Receipt, MAX_RECEIPT, PROBE_NAME};
+    use super::terminal_protocol::{Receipt, HOST_CLASS, MAX_RECEIPT, PROBE_NAME};
     use anyhow::{ensure, Result};
     use std::{
         io::{Read, Write},
@@ -39,7 +39,7 @@ mod native {
         fn GetWindowThreadProcessId(hwnd: Handle, pid: *mut u32) -> u32;
     }
 
-    fn owner() -> Option<(u64, u32, u64)> {
+    fn owner() -> Option<(u64, u64, u32, u64)> {
         // SAFETY: handles are borrowed from Win32; writable buffers remain live for synchronous calls.
         unsafe {
             let console = GetConsoleWindow();
@@ -54,7 +54,7 @@ mod native {
             let len = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
             if len <= 0
                 || String::from_utf16_lossy(&class[..len as usize])
-                    != "CASCADIA_HOSTING_WINDOW_CLASS"
+                    != HOST_CLASS
             {
                 return None;
             }
@@ -89,6 +89,7 @@ mod native {
                 return None;
             }
             Some((
+                console as u64,
                 hwnd as u64,
                 pid,
                 (u64::from(created.hi) << 32) | u64::from(created.lo),
@@ -110,7 +111,7 @@ mod native {
             "Invalid Terminal verification request"
         );
         let deadline = Instant::now() + Duration::from_secs(10);
-        let (handle, pid, started) = loop {
+        let (console, handle, pid, started) = loop {
             ensure!(Instant::now() < deadline, "Terminal host unavailable");
             if let Some(identity) = owner() {
                 break identity;
@@ -121,10 +122,14 @@ mod native {
         let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
         socket.set_write_timeout(Some(Duration::from_secs(1)))?;
         socket.set_read_timeout(Some(Duration::from_secs(2)))?;
-        ensure!(owner() == Some((handle, pid, started)), "Terminal owner changed");
+        ensure!(
+            owner() == Some((console, handle, pid, started)),
+            "Terminal owner changed"
+        );
         let mut bytes = serde_json::to_vec(&Receipt {
             token: token.clone(),
             version: env!("CARGO_PKG_VERSION").into(),
+            console,
             handle,
             pid,
             started,
