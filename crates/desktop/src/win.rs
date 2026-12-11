@@ -916,8 +916,7 @@ pub fn placement_matches(actual: Rect, expected: Rect, resize: bool) -> bool {
         && expected.valid()
         && actual.x.abs_diff(expected.x) <= 4
         && actual.y.abs_diff(expected.y) <= 4
-        && (!resize
-            || (actual.w.abs_diff(expected.w) <= 4 && actual.h.abs_diff(expected.h) <= 4))
+        && (!resize || (actual.w.abs_diff(expected.w) <= 4 && actual.h.abs_diff(expected.h) <= 4))
         && actual.w <= expected.w.saturating_add(4)
         && actual.h <= expected.h.saturating_add(4)
 }
@@ -2292,7 +2291,12 @@ mod checked_window_scan_tests {
     }
     #[test]
     fn placement_verification_requires_position_and_fit() {
-        let target = Rect { x: 100, y: 200, w: 800, h: 600 };
+        let target = Rect {
+            x: 100,
+            y: 200,
+            w: 800,
+            h: 600,
+        };
         assert!(placement_matches(target, target, true));
         assert!(!placement_matches(Rect { x: 110, ..target }, target, true));
         assert!(!placement_matches(Rect { w: 900, ..target }, target, false));
