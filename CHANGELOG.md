@@ -1,6 +1,15 @@
+# DeskImpulse v0.1.9
+
+- Use one guarded Undo batch for native and browser layout changes, with original and observed state. No-op or unsuccessful requests with no confirmed change retain the previous batch.
+- Verify native identity and geometry before and after mutations; record acknowledged, observed partial changes and update the retry guard after incomplete restoration.
+- Reject stale geometry and changed monitor topology before restoration. Restore in reverse operation order.
+- Use GitHub Releases as the live publication-status authority rather than embedding transient candidate status in the README or scope.
+
+[Release availability](https://github.com/lgg/desk-impulse/releases/tag/v0.1.9) is determined by the published tag and assets, not this changelog entry.
+
 # DeskImpulse v0.1.8
 
-Unpublished targeted audit candidate.
+Published 2026-12-11. Windows CI 48872513254 passed 99 Rust and 28 JavaScript tests; publication 48874451947 promoted the verified artifact.
 
 - Keep confirmed partial Chrome layout geometry for safe Undo, including partial restoration and post-update display verification failure.
 - Reject incomplete native monitor enumeration and unverified DPI instead of treating fallback geometry as authoritative.

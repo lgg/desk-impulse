@@ -603,7 +603,7 @@ fn normal_bounds(hwnd: Hwnd, display: &Display) -> Option<Rect> {
             ..Default::default()
         };
         if GetWindowPlacement(hwnd, &mut p) == 0 {
-            return bounds(hwnd);
+            return None;
         }
         let mut r: Rect = p.normal.into();
         r.x = i32::try_from(i64::from(r.x) + i64::from(display.work.x) - i64::from(display.area.x))
@@ -899,6 +899,23 @@ pub fn focus(
     }
 }
 pub fn place(id: &WindowId, r: Rect, c: &desk_impulse_core::engine::Control<'_>) -> Result<()> {
+    place_tracked(id, r, c).0
+}
+pub fn place_tracked(
+    id: &WindowId,
+    r: Rect,
+    c: &desk_impulse_core::engine::Control<'_>,
+) -> (Result<()>, bool) {
+    let mut issued = false;
+    let result = place_inner(id, r, c, &mut issued);
+    (result, issued)
+}
+fn place_inner(
+    id: &WindowId,
+    r: Rect,
+    c: &desk_impulse_core::engine::Control<'_>,
+    issued: &mut bool,
+) -> Result<()> {
     native_check(c)?;
     ensure!(
         valid(id) && r.valid(),
@@ -919,6 +936,7 @@ pub fn place(id: &WindowId, r: Rect, c: &desk_impulse_core::engine::Control<'_>)
     unsafe {
         if IsIconic(h) != 0 || IsZoomed(h) != 0 {
             show_checked(id, 9, c)?;
+            *issued = true;
             for _ in 0..15 {
                 native_check(c)?;
                 if IsIconic(h) == 0 && IsZoomed(h) == 0 {
@@ -978,6 +996,7 @@ pub fn place(id: &WindowId, r: Rect, c: &desk_impulse_core::engine::Control<'_>)
         if SetWindowPos(h, 0, x, y, width, height, flags) == 0 {
             return Err(last());
         }
+        *issued = true;
         for _ in 0..30 {
             native_check(c)?;
             ensure!(valid(id), "Window changed during placement");

@@ -57,7 +57,7 @@ jobs:
             if ($testedCommit -notmatch '^[0-9a-f]{40}$') { throw 'Invalid tested commit identity' }
             $testedTree = gh api "repos/$env:GITHUB_REPOSITORY/git/commits/$testedCommit" --jq '.tree.sha'
             if ($LASTEXITCODE -ne 0 -or "$testedTree".Trim() -ne $tree) { throw 'Tested commit tree mismatch' }
-            $archive = 'dist/DeskImpulse-v0.1.8-windows-x64-portable.zip'
+            $archive = 'dist/DeskImpulse-v0.1.9-windows-x64-portable.zip'
             if (!(Test-Path $archive) -or !(Test-Path "$archive.sha256")) { continue }
             $expected = ((Get-Content "$archive.sha256" -Raw).Trim() -split '\s+')[0]
             if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Matching artifact checksum mismatch' }
@@ -85,7 +85,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $versions = @($meta.packages | ForEach-Object { $_.version } | Sort-Object -Unique)
           $companion = (Get-Content browser/chrome/manifest.json -Raw | ConvertFrom-Json).version
-          if ($versions.Count -ne 1 -or $versions[0] -ne "0.1.8" -or $companion -ne $versions[0]) { throw "Workspace, release and companion versions disagree" }
+          if ($versions.Count -ne 1 -or $versions[0] -ne "0.1.9" -or $companion -ne $versions[0]) { throw "Workspace, release and companion versions disagree" }
           $sources = Get-ChildItem crates -Recurse -Filter *.rs
           $violations = $sources | Select-String -Pattern '#\s*\[\s*(allow|expect|ignore)\b|\b(todo|unimplemented)!\s*\('
           if ($violations) { $violations | Write-Output; throw 'Source contains a suppressed lint, skipped test or unfinished implementation' }
@@ -109,7 +109,7 @@ jobs:
           $p = Start-Process -FilePath $exe -ArgumentList '--self-test' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Executable self-test failed: $($p.ExitCode)" }
           $version = Start-Process -FilePath $exe -ArgumentList "--version" -RedirectStandardOutput "$env:RUNNER_TEMP/deskimpulse-version.txt" -Wait -PassThru
-          if ($version.ExitCode -ne 0 -or (Get-Content "$env:RUNNER_TEMP/deskimpulse-version.txt" -Raw).Trim() -ne "DeskImpulse 0.1.8") { throw "Executable version mismatch" }
+          if ($version.ExitCode -ne 0 -or (Get-Content "$env:RUNNER_TEMP/deskimpulse-version.txt" -Raw).Trim() -ne "DeskImpulse 0.1.9") { throw "Executable version mismatch" }
       - name: Package portable release and dependency notices
         if: steps.reuse.outputs.matched != 'true'
         shell: pwsh
@@ -133,7 +133,7 @@ jobs:
             }
           }
           $notice | Set-Content "$package/THIRD_PARTY_NOTICES.txt" -Encoding utf8
-          $archive = 'dist/DeskImpulse-v0.1.8-windows-x64-portable.zip'
+          $archive = 'dist/DeskImpulse-v0.1.9-windows-x64-portable.zip'
           Compress-Archive -Path "$package/*" -DestinationPath $archive -CompressionLevel Optimal
           $digest = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           "$digest  $(Split-Path $archive -Leaf)" | Set-Content "$archive.sha256" -Encoding ascii
@@ -194,16 +194,16 @@ jobs:
             break
           }
           if (!$matched) { throw 'No passing artifact matches the merged source tree; no release was published' }
-          $archive = Get-Item dist/DeskImpulse-v0.1.8-windows-x64-portable.zip
+          $archive = Get-Item dist/DeskImpulse-v0.1.9-windows-x64-portable.zip
           $checksum = Get-Item "$($archive.FullName).sha256"
           $expected = ((Get-Content $checksum -Raw).Trim() -split '\s+')[0]
           if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Artifact checksum mismatch' }
-          gh release view v0.1.8 --json tagName 2>$null
-          if ($LASTEXITCODE -eq 0) { throw 'v0.1.8 already exists; refusing to overwrite it' }
-          $tag = git ls-remote --tags origin refs/tags/v0.1.8
+          gh release view v0.1.9 --json tagName 2>$null
+          if ($LASTEXITCODE -eq 0) { throw 'v0.1.9 already exists; refusing to overwrite it' }
+          $tag = git ls-remote --tags origin refs/tags/v0.1.9
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($tag -and (($tag -split '\s+')[0] -ne $sha)) { throw 'Existing v0.1.8 tag points to another commit' }
-          gh release create v0.1.8 $archive.FullName $checksum.FullName --target $sha --title 'DeskImpulse v0.1.8' --notes-file CHANGELOG.md
+          if ($tag -and (($tag -split '\s+')[0] -ne $sha)) { throw 'Existing v0.1.9 tag points to another commit' }
+          gh release create v0.1.9 $archive.FullName $checksum.FullName --target $sha --title 'DeskImpulse v0.1.9' --notes-file CHANGELOG.md
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          gh release view v0.1.8 --json tagName,isDraft,assets,url
+          gh release view v0.1.9 --json tagName,isDraft,assets,url
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

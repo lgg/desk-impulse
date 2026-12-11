@@ -9,21 +9,102 @@ use std::{collections::BTreeMap, path::Path, process::Command, time::Duration};
 
 #[derive(Default)]
 pub struct Windows {
-    undo: Vec<Window>,
-    browser_undo: Vec<BrowserUndo>,
+    undo: Option<UndoBatch>,
+}
+struct UndoBatch {
+    displays: Vec<Display>,
+    entries: Vec<UndoEntry>,
+}
+enum UndoEntry {
+    Native(Box<NativeUndo>),
+    Browser(Box<BrowserUndo>),
+}
+struct NativeUndo {
+    original: Window,
+    applied: Window,
+}
+fn same_native_state(a: &Window, b: &Window) -> bool {
+    a.id == b.id
+        && a.rect == b.rect
+        && a.display == b.display
+        && a.minimized == b.minimized
+        && a.maximized == b.maximized
+}
+fn native_observation(id: &WindowId) -> Option<Window> {
+    win::window(id.handle as win::Hwnd).filter(|w| &w.id == id && win::valid(id))
+}
+fn native_transition(
+    expected: &Window,
+    mut observe: impl FnMut(&WindowId) -> Option<Window>,
+    mutate: impl FnOnce(&Window) -> (bool, bool),
+) -> Option<(bool, Window)> {
+    let before = observe(&expected.id)?;
+    if !same_native_state(expected, &before) {
+        return None;
+    }
+    let (matched, issued) = mutate(&before);
+    if !issued {
+        return None;
+    }
+    let after = observe(&expected.id)?;
+    (after.id == before.id).then_some((matched, after))
+}
+impl NativeUndo {
+    fn from_change(original: Window, applied: Window) -> Option<Self> {
+        if original.id != applied.id || same_native_state(&original, &applied) {
+            return None;
+        }
+        Some(Self { original, applied })
+    }
+    fn observe_restore(&mut self, matched: bool, actual: Window) -> (bool, bool) {
+        let progress = !same_native_state(&actual, &self.applied);
+        let complete = matched && same_native_state(&actual, &self.original);
+        self.applied = actual;
+        (complete, progress)
+    }
+}
+fn native_move(
+    original: &Window,
+    rect: Rect,
+    preserve: bool,
+    c: &Control<'_>,
+) -> (bool, Option<NativeUndo>) {
+    let result = native_transition(original, native_observation, |before| {
+        let (placed, issued) = win::place_tracked(&before.id, rect, c);
+        let matched = placed.is_ok() && (!preserve || win::restore_state(before, c).is_ok());
+        (matched, issued)
+    });
+    let Some((matched, actual)) = result else {
+        return (false, None);
+    };
+    let expected_state = if preserve {
+        actual.minimized == original.minimized && actual.maximized == original.maximized
+    } else {
+        !actual.minimized && !actual.maximized
+    };
+    let geometry_matches = if actual.minimized || actual.maximized {
+        preserve
+    } else {
+        actual.rect.x.abs_diff(rect.x) <= 4
+            && actual.rect.y.abs_diff(rect.y) <= 4
+            && (!actual.resizable
+                || (actual.rect.w.abs_diff(rect.w) <= 4 && actual.rect.h.abs_diff(rect.h) <= 4))
+    };
+    (
+        matched && expected_state && geometry_matches,
+        NativeUndo::from_change(original.clone(), actual),
+    )
 }
 struct BrowserUndo {
     tab: TabId,
     original: bridge::BrowserLayoutSnapshot,
     applied: Rect,
-    displays: Vec<Display>,
 }
 impl BrowserUndo {
     fn from_change(
         tab: TabId,
         original: bridge::BrowserLayoutSnapshot,
         change: &bridge::BrowserLayoutChange,
-        displays: &[Display],
     ) -> Option<Self> {
         if change.bounds == original.bounds {
             return None;
@@ -32,7 +113,6 @@ impl BrowserUndo {
             tab,
             original,
             applied: change.bounds,
-            displays: displays.to_vec(),
         })
     }
 }
@@ -322,48 +402,48 @@ fn workflow_layout_targets(
     Ok(result)
 }
 impl Windows {
+    fn commit_undo(&mut self, displays: Vec<Display>, entries: Vec<UndoEntry>) {
+        if !entries.is_empty() {
+            self.undo = Some(UndoBatch { displays, entries });
+        }
+    }
     fn apply(&mut self, moves: Vec<(Window, Rect)>, preserve: bool, c: &Control<'_>) -> Outcome {
         if moves.is_empty() {
             return Outcome::new(Status::Failed, "No eligible windows");
         }
+        let Ok(displays) = win::displays() else {
+            return Outcome::new(Status::Failed, "Display inventory unavailable");
+        };
         let mut undo = Vec::new();
         let mut verified = Vec::new();
-        let (mut ok, mut fail, mut placed) = (0, 0, 0);
+        let mut fail = 0;
         for (w, r) in &moves {
-            if let Err(status) = c.check() {
-                if !undo.is_empty() {
-                    self.undo = undo;
-                    self.browser_undo.clear();
-                }
-                return Outcome::new(
-                    status,
-                    format!("Interrupted after {ok} moves; undo is available"),
-                )
-                .with_output(Output::Windows(verified));
+            if c.check().is_err() {
+                break;
             }
-            if win::place(&w.id, *r, c).is_ok() {
-                placed += 1;
-                undo.push(w.clone());
-                if preserve && win::restore_state(w, c).is_err() {
-                    fail += 1;
-                } else {
-                    ok += 1;
-                    verified.push(w.id.clone());
-                }
+            if !win::displays().is_ok_and(|current| same_display_topology(&displays, &current)) {
+                fail += 1;
+                break;
+            }
+            let (matched, entry) = native_move(w, *r, preserve, c);
+            if matched {
+                verified.push(w.id.clone());
             } else {
-                if win::valid(&w.id) {
-                    undo.push(w.clone());
-                }
                 fail += 1;
             }
+            if let Some(entry) = entry {
+                undo.push(UndoEntry::Native(Box::new(entry)));
+            }
         }
-        if !undo.is_empty() {
-            self.undo = undo;
-            self.browser_undo.clear();
-        }
+        let status = c
+            .check()
+            .err()
+            .unwrap_or(layout_status(verified.len().max(undo.len()), fail));
+        let changed = undo.len();
+        self.commit_undo(displays, undo);
         Outcome::new(
-            layout_status(placed, fail),
-            format!("{ok} moved, {fail} failed"),
+            status,
+            format!("{} verified; {changed} changed; {fail} failed", verified.len()),
         )
         .with_output(Output::Windows(verified))
     }
@@ -442,12 +522,9 @@ impl Windows {
             }
             return Ok(outcome);
         }
-        let mut native_undo = Vec::new();
-        let mut browser_undo = Vec::new();
+        let mut undo = Vec::new();
         let mut verified = Vec::new();
         let mut failed = 0;
-        let mut attempted = false;
-        let mut changed = false;
         for (window, cell) in prepared.into_iter().zip(cells) {
             if c.check().is_err() {
                 break;
@@ -456,16 +533,16 @@ impl Windows {
                 failed += 1;
                 break;
             }
-            attempted = true;
             match window {
                 PreparedLayout::Native(w) => {
-                    if win::place(&w.id, cell, c).is_ok() {
+                    let (matched, entry) = native_move(&w, cell, false, c);
+                    if matched {
                         verified.push(LayoutWindow::Native(w.id.clone()));
                     } else {
                         failed += 1;
                     }
-                    if win::valid(&w.id) {
-                        native_undo.push(w);
+                    if let Some(entry) = entry {
+                        undo.push(UndoEntry::Native(Box::new(entry)));
                     }
                 }
                 PreparedLayout::Browser(browser) => {
@@ -493,11 +570,8 @@ impl Windows {
                             } else {
                                 failed += 1;
                             }
-                            if let Some(entry) =
-                                BrowserUndo::from_change(tab, original, &applied, &displays)
-                            {
-                                changed = true;
-                                browser_undo.push(entry);
+                            if let Some(entry) = BrowserUndo::from_change(tab, original, &applied) {
+                                undo.push(UndoEntry::Browser(Box::new(entry)));
                             }
                         }
                         Err(_) => failed += 1,
@@ -505,12 +579,8 @@ impl Windows {
                 }
             }
         }
-        if attempted {
-            self.undo = native_undo;
-            self.browser_undo = browser_undo;
-        }
         let status = c.check().err().unwrap_or({
-            if verified.is_empty() && !changed {
+            if verified.is_empty() && undo.is_empty() {
                 Status::Failed
             } else if failed > 0 || count < selection.count {
                 Status::Partial
@@ -518,10 +588,13 @@ impl Windows {
                 Status::Success
             }
         });
-        Ok(
-            Outcome::new(status, "Workflow layout completed with verified outputs")
-                .with_output(Output::Layout(verified)),
+        let changed = undo.len();
+        self.commit_undo(displays, undo);
+        Ok(Outcome::new(
+            status,
+            format!("{} verified; {changed} changed; {failed} failed", verified.len()),
         )
+        .with_output(Output::Layout(verified)))
     }
     fn perform(
         &mut self,
@@ -879,72 +952,88 @@ impl Windows {
                 Ok(self.apply(moves, true, c))
             }
             Action::Undo => {
-                ensure!(
-                    !self.undo.is_empty() || !self.browser_undo.is_empty(),
-                    "No layout operation to undo"
-                );
                 let displays = win::displays()?;
-                let (mut ok, mut placed, mut failed) = (0, 0, Vec::new());
-                for w in self.undo.drain(..) {
+                let batch = self
+                    .undo
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("No layout operation to undo"))?;
+                ensure!(
+                    same_display_topology(&batch.displays, &displays),
+                    "Layout display topology changed"
+                );
+                let mut remaining = Vec::new();
+                let (mut restored, mut changed) = (0, 0);
+                for mut entry in std::mem::take(&mut batch.entries).into_iter().rev() {
                     if c.check().is_err()
-                        || named(&w.display).is_err()
-                        || win::place(&w.id, w.rect, c).is_err()
+                        || !win::displays()
+                            .is_ok_and(|current| same_display_topology(&displays, &current))
                     {
-                        failed.push(w);
+                        remaining.push(entry);
                         continue;
                     }
-                    placed += 1;
-                    if win::restore_state(&w, c).is_err() {
-                        failed.push(w);
-                    } else {
-                        ok += 1;
-                    }
-                }
-                self.undo = failed;
-                let mut browser_failed = Vec::new();
-                for mut entry in self.browser_undo.drain(..) {
-                    let result = (|| -> Result<bridge::BrowserLayoutChange> {
-                        interrupted(c)?;
-                        let current_displays = win::displays()?;
-                        ensure!(
-                            same_display_topology(&entry.displays, &current_displays)
-                                && same_display_topology(&displays, &current_displays),
-                            "Browser layout display topology changed"
-                        );
-                        let endpoint = bridge::layout_endpoint(&entry.tab, c)?;
-                        bridge::layout_set(
-                            &endpoint,
-                            &entry.tab,
-                            bridge::BrowserLayoutMutation {
-                                displays: &current_displays,
-                                target: &entry.original.display,
-                                expected: entry.applied,
-                                cell: None,
-                                restore: Some(&entry.original),
-                            },
-                            c,
-                        )
-                    })();
-                    match result {
-                        Ok(change) if change.matched => {
-                            placed += 1;
-                            ok += 1;
-                        }
-                        Ok(change) => {
-                            if change.bounds != entry.applied {
-                                placed += 1;
+                    let (complete, progress) = match &mut entry {
+                        UndoEntry::Native(entry) => {
+                            let result = native_transition(
+                                &entry.applied,
+                                native_observation,
+                                |before| {
+                                    let (placed, issued) =
+                                        win::place_tracked(&before.id, entry.original.rect, c);
+                                    let matched = placed.is_ok()
+                                        && win::restore_state(&entry.original, c).is_ok();
+                                    (matched, issued)
+                                },
+                            );
+                            if let Some((matched, actual)) = result {
+                                entry.observe_restore(matched, actual)
+                            } else {
+                                (false, false)
                             }
-                            entry.applied = change.bounds;
-                            browser_failed.push(entry);
                         }
-                        Err(_) => browser_failed.push(entry),
+                        UndoEntry::Browser(entry) => {
+                            let result = (|| -> Result<bridge::BrowserLayoutChange> {
+                                interrupted(c)?;
+                                let endpoint = bridge::layout_endpoint(&entry.tab, c)?;
+                                bridge::layout_set(
+                                    &endpoint,
+                                    &entry.tab,
+                                    bridge::BrowserLayoutMutation {
+                                        displays: &displays,
+                                        target: &entry.original.display,
+                                        expected: entry.applied,
+                                        cell: None,
+                                        restore: Some(&entry.original),
+                                    },
+                                    c,
+                                )
+                            })();
+                            if let Ok(actual) = result {
+                                let progress = actual.bounds != entry.applied;
+                                entry.applied = actual.bounds;
+                                (actual.matched, progress)
+                            } else {
+                                (false, false)
+                            }
+                        }
+                    };
+                    if complete {
+                        restored += 1;
+                    } else {
+                        if progress {
+                            changed += 1;
+                        }
+                        remaining.push(entry);
                     }
                 }
-                self.browser_undo = browser_failed;
-                let remaining = self.undo.len() + self.browser_undo.len();
+                remaining.reverse();
+                let count = remaining.len();
+                batch.entries = remaining;
+                if count == 0 {
+                    self.undo = None;
+                }
                 Ok(Outcome::new(
-                    layout_status(placed, remaining),
-                    format!("{ok} restored; {remaining} remaining"),
+                    c.check().err().unwrap_or(layout_status(restored + changed, count)),
+                    format!("{restored} restored; {count} remaining"),
                 ))
             }
             Action::Workflow { .. } => bail!("Workflow must run through action engine"),
@@ -1204,11 +1293,174 @@ mod browser_partial_undo_tests {
             bounds: Rect { x: 30, ..bounds },
             matched: false,
         };
-        let entry = BrowserUndo::from_change(tab.clone(), original.clone(), &change, &[]).unwrap();
+        let entry = BrowserUndo::from_change(tab.clone(), original.clone(), &change).unwrap();
         assert_eq!(entry.original.bounds, bounds);
         assert_eq!(entry.applied, change.bounds);
         assert!(!change.matched);
         let unchanged = bridge::BrowserLayoutChange { bounds, ..change };
-        assert!(BrowserUndo::from_change(tab, original, &unchanged, &[]).is_none());
+        assert!(BrowserUndo::from_change(tab, original, &unchanged).is_none());
+
+        let native_before = Window {
+            id: WindowId {
+                handle: 10,
+                pid: 1,
+                started: 2,
+                generation: 3,
+            },
+            rect: bounds,
+            display: "display".into(),
+            ..Default::default()
+        };
+        let native_after = Window {
+            rect: Rect { x: 50, ..bounds },
+            ..native_before.clone()
+        };
+        let native = NativeUndo::from_change(native_before, native_after).unwrap();
+        let mut platform = Windows::default();
+        platform.commit_undo(
+            vec![],
+            vec![
+                UndoEntry::Native(Box::new(native)),
+                UndoEntry::Browser(Box::new(entry)),
+            ],
+        );
+        platform.commit_undo(vec![], vec![]);
+        let batch = platform.undo.as_ref().unwrap();
+        assert_eq!(batch.entries.len(), 2);
+        assert!(matches!(&batch.entries[0], UndoEntry::Native(_)));
+        assert!(matches!(&batch.entries[1], UndoEntry::Browser(_)));
+    }
+}
+
+#[cfg(test)]
+mod native_undo_tests {
+    use super::*;
+    fn window(x: i32) -> Window {
+        Window {
+            id: WindowId {
+                handle: 10,
+                pid: 1,
+                started: 2,
+                generation: 3,
+            },
+            rect: Rect {
+                x,
+                y: 0,
+                w: 800,
+                h: 600,
+            },
+            display: "display".into(),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn unchanged_failed_move_does_not_create_undo() {
+        let before = window(0);
+        let (matched, after) =
+            native_transition(&before, |_| Some(before.clone()), |_| (false, true)).unwrap();
+        assert!(!matched);
+        assert!(NativeUndo::from_change(before, after).is_none());
+    }
+    #[test]
+    fn partially_applied_native_move_records_actual_geometry() {
+        let before = window(0);
+        let actual = window(40);
+        let mut observations = [before.clone(), actual.clone()].into_iter();
+        let (matched, after) =
+            native_transition(&before, |_| observations.next(), |_| (false, true)).unwrap();
+        assert!(!matched);
+        let entry = NativeUndo::from_change(before.clone(), after).unwrap();
+        assert!(same_native_state(&entry.original, &before));
+        assert!(same_native_state(&entry.applied, &actual));
+    }
+    #[test]
+    fn changed_or_reused_window_is_not_mutated_by_undo() {
+        let expected = window(20);
+        for actual in [
+            window(30),
+            Window {
+                id: WindowId {
+                    generation: 4,
+                    ..expected.id.clone()
+                },
+                ..expected.clone()
+            },
+        ] {
+            assert!(native_transition(
+                &expected,
+                |_| Some(actual.clone()),
+                |_| panic!("unexpected mutation")
+            )
+            .is_none());
+        }
+    }
+    #[test]
+    fn empty_batch_preserves_previous_undo() {
+        let mut platform = Windows::default();
+        let entry = NativeUndo::from_change(window(0), window(20)).unwrap();
+        platform.commit_undo(vec![], vec![UndoEntry::Native(Box::new(entry))]);
+        platform.commit_undo(vec![], vec![]);
+        let batch = platform.undo.as_ref().unwrap();
+        assert_eq!(batch.entries.len(), 1);
+        assert!(matches!(&batch.entries[0], UndoEntry::Native(entry) if entry.applied.rect.x == 20));
+    }
+    #[test]
+    fn state_only_change_is_recoverable() {
+        let before = window(0);
+        let after = Window {
+            minimized: true,
+            ..before.clone()
+        };
+        assert!(NativeUndo::from_change(before, after).is_some());
+    }
+    #[test]
+    fn pre_mutation_failure_does_not_claim_external_change() {
+        let before = window(0);
+        let mut observations = [before.clone(), window(30)].into_iter();
+        assert!(
+            native_transition(&before, |_| observations.next(), |_| (false, false)).is_none()
+        );
+        assert_eq!(observations.next().unwrap().rect.x, 30);
+    }
+    #[test]
+    fn lost_or_reused_post_mutation_identity_is_not_recorded() {
+        let before = window(0);
+        let mut observations = [
+            Some(before.clone()),
+            Some(Window {
+                id: WindowId {
+                    generation: 4,
+                    ..before.id.clone()
+                },
+                ..window(20)
+            }),
+        ]
+        .into_iter();
+        assert!(native_transition(
+            &before,
+            |_| observations.next().flatten(),
+            |_| (true, true)
+        )
+        .is_none());
+        let mut observations = [Some(before.clone()), None].into_iter();
+        assert!(native_transition(
+            &before,
+            |_| observations.next().flatten(),
+            |_| (true, true)
+        )
+        .is_none());
+    }
+    #[test]
+    fn partial_native_restore_updates_retry_guard() {
+        let mut entry = NativeUndo::from_change(window(0), window(40)).unwrap();
+        assert_eq!(entry.observe_restore(false, window(20)), (false, true));
+        assert_eq!(entry.applied.rect.x, 20);
+        assert!(native_transition(
+            &entry.applied,
+            |_| Some(window(40)),
+            |_| panic!("stale guard must not mutate")
+        )
+        .is_none());
+        assert_eq!(entry.observe_restore(true, window(0)), (true, true));
     }
 }

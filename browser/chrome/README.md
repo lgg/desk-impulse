@@ -16,3 +16,5 @@ If an invalid or unreadable bridge descriptor prevents discovery, close Chrome p
 The v0.1.7 companion supports exact-window workflow layout and verified Undo for normal Chrome windows fully contained in a uniquely mapped work area. Reload the companion after upgrading. No browser-to-native HWND inference is used; stale sessions, changed tabs, ambiguous displays and changed geometry fail safely.
 
 Update both the desktop executable and companion together for v0.1.8: the layout mutation response now reports observed bounds and whether the requested cell was fully verified. Confirmed partial geometry can be undone safely; missing identity or geometry cannot be guessed.
+
+The desktop uses one ordered guarded Undo batch for native and browser layout changes. No-op or failed requests without confirmed changes preserve previous recovery. Both components should be updated together; [latest published portable release](https://github.com/lgg/desk-impulse/releases/latest) is the authoritative download.
