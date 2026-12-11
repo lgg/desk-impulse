@@ -534,59 +534,96 @@ fn start_hotkeys(
         alive,
     })
 }
-fn existing_config(path:&Path)->Result<bool>{
-    for file in [path.to_path_buf(),config::backup_path(path)]{
-        match fs::symlink_metadata(&file){
-            Ok(_)=>return Ok(true),
-            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
-            Err(e)=>return Err(e.into()),
+fn existing_config(path: &Path) -> Result<bool> {
+    for file in [path.to_path_buf(), config::backup_path(path)] {
+        match fs::symlink_metadata(&file) {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
     }
     Ok(false)
 }
-fn choose_config(portable:&Path,local:impl FnOnce()->Result<PathBuf>)->Result<PathBuf>{
-    let path=portable.join("settings.json");
+fn choose_config(portable: &Path, local: impl FnOnce() -> Result<PathBuf>) -> Result<PathBuf> {
+    let path = portable.join("settings.json");
     // Existing portable data remains authoritative even if the directory becomes read-only.
-    if existing_config(&path)?{return Ok(path);}
-    if fs::create_dir_all(portable).is_err(){return local();}
-    let probe=portable.join(format!(".write-test-{}",bridge::token()?));
-    match fs::OpenOptions::new().write(true).create_new(true).open(&probe){
-        Ok(file)=>{drop(file);fs::remove_file(probe)?;Ok(path)}
-        Err(_)=>local(),
+    if existing_config(&path)? {
+        return Ok(path);
     }
-}
-fn config_path()->Result<PathBuf>{
-    let exe=std::env::current_exe()?;
-    let portable=exe.parent().ok_or_else(||anyhow!("Executable directory missing"))?.join("DeskImpulse-data");
-    if existing_config(&portable.join("settings.json"))?{return Ok(portable.join("settings.json"));}
-    let local=bridge::user_dir()?.join("settings.json");
-    choose_config_with_local(&portable,local)
-}
-fn choose_config_with_local(portable:&Path,local:PathBuf)->Result<PathBuf>{
-    if existing_config(&portable.join("settings.json"))?{return Ok(portable.join("settings.json"));}
-    if existing_config(&local)?{return Ok(local);}
-    choose_config(portable,||Ok(local))
-}
-fn path_identity(path:&Path)->Result<PathBuf>{
-    let absolute=std::path::absolute(path)?;
-    let mut current=absolute.as_path();
-    let mut suffix=Vec::new();
-    loop{
-        match fs::canonicalize(current){
-            Ok(mut actual)=>{for name in suffix.into_iter().rev(){actual.push(name);}return Ok(actual);}
-            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
-            Err(e)=>return Err(e.into()),
+    if fs::create_dir_all(portable).is_err() {
+        return local();
+    }
+    let probe = portable.join(format!(".write-test-{}", bridge::token()?));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
+            fs::remove_file(probe)?;
+            Ok(path)
         }
-        let name=current.file_name().ok_or_else(||anyhow!("Path has no filename"))?;
-        suffix.push(name);
-        current=current.parent().ok_or_else(||anyhow!("Path has no parent"))?;
+        Err(_) => local(),
     }
 }
-fn safe_export(destination:&Path,active:&Path)->Result<()>{
-    let protected=[path_identity(active)?,path_identity(&config::backup_path(active))?];
-    for candidate in [destination.to_path_buf(),config::backup_path(destination)]{
-        let candidate=path_identity(&candidate)?;
-        ensure!(!protected.iter().any(|p|p.to_string_lossy().to_lowercase()==candidate.to_string_lossy().to_lowercase()),"Export must not overwrite live settings or recovery backup");
+fn config_path() -> Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let portable = exe
+        .parent()
+        .ok_or_else(|| anyhow!("Executable directory missing"))?
+        .join("DeskImpulse-data");
+    if existing_config(&portable.join("settings.json"))? {
+        return Ok(portable.join("settings.json"));
+    }
+    let local = bridge::user_dir()?.join("settings.json");
+    choose_config_with_local(&portable, local)
+}
+fn choose_config_with_local(portable: &Path, local: PathBuf) -> Result<PathBuf> {
+    if existing_config(&portable.join("settings.json"))? {
+        return Ok(portable.join("settings.json"));
+    }
+    if existing_config(&local)? {
+        return Ok(local);
+    }
+    choose_config(portable, || Ok(local))
+}
+fn path_identity(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut current = absolute.as_path();
+    let mut suffix = Vec::new();
+    loop {
+        match fs::canonicalize(current) {
+            Ok(mut actual) => {
+                for name in suffix.into_iter().rev() {
+                    actual.push(name);
+                }
+                return Ok(actual);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let name = current
+            .file_name()
+            .ok_or_else(|| anyhow!("Path has no filename"))?;
+        suffix.push(name);
+        current = current
+            .parent()
+            .ok_or_else(|| anyhow!("Path has no parent"))?;
+    }
+}
+fn safe_export(destination: &Path, active: &Path) -> Result<()> {
+    let protected = [
+        path_identity(active)?,
+        path_identity(&config::backup_path(active))?,
+    ];
+    for candidate in [destination.to_path_buf(), config::backup_path(destination)] {
+        let candidate = path_identity(&candidate)?;
+        ensure!(
+            !protected.iter().any(|p| p.to_string_lossy().to_lowercase()
+                == candidate.to_string_lossy().to_lowercase()),
+            "Export must not overwrite live settings or recovery backup"
+        );
     }
     Ok(())
 }
@@ -706,7 +743,7 @@ fn worker(
                     let _ = events.send(Event::Applied(s));
                 }
                 Job::Export(p) => {
-                    safe_export(&p,&path)?;
+                    safe_export(&p, &path)?;
                     let s = settings
                         .read()
                         .map_err(|_| anyhow!("Settings lock unavailable"))?
@@ -1656,27 +1693,53 @@ mod availability_tests {
     }
 }
 
-#[cfg(test)]mod storage_selection_tests{
+#[cfg(test)]
+mod storage_selection_tests {
     use super::*;
-    #[test]fn existing_portable_backup_is_authoritative_without_write_probe(){
-        let root=std::env::temp_dir().join(format!("deskimpulse-storage-{}",bridge::token().unwrap()));
-        fs::create_dir_all(&root).unwrap();let path=root.join("settings.json");fs::write(config::backup_path(&path),b"backup").unwrap();
-        assert_eq!(choose_config(&root,||panic!("must not silently switch storage")).unwrap(),path);
-        assert_eq!(fs::read_dir(&root).unwrap().count(),1);fs::remove_dir_all(root).unwrap();
+    #[test]
+    fn existing_portable_backup_is_authoritative_without_write_probe() {
+        let root =
+            std::env::temp_dir().join(format!("deskimpulse-storage-{}", bridge::token().unwrap()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.json");
+        fs::write(config::backup_path(&path), b"backup").unwrap();
+        assert_eq!(
+            choose_config(&root, || panic!("must not silently switch storage")).unwrap(),
+            path
+        );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
-    #[test]fn existing_local_data_is_not_abandoned_when_portable_becomes_writable(){
-        let root=std::env::temp_dir().join(format!("deskimpulse-local-{}",bridge::token().unwrap()));fs::create_dir_all(&root).unwrap();
-        let portable=root.join("portable");let local=root.join("local.json");fs::write(&local,b"local").unwrap();
-        assert_eq!(choose_config_with_local(&portable,local.clone()).unwrap(),local);assert!(!portable.exists());fs::remove_dir_all(root).unwrap();
+    #[test]
+    fn existing_local_data_is_not_abandoned_when_portable_becomes_writable() {
+        let root =
+            std::env::temp_dir().join(format!("deskimpulse-local-{}", bridge::token().unwrap()));
+        fs::create_dir_all(&root).unwrap();
+        let portable = root.join("portable");
+        let local = root.join("local.json");
+        fs::write(&local, b"local").unwrap();
+        assert_eq!(
+            choose_config_with_local(&portable, local.clone()).unwrap(),
+            local
+        );
+        assert!(!portable.exists());
+        fs::remove_dir_all(root).unwrap();
     }
-    #[test]fn export_cannot_overwrite_live_primary_backup_or_colliding_backup_name(){
-        let root=std::env::temp_dir().join(format!("deskimpulse-export-{}",bridge::token().unwrap()));
-        fs::create_dir_all(&root).unwrap();let path=root.join("settings.json");fs::write(&path,b"primary").unwrap();fs::write(config::backup_path(&path),b"backup").unwrap();
-        assert!(safe_export(&path,&path).is_err());
-        assert!(safe_export(&config::backup_path(&path),&path).is_err());
-        assert!(safe_export(&root.join("settings.txt"),&path).is_err());
-        assert!(safe_export(&root.join(".").join("SETTINGS.JSON"),&path).is_err());
-        assert!(safe_export(&root.join("external.json"),&path).is_ok());
-        assert_eq!(fs::read(&path).unwrap(),b"primary");assert_eq!(fs::read(config::backup_path(&path)).unwrap(),b"backup");fs::remove_dir_all(root).unwrap();
+    #[test]
+    fn export_cannot_overwrite_live_primary_backup_or_colliding_backup_name() {
+        let root =
+            std::env::temp_dir().join(format!("deskimpulse-export-{}", bridge::token().unwrap()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.json");
+        fs::write(&path, b"primary").unwrap();
+        fs::write(config::backup_path(&path), b"backup").unwrap();
+        assert!(safe_export(&path, &path).is_err());
+        assert!(safe_export(&config::backup_path(&path), &path).is_err());
+        assert!(safe_export(&root.join("settings.txt"), &path).is_err());
+        assert!(safe_export(&root.join(".").join("SETTINGS.JSON"), &path).is_err());
+        assert!(safe_export(&root.join("external.json"), &path).is_ok());
+        assert_eq!(fs::read(&path).unwrap(), b"primary");
+        assert_eq!(fs::read(config::backup_path(&path)).unwrap(), b"backup");
+        fs::remove_dir_all(root).unwrap();
     }
 }

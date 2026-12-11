@@ -254,8 +254,11 @@ fn action_from_endpoints(
     selected: Option<&TabId>,
     c: &Control<'_>,
 ) -> Result<(TabId, Endpoint)> {
-    if let Some(profile)=profile.filter(|_|selected.is_none()){
-        ensure!(es.iter().filter(|e|e.profile==profile).count()<=1,"Chrome profile identity is ambiguous");
+    if let Some(profile) = profile.filter(|_| selected.is_none()) {
+        ensure!(
+            es.iter().filter(|e| e.profile == profile).count() <= 1,
+            "Chrome profile identity is ambiguous"
+        );
     }
     let mut selected_endpoint = None;
     if selected.is_some() || matches!(mode, BrowserMode::FocusOnly | BrowserMode::FocusOrOpen) {
@@ -939,10 +942,23 @@ mod inventory_decision_tests {
         (endpoint, handle)
     }
     #[test]
-    fn explicit_duplicate_profile_is_rejected_before_network_mutation(){
-        let a=Endpoint::new(1111,"duplicate".into()).unwrap();let b=Endpoint::new(2222,"duplicate".into()).unwrap();
-        let cancel=std::sync::atomic::AtomicBool::new(false);let c=Control{cancelled:&cancel,deadline:Instant::now()+Duration::from_secs(2)};
-        let result=action_from_endpoints(&[a,b],"https://example.com/",Some("duplicate"),&BrowserMode::NewTab,&BrowserMode::NewTab,None,&c);
+    fn explicit_duplicate_profile_is_rejected_before_network_mutation() {
+        let a = Endpoint::new(1111, "duplicate".into()).unwrap();
+        let b = Endpoint::new(2222, "duplicate".into()).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let c = Control {
+            cancelled: &cancel,
+            deadline: Instant::now() + Duration::from_secs(2),
+        };
+        let result = action_from_endpoints(
+            &[a, b],
+            "https://example.com/",
+            Some("duplicate"),
+            &BrowserMode::NewTab,
+            &BrowserMode::NewTab,
+            None,
+            &c,
+        );
         assert!(matches!(result,Err(e) if e.to_string().contains("profile identity is ambiguous")));
     }
     #[test]
