@@ -1,0 +1,56 @@
+# Architecture and implementation contracts
+
+## Boundaries
+
+Rust workspace with portable domain core and target-specific adapters. Choose UI toolkit via a short ADR before implementation (Windows 10 support, actual responsive UI, accessibility, macOS compatibility, packaging footprint). No Electron. Proposed logical crates/modules: core, config, platform, platform-windows, app-ui, browser-bridge, integration-protocol; implementation may consolidate modules while retaining boundaries. OS-dependent code uses target cfg and capability checks. macOS/Ubuntu are unsupported for now, with explicit errors; do not build dummy native backends or add CI jobs.
+
+```text
+Hotkey | CLI | future voice | future external trigger
+                  |
+            Trigger dispatcher
+                  |
+           Invocation context
+                  |
+    Action engine / workflow executor
+       |          |        |       |
+     Apps     Windows   Browser  Clipboard
+       |          |        |       |
+          platform / provider contracts
+                  |
+        Windows backend (MVP)
+```
+
+## Contracts
+
+- TriggerSpec: stable ID, kind, hotkey or other trigger settings, enabled state, target action ID.
+- InvocationContext: timestamp, cursor physical coordinates, foreground window identity (handle + PID + process start), cursor/foreground display identity, DPI and work area, source. Snapshot immediately on trigger; UI must not change foreground first.
+- ActionSpec: versioned tagged typed action, stable ID, parameters validated against provider metadata; conditions and workflow edges.
+- ActionOutcome: success/partial/failed/unsupported/cancelled/timeout plus typed output handles, safe diagnostics. Do not equate dispatch with completed native action.
+- ProviderDescriptor: namespace, stable action IDs, version, parameter schema, capabilities, permissions. Registry supports built-in adapters first; future out-of-process extensions use versioned IPC, explicit trust, capability negotiation and validated inputs.
+- CommandIntent: typed action alias/ID and parameters, independent of voice recognition. Resolve ambiguity explicitly, confirm risky actions where appropriate. Voice/ASR providers later consume this contract; no mic or model in MVP.
+
+## Windows backend
+
+RegisterHotKey with no-repeat and atomic updates; no low-level input logging. EVENT_SYSTEM_FOREGROUND event hook for actual window recency; Z-order only as distinct fallback/rule. Enumerate top-level windows with stable live identity and filters; distinguish desktop visibility, own UI, shell, elevation and minimized state. Avoid unbounded polling. QueryDisplayConfig or appropriate system APIs for display identity; use per-monitor DPI-aware geometry, physical screen coordinates and work area. For display swaps capture both groups before moves; clamp and preserve relative position/state; undo only verified eligible windows.
+
+Launch and focus with native OS APIs; new-window correlation is bounded and based on pre/post snapshots plus event/process identity. A failed or ambiguous match must not manipulate unrelated windows. Normal process stays normal; explicit UAC for elevation; restricted authenticated helper only if required. No arbitrary privileged IPC or elevation bypass.
+
+## Browser bridge
+
+Default opening uses system URL handler. Advanced Chromium operations use a minimal companion extension and native messaging or an equivalently secure supported channel. Local, authenticated and validated communication; package/setup/remove host registration explicitly. Preserve exact URL query/fragment semantics, document canonicalization, avoid title heuristics; deterministic duplicates and optional profile targeting. Never expose a public debugging port. Handle disconnected bridge gracefully.
+
+## Clipboard snippets
+
+First-class ActionSpec CopySnippet references a stable snippet ID. Platform clipboard API writes Unicode text only on explicit action; preserve configured multiline text/whitespace, handle contention with bounded retry, never auto-paste, read historical clipboard, monitor changes, or log snippet contents. Local persistence and explicit export notice.
+
+## UI and persistence
+
+UI owns presentation only; worker tasks execute native calls, scans, browser waits, file writes and clipboard retries. Bounded async execution, cancellation, no locks held across UI callbacks. Theme system/light/dark, dark background #000, warm accent #D97742/#FFB272, contrast-safe neutral text. Shared reusable components, responsive spacing, locale JSON (English only), accessible keyboard handling. Config schema migrations and atomic replace, backup/recovery, local portable location with documented writable fallback. Single instance + tray lifecycle. Local-only diagnostics redact sensitive content.
+
+## Future extensions
+
+Document a release manifest shape (provider ID, version, protocol range, OS/arch artifact, checksum, declared capabilities) and safe installation/update/rollback boundaries. Do not auto-load arbitrary DLLs, implement marketplace/updater, or promise compatibility without validation. Example built-in/local adapter and mock non-keyboard trigger demonstrate extensibility.
+
+## Test and release
+
+Unit tests for pure rules, geometry, display mapping, identity, exact URL, clipboard payload, workflows and config. Windows integration/smoke tests as feasible, manual physical multi-monitor/UAC/browser checklist. Final GitHub-hosted Windows x64 only, no macOS/Linux CI, release portable ZIP and SHA256. A new platform requires native implementation and validation, not just another runner.
