@@ -443,7 +443,10 @@ impl Windows {
         self.commit_undo(displays, undo);
         Outcome::new(
             status,
-            format!("{} verified; {changed} changed; {fail} failed", verified.len()),
+            format!(
+                "{} verified; {changed} changed; {fail} failed",
+                verified.len()
+            ),
         )
         .with_output(Output::Windows(verified))
     }
@@ -592,7 +595,10 @@ impl Windows {
         self.commit_undo(displays, undo);
         Ok(Outcome::new(
             status,
-            format!("{} verified; {changed} changed; {failed} failed", verified.len()),
+            format!(
+                "{} verified; {changed} changed; {failed} failed",
+                verified.len()
+            ),
         )
         .with_output(Output::Layout(verified)))
     }
@@ -973,17 +979,14 @@ impl Windows {
                     }
                     let (complete, progress) = match &mut entry {
                         UndoEntry::Native(entry) => {
-                            let result = native_transition(
-                                &entry.applied,
-                                native_observation,
-                                |before| {
+                            let result =
+                                native_transition(&entry.applied, native_observation, |before| {
                                     let (placed, issued) =
                                         win::place_tracked(&before.id, entry.original.rect, c);
                                     let matched = placed.is_ok()
                                         && win::restore_state(&entry.original, c).is_ok();
                                     (matched, issued)
-                                },
-                            );
+                                });
                             if let Some((matched, actual)) = result {
                                 entry.observe_restore(matched, actual)
                             } else {
@@ -1032,7 +1035,9 @@ impl Windows {
                     self.undo = None;
                 }
                 Ok(Outcome::new(
-                    c.check().err().unwrap_or(layout_status(restored + changed, count)),
+                    c.check()
+                        .err()
+                        .unwrap_or(layout_status(restored + changed, count)),
                     format!("{restored} restored; {count} remaining"),
                 ))
             }
@@ -1402,7 +1407,9 @@ mod native_undo_tests {
         platform.commit_undo(vec![], vec![]);
         let batch = platform.undo.as_ref().unwrap();
         assert_eq!(batch.entries.len(), 1);
-        assert!(matches!(&batch.entries[0], UndoEntry::Native(entry) if entry.applied.rect.x == 20));
+        assert!(
+            matches!(&batch.entries[0], UndoEntry::Native(entry) if entry.applied.rect.x == 20)
+        );
     }
     #[test]
     fn state_only_change_is_recoverable() {
@@ -1417,9 +1424,7 @@ mod native_undo_tests {
     fn pre_mutation_failure_does_not_claim_external_change() {
         let before = window(0);
         let mut observations = [before.clone(), window(30)].into_iter();
-        assert!(
-            native_transition(&before, |_| observations.next(), |_| (false, false)).is_none()
-        );
+        assert!(native_transition(&before, |_| observations.next(), |_| (false, false)).is_none());
         assert_eq!(observations.next().unwrap().rect.x, 30);
     }
     #[test]
@@ -1436,19 +1441,15 @@ mod native_undo_tests {
             }),
         ]
         .into_iter();
-        assert!(native_transition(
-            &before,
-            |_| observations.next().flatten(),
-            |_| (true, true)
-        )
-        .is_none());
+        assert!(
+            native_transition(&before, |_| observations.next().flatten(), |_| (true, true))
+                .is_none()
+        );
         let mut observations = [Some(before.clone()), None].into_iter();
-        assert!(native_transition(
-            &before,
-            |_| observations.next().flatten(),
-            |_| (true, true)
-        )
-        .is_none());
+        assert!(
+            native_transition(&before, |_| observations.next().flatten(), |_| (true, true))
+                .is_none()
+        );
     }
     #[test]
     fn partial_native_restore_updates_retry_guard() {
