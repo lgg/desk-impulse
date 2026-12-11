@@ -2,82 +2,230 @@ let port = null;
 let profile = null;
 let session = null;
 let reconnect = null;
+let retryDelay = 1000;
+let retries = 0;
+let readyAt = 0;
+let connecting = false;
+let busy = false;
+const MAX_RETRIES = 5;
+
 async function identity() {
   const saved = await chrome.storage.local.get("profile");
   if (saved.profile) return saved.profile;
   const id = crypto.randomUUID();
-  await chrome.storage.local.set({profile:id});
+  await chrome.storage.local.set({profile: id});
   return id;
 }
-function asTab(t) { return {profile,session,window:t.windowId,tab:t.id,url:t.url || t.pendingUrl || ""}; }
-async function asResult(t) {
+function asTab(t) {
+  return {profile, session, window: t.windowId, tab: t.id, url: t.pendingUrl || t.url || ""};
+}
+function activeBounds(w) {
+  if (![w.left,w.top,w.width,w.height].every(Number.isFinite) || w.width <= 0 || w.height <= 0) {
+    throw Error("Browser window bounds unavailable");
+  }
+  return {x:w.left,y:w.top,w:w.width,h:w.height};
+}
+async function asResult(t, created_window = false) {
+  if (!t) throw Error("Browser tab not identifiable");
   const w = await chrome.windows.get(t.windowId);
-  return {...asTab(t), focused: !!w.focused, window_bounds: [w.left,w.top,w.width,w.height].every(Number.isFinite) ? {x:w.left,y:w.top,w:w.width,h:w.height}:null};
+  if (!t.active || !w.focused) throw Error("Browser did not activate requested tab and window");
+  return {...asTab(t), created_window, focused: !!w.focused, window_bounds: activeBounds(w)};
 }
-async function focusWindow(id) {
-  const w=await chrome.windows.get(id);
-  await chrome.windows.update(id,w.state==="minimized"?{state:"normal",focused:true}:{focused:true});
+function checkDeadline(m) {
+  if (m.expires_at_ms !== undefined &&
+      (!Number.isSafeInteger(m.expires_at_ms) || Date.now() >= m.expires_at_ms)) {
+    throw Error("Browser request expired");
+  }
 }
-function allowed(url) { const u = new URL(url); return ["http:","https:"].includes(u.protocol) && !u.username && !u.password; }
+function allowed(url) {
+  const u = new URL(url);
+  return ["http:","https:"].includes(u.protocol) && !u.username && !u.password;
+}
+async function focusWindow(id, m) {
+  const w = await chrome.windows.get(id);
+  checkDeadline(m);
+  await chrome.windows.update(id, w.state === "minimized" ? {state:"normal",focused:true} : {focused:true});
+}
+async function exactTab(m) {
+  if (m.session !== session) throw Error("Browser session changed");
+  const t = await chrome.tabs.get(m.tab);
+  if (t.windowId !== m.window || (t.pendingUrl || t.url) !== m.url) throw Error("Tab changed or closed");
+  return t;
+}
+function unique(items, error) {
+  if (items.length !== 1) throw Error(error);
+  return items[0];
+}
+function rect(b) {
+  if (!b || ![b.left,b.top,b.width,b.height].every(Number.isFinite) || b.width <= 0 || b.height <= 0) {
+    throw Error("Display geometry unavailable");
+  }
+  return {x:b.left,y:b.top,w:b.width,h:b.height};
+}
+function contains(r,x,y) {
+  return x >= r.x && x < r.x+r.w && y >= r.y && y < r.y+r.h;
+}
+function matchesDisplay(native, display) {
+  if (!native || native.primary !== display.isPrimary || !Number.isFinite(native.dpi) || native.dpi <= 0) return false;
+  const a=rect(display.bounds), w=rect(display.workArea), n=native.area, nw=native.work;
+  if (!n || !nw || ![n.x,n.y,n.w,n.h,nw.x,nw.y,nw.w,nw.h].every(Number.isFinite) || n.w<=0 || n.h<=0 || nw.w<=0 || nw.h<=0) return false;
+  const scale=native.dpi/96, close=(x,y)=>Math.abs(x-y)<=1;
+  return close(a.w,n.w/scale) && close(a.h,n.h/scale) &&
+    ((close(a.x,n.x) && close(a.y,n.y)) || (close(a.x,n.x/scale) && close(a.y,n.y/scale))) &&
+    close(w.x-a.x,(nw.x-n.x)/scale) && close(w.y-a.y,(nw.y-n.y)/scale) &&
+    close(w.w,nw.w/scale) && close(w.h,nw.h/scale);
+}
+function placementBounds(p, browserDisplays, current) {
+  if (!p || !Array.isArray(p.displays) || !Array.isArray(p.cursor) ||
+      p.cursor.length!==2 || !p.cursor.every(Number.isFinite)) throw Error("Invalid placement");
+  let native, display;
+  if (p.target !== null) {
+    native=unique(p.displays.filter(d=>d.id===p.target),"Target display is missing or ambiguous");
+    display=unique(browserDisplays.filter(d=>matchesDisplay(native,d)),"Display coordinate mapping is not unique");
+    unique(p.displays.filter(d=>matchesDisplay(d,display)),"Display coordinate mapping is not unique");
+  } else {
+    display=unique(browserDisplays.filter(d=>contains(rect(d.bounds),current.x+current.w/2,current.y+current.h/2)),"Current browser display is ambiguous");
+    native=unique(p.displays.filter(d=>matchesDisplay(d,display)),"Display coordinate mapping is not unique");
+  }
+  const area=rect(display.workArea), scale=native.dpi/96;
+  if (p.size!==null && (!Array.isArray(p.size) || p.size.length!==2 || !p.size.every(n=>Number.isFinite(n)&&n>0))) throw Error("Invalid window size");
+  const w=Math.min(area.w,Math.max(1,Math.round(p.size ? p.size[0]/scale : current.w)));
+  const h=Math.min(area.h,Math.max(1,Math.round(p.size ? p.size[1]/scale : current.h)));
+  const inWork=contains(native.work,p.cursor[0],p.cursor[1]);
+  const x=inWork ? area.x+(p.cursor[0]-native.work.x)/scale : area.x+area.w/2;
+  const y=inWork ? area.y+(p.cursor[1]-native.work.y)/scale : area.y+area.h/2;
+  const clamp=(v,lo,hi)=>Math.max(lo,Math.min(hi,Math.round(v)));
+  return {left:clamp(x-(p.center?w/2:0),area.x,area.x+area.w-w),top:clamp(y-(p.center?h/2:0),area.y,area.y+area.h-h),width:w,height:h};
+}
+async function place(m) {
+  const t=await exactTab(m);
+  const w=await chrome.windows.get(t.windowId);
+  if (!t.active || !w.focused || w.type && w.type!=="normal") throw Error("Browser window no longer active");
+  const displays=await chrome.system.display.getInfo();
+  const bounds=placementBounds(m.placement,displays,activeBounds(w));
+  checkDeadline(m);
+  const latest=await exactTab(m);
+  if (!latest.active) throw Error("Browser tab no longer active");
+  if (w.state!=="normal") {
+    checkDeadline(m);
+    await chrome.windows.update(m.window,{state:"normal"});
+  }
+  checkDeadline(m);
+  await chrome.windows.update(m.window,bounds);
+  const actual=await chrome.windows.get(m.window);
+  if (!Object.entries(bounds).every(([key,value])=>Number.isFinite(actual[key])&&Math.abs(actual[key]-value)<=1)) {
+    throw Error("Browser rejected requested bounds");
+  }
+  return asResult(await exactTab(m));
+}
 async function execute(m) {
+  checkDeadline(m);
   if (m.op === "ping") return true;
-  if (m.op === "list") return (await chrome.tabs.query({})).filter(t => t.id != null && typeof t.url === "string").map(asTab);
+  if (m.op === "list") return (await chrome.tabs.query({})).filter(t=>t.id!=null&&typeof (t.pendingUrl||t.url)==="string").map(asTab);
   if (!allowed(m.url)) throw Error("Only HTTP(S) URLs without credentials are allowed");
+  if (m.op === "place") return place(m);
   if (m.op === "focus") {
-    if (m.session !== session) throw Error("Browser session changed");
-    const t = await chrome.tabs.get(m.tab);
-    if (t.windowId !== m.window || t.url !== m.url) throw Error("Tab changed or closed");
+    const t=await exactTab(m);
+    checkDeadline(m);
     await chrome.tabs.update(t.id,{active:true});
-    await focusWindow(t.windowId);
-    return asResult(await chrome.tabs.get(t.id));
+    await focusWindow(t.windowId,m);
+    return asResult(await exactTab(m));
   }
   if (m.op === "new_window") {
+    checkDeadline(m);
     const w=await chrome.windows.create({url:m.url,focused:true});
     const tabs=await chrome.tabs.query({windowId:w.id,active:true});
-    if (tabs.length!==1) throw Error("New window tab not identifiable");
-    return asResult(tabs[0]);
+    return asResult(unique(tabs,"New window tab not identifiable"),true);
   }
+  if (m.op!=="new_tab"&&m.op!=="replace") throw Error("Unknown operation");
+  const windows=await chrome.windows.getAll({windowTypes:["normal"]});
   let w;
-  try { w=await chrome.windows.getLastFocused({windowTypes:["normal"]}); } catch {}
-  if (!w || w.id == null) {
-    if(m.op === "replace") throw Error("No active normal browser window");
+  if (windows.length) {
+    w=await chrome.windows.getLastFocused({windowTypes:["normal"]});
+    if (!w || !windows.some(candidate=>candidate.id===w.id)) throw Error("Last focused window changed");
+  }
+  if (!w) {
+    if (m.op==="replace") throw Error("No active normal browser window");
+    checkDeadline(m);
     w=await chrome.windows.create({url:m.url,focused:true});
-    const [t]=await chrome.tabs.query({windowId:w.id,active:true});
-    return asResult(t);
+    return asResult(unique(await chrome.tabs.query({windowId:w.id,active:true}),"New window tab not identifiable"),true);
   }
   let t;
-  if (m.op === "new_tab") t=await chrome.tabs.create({windowId:w.id,url:m.url,active:true});
-  else if (m.op === "replace") {
-    const [active]=await chrome.tabs.query({windowId:w.id,active:true});
-    if(!active) throw Error("No active tab");
+  if (m.op==="new_tab") {
+    checkDeadline(m);
+    t=await chrome.tabs.create({windowId:w.id,url:m.url,active:true});
+  } else {
+    const active=unique(await chrome.tabs.query({windowId:w.id,active:true}),"No unique active tab");
+    checkDeadline(m);
     t=await chrome.tabs.update(active.id,{url:m.url,active:true});
-  } else throw Error("Unknown operation");
-  await focusWindow(w.id);
-  return asResult(t);
+  }
+  await focusWindow(w.id,m);
+  return asResult(await chrome.tabs.get(t.id));
 }
-let retryDelay = 1000;
+function scheduleReconnect() {
+  clearTimeout(reconnect);
+  if (retries>=MAX_RETRIES) return;
+  retries++;
+  reconnect=setTimeout(connect,retryDelay);
+  retryDelay=Math.min(retryDelay*2,30000);
+}
+function reconnectNow() {
+  clearTimeout(reconnect);
+  retries=0;
+  retryDelay=1000;
+  void connect();
+}
+async function dispatch(m) {
+  if (busy) throw Error("Previous browser operation is still running");
+  busy=true;
+  try {return await execute(m);}
+  finally {busy=false;}
+}
+function disconnect(p) {
+  if (port!==p) return;
+  port=null;
+  if (readyAt && Date.now()-readyAt>=60000) {retryDelay=1000;retries=0;}
+  readyAt=0;
+  try {p.disconnect();}
+  catch (error) {console.warn("DeskImpulse native port cleanup failed",error.name);}
+  scheduleReconnect();
+}
 async function connect() {
-  if (port) return;
-  profile = await identity();
-  const stored = await chrome.storage.session.get('session');
-  session = stored.session || crypto.randomUUID();
-  await chrome.storage.session.set({session});
-  const p = chrome.runtime.connectNative("space.deskimpulse.bridge");
-  port=p;
-  p.onMessage.addListener(async m => {
-    if(m.op === "ready"){retryDelay=1000;return;}
-    if(typeof m.request !== "string")return;
-    try {const result=await execute(m);p.postMessage({request:m.request,ok:true,result});}
-    catch(e){try{p.postMessage({request:m.request,ok:false,error:String(e.message||"Browser operation failed").slice(0,200)});}catch{}}
-  });
-  p.onDisconnect.addListener(()=>{
-    void chrome.runtime.lastError;
-    if(port===p)port=null;
-    clearTimeout(reconnect);
-    reconnect=setTimeout(connect,retryDelay);retryDelay=Math.min(retryDelay*2,60000);
-  });
-  p.postMessage({op:"hello",profile});
+  if (port || connecting) return;
+  connecting=true;
+  try {
+    profile=await identity();
+    const stored=await chrome.storage.session.get("session");
+    session=stored.session||crypto.randomUUID();
+    await chrome.storage.session.set({session});
+    const p=chrome.runtime.connectNative("space.deskimpulse.bridge");
+    port=p;
+    p.onMessage.addListener(async m=>{
+      if (port!==p) return;
+      if (m.op==="ready") {readyAt=Date.now();return;}
+      if (typeof m.request!=="string") return;
+      let reply;
+      try {reply={request:m.request,ok:true,result:await dispatch(m)};}
+      catch (error) {reply={request:m.request,ok:false,error:String(error.message||"Browser operation failed").slice(0,200)};}
+      if (port!==p) return;
+      try {p.postMessage(reply);}
+      catch (error) {console.warn("DeskImpulse native reply failed",error.name);disconnect(p);}
+    });
+    p.onDisconnect.addListener(()=>{
+      void chrome.runtime.lastError;
+      disconnect(p);
+    });
+    p.postMessage({op:"hello",profile});
+  } catch (error) {
+    console.warn("DeskImpulse connection failed",error.name);
+    if (port) disconnect(port);else scheduleReconnect();
+  } finally {connecting=false;}
 }
-chrome.runtime.onStartup.addListener(connect);
-chrome.runtime.onInstalled.addListener(connect);
-connect();
+if (typeof module!=="undefined"&&module.exports) {
+  module.exports={execute,allowed,dispatch,placementBounds};
+} else {
+  chrome.runtime.onStartup.addListener(reconnectNow);
+  chrome.runtime.onInstalled.addListener(reconnectNow);
+  chrome.action.onClicked.addListener(reconnectNow);
+  void connect();
+}

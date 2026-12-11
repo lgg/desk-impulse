@@ -1,7 +1,10 @@
 use crate::geometry::Rect;
 use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
 
 pub const SCHEMA: u32 = 1;
 pub const PROTOCOL: u32 = 1;
@@ -103,7 +106,7 @@ pub struct TriggerSpec {
 pub struct Snippet {
     pub id: String,
     pub name: String,
-    pub text: String,
+    pub text: Arc<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Theme {
@@ -176,6 +179,8 @@ pub struct TabId {
     pub window_bounds: Option<Rect>,
     #[serde(default)]
     pub focused: bool,
+    #[serde(default)]
+    pub created_window: bool,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum WindowTarget {
@@ -286,11 +291,48 @@ pub enum Output {
     Windows(Vec<WindowId>),
     ExitCode(i32),
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiagnosticCode {
+    LaunchUnverified,
+    BrowserPlacementUnverified,
+    WindowFailed,
+    ClipboardFailed,
+    LaunchFailed,
+    BrowserFailed,
+    CommandFailed,
+    LayoutFailed,
+    WorkflowFailed,
+}
+impl DiagnosticCode {
+    fn public_message(self) -> &'static str {
+        match self {
+            Self::LaunchUnverified => "Process started; window identity could not be established",
+            Self::BrowserPlacementUnverified => {
+                "Browser action completed; placement could not be verified"
+            }
+            Self::WindowFailed => {
+                "Window operation failed; check the selected window and permissions"
+            }
+            Self::ClipboardFailed => "Clipboard operation failed; check availability",
+            Self::LaunchFailed => {
+                "Application launch or focus failed; check executable and permissions"
+            }
+            Self::BrowserFailed => {
+                "Browser action failed; check extension, profile and permissions"
+            }
+            Self::CommandFailed => "Command failed; check executable and permissions",
+            Self::LayoutFailed => "Layout operation failed or was incomplete",
+            Self::WorkflowFailed => "Workflow did not complete successfully",
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Outcome {
     pub status: Status,
     pub message: String,
     pub output: Option<Output>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<DiagnosticCode>,
 }
 impl Outcome {
     pub fn new(status: Status, message: impl Into<String>) -> Self {
@@ -298,10 +340,40 @@ impl Outcome {
             status,
             message: message.into(),
             output: None,
+            diagnostic: None,
         }
     }
     pub fn success(message: impl Into<String>) -> Self {
         Self::new(Status::Success, message)
+    }
+    pub fn with_diagnostic(mut self, code: DiagnosticCode) -> Self {
+        self.diagnostic = Some(code);
+        self
+    }
+    pub fn redacted(&self) -> Self {
+        let message = match self.status {
+            Status::Cancelled => "Action cancelled; side effects may have occurred".into(),
+            Status::Timeout => "Action timed out; side effects may have occurred".into(),
+            Status::Unsupported => "Action unsupported".into(),
+            Status::Success => "Action completed".into(),
+            Status::Partial | Status::Failed => match (&self.output, self.diagnostic) {
+                (Some(Output::ExitCode(code)), _) => format!("Process exit code: {code}"),
+                (_, Some(code)) => code.public_message().into(),
+                _ => {
+                    if self.status == Status::Partial {
+                        "Action partially completed".into()
+                    } else {
+                        "Action failed".into()
+                    }
+                }
+            },
+        };
+        Self {
+            status: self.status.clone(),
+            message,
+            output: None,
+            diagnostic: self.diagnostic,
+        }
     }
     pub fn with_output(mut self, output: Output) -> Self {
         self.output = Some(output);
@@ -372,6 +444,45 @@ pub fn valid_web_url(s: &str) -> bool {
             && u.password().is_none()
     })
 }
+fn validate_display_target(target: &DisplayTarget) -> Result<()> {
+    if let DisplayTarget::Named(id) = target {
+        ensure!(
+            !id.is_empty() && !id.starts_with("session:"),
+            "Stable named display required"
+        );
+    }
+    Ok(())
+}
+fn validate_placement(p: &Placement) -> Result<()> {
+    validate_display_target(&p.display)?;
+    if let Some([w, h]) = p.size {
+        ensure!(
+            (100..=7680).contains(&w) && (100..=4320).contains(&h),
+            "Invalid placement dimensions"
+        );
+    }
+    Ok(())
+}
+fn validate_window_target(target: &WindowTarget, settings: &Settings) -> Result<()> {
+    match target {
+        WindowTarget::Exact(id) => ensure!(
+            id.handle != 0 && id.pid != 0 && id.started != 0 && id.generation != 0,
+            "Select a live window"
+        ),
+        WindowTarget::Durable {
+            executable, title, ..
+        } => ensure!(
+            !executable.trim().is_empty() && !title.is_empty(),
+            "Select a durable window"
+        ),
+        WindowTarget::Output(id) => ensure!(
+            settings.actions.iter().any(|a| &a.id == id),
+            "Unknown workflow output"
+        ),
+        _ => {}
+    }
+    Ok(())
+}
 impl Settings {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.schema == SCHEMA, "Unsupported settings schema");
@@ -397,7 +508,7 @@ impl Settings {
         let mut keys = HashSet::new();
         for t in &self.triggers {
             ensure!(
-                !t.id.is_empty() && ids.insert(&t.id),
+                !t.id.is_empty() && t.id.len() <= 128 && ids.insert(&t.id),
                 "Duplicate trigger ID"
             );
             ensure!(
@@ -411,6 +522,14 @@ impl Settings {
                 }
             }
         }
+        ensure!(
+            self.snippets
+                .iter()
+                .map(|s| s.text.len() as u64)
+                .sum::<u64>()
+                <= crate::config::MAX_CONFIG,
+            "Total snippet size exceeds settings limit"
+        );
         for s in &self.snippets {
             ensure!(
                 !s.text.contains('\0') && s.text.len() <= 4 * 1024 * 1024,
@@ -420,12 +539,26 @@ impl Settings {
         let mut names = HashSet::new();
         for (id, name) in &self.display_names {
             ensure!(
-                !id.is_empty() && !name.trim().is_empty() && names.insert(name.to_lowercase()),
+                !id.is_empty()
+                    && !id.starts_with("session:")
+                    && !name.trim().is_empty()
+                    && names.insert(name.trim().to_lowercase()),
                 "Duplicate or empty display name"
             );
         }
         for a in &self.actions {
             match &a.action {
+                Action::Launch { placement, .. }
+                | Action::Focus { placement, .. }
+                | Action::Browser { placement, .. } => {
+                    if let Some(p) = placement {
+                        validate_placement(p)?;
+                    }
+                }
+                _ => {}
+            }
+            match &a.action {
+                Action::Focus { window, .. } => validate_window_target(window, self)?,
                 Action::CopySnippet { snippet } => ensure!(
                     self.snippets.iter().any(|s| &s.id == snippet),
                     "Missing snippet"
@@ -465,6 +598,17 @@ impl Settings {
                         ),
                         "Invalid fallback"
                     );
+                    if let Some(tab) = selected {
+                        ensure!(
+                            tab.tab >= 0
+                                && tab.window >= 0
+                                && !tab.profile.is_empty()
+                                && !tab.session.is_empty()
+                                && exact_url(&tab.url, url)
+                                && profile.as_ref().is_none_or(|p| p == &tab.profile),
+                            "Pinned tab identity or URL mismatch"
+                        );
+                    }
                     if *system {
                         ensure!(
                             *mode == BrowserMode::NewTab
@@ -497,6 +641,13 @@ impl Settings {
                             && (0..=200).contains(padding),
                         "Invalid layout limits"
                     );
+                    if let Action::Arrange { display, .. } = &a.action {
+                        validate_display_target(display)?;
+                        ensure!(
+                            *display != DisplayTarget::Existing,
+                            "Layout cannot use an unspecified existing window"
+                        );
+                    }
                     let n = match layout {
                         Layout::Columns(n) | Layout::Rows(n) => *n,
                         Layout::Grid { columns, rows } => columns.saturating_mul(*rows),
@@ -505,11 +656,21 @@ impl Settings {
                     ensure!((1..=64).contains(&n), "Invalid layout dimensions");
                 }
                 Action::Swap { first, second, .. } => ensure!(
-                    !first.is_empty() && !second.is_empty() && first != second,
+                    !first.is_empty()
+                        && !second.is_empty()
+                        && !first.starts_with("session:")
+                        && !second.starts_with("session:")
+                        && first != second,
                     "Select two distinct displays"
                 ),
-                Action::Transfer { display, .. } => {
-                    ensure!(!display.is_empty(), "Target display required")
+                Action::Transfer {
+                    display, window, ..
+                } => {
+                    ensure!(
+                        !display.is_empty() && !display.starts_with("session:"),
+                        "Stable target display required"
+                    );
+                    validate_window_target(window, self)?;
                 }
                 Action::Workflow { steps } => {
                     ensure!(
@@ -517,6 +678,16 @@ impl Settings {
                         "Workflow requires 1–64 steps"
                     );
                     for step in steps {
+                        match &step.condition {
+                            Condition::WindowExists(w) => validate_window_target(w, self)?,
+                            Condition::DisplayExists(d) => {
+                                ensure!(!d.is_empty(), "Condition display required")
+                            }
+                            Condition::UrlExists(url) => {
+                                ensure!(valid_web_url(url), "Condition URL invalid")
+                            }
+                            _ => {}
+                        }
                         ensure!(
                             (1..=300_000).contains(&step.timeout_ms),
                             "Invalid step timeout"
@@ -558,7 +729,7 @@ mod tests {
         s.snippets.push(Snippet {
             id: "s".into(),
             name: "test".into(),
-            text: "  привет\r\n🦀\n ".into(),
+            text: Arc::new("  привет\r\n🦀\n ".into()),
         });
         let t: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(s.snippets[0].text, t.snippets[0].text);
@@ -648,5 +819,117 @@ mod rebind_tests {
         assert_eq!(s.display_names.get("new").unwrap(), "Office");
         assert!(matches!(&s.actions[0].action,Action::Transfer{display,..}if display=="new"));
         assert!(s.validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod audit_validation {
+    use super::*;
+    #[test]
+    fn rejects_incomplete_window_and_placement() {
+        let mut s = Settings::default();
+        s.actions.push(ActionSpec {
+            id: "a".into(),
+            name: "A".into(),
+            action: Action::Focus {
+                window: WindowTarget::Exact(WindowId::default()),
+                toggle: false,
+                placement: None,
+            },
+        });
+        assert!(s.validate().is_err());
+        s.actions[0].action = Action::Focus {
+            window: WindowTarget::Foreground,
+            toggle: false,
+            placement: Some(Placement {
+                display: DisplayTarget::Cursor,
+                move_existing: true,
+                size: Some([-1, 300]),
+                center: true,
+            }),
+        };
+        assert!(s.validate().is_err());
+    }
+    #[test]
+    fn rejects_missing_workflow_window_target() {
+        let mut s = Settings::default();
+        s.actions.push(ActionSpec {
+            id: "a".into(),
+            name: "A".into(),
+            action: Action::Focus {
+                window: WindowTarget::Output("missing".into()),
+                toggle: false,
+                placement: None,
+            },
+        });
+        assert!(s.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    #[test]
+    fn cloned_settings_share_large_snippet_until_edited() {
+        let mut settings = Settings::default();
+        settings.snippets.push(Snippet {
+            id: "big".into(),
+            name: "big".into(),
+            text: Arc::new("🦀".repeat(1024 * 1024)),
+        });
+        let mut draft = settings.clone();
+        assert!(Arc::ptr_eq(
+            &settings.snippets[0].text,
+            &draft.snippets[0].text
+        ));
+        assert_eq!(settings, draft);
+        Arc::make_mut(&mut draft.snippets[0].text).replace_range(..4, "test");
+        assert_ne!(settings, draft);
+        assert!(settings.snippets[0].text.starts_with("🦀"));
+        let json = serde_json::to_value(&settings).unwrap();
+        assert!(json["snippets"][0]["text"].is_string());
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+    #[test]
+    fn arbitrary_messages_and_outputs_never_enter_public_diagnostics() {
+        for status in [
+            Status::Success,
+            Status::Partial,
+            Status::Failed,
+            Status::Unsupported,
+            Status::Cancelled,
+            Status::Timeout,
+        ] {
+            let out = Outcome::new(
+                status.clone(),
+                "Window closed: C:\\secret\\private.txt https://private.test/token",
+            )
+            .with_output(Output::Tab(TabId {
+                profile: "secret".into(),
+                session: "private".into(),
+                tab: 1,
+                window: 1,
+                url: "https://private.test/token".into(),
+                window_bounds: None,
+                focused: true,
+                created_window: false,
+            }));
+            let clean = out.redacted();
+            assert_eq!(clean.status, status);
+            assert!(clean.output.is_none());
+            assert!(!clean.message.contains("private"));
+            assert!(!clean.message.contains("secret"));
+        }
+        let out = Outcome::new(Status::Partial, "sensitive error")
+            .with_diagnostic(DiagnosticCode::LaunchUnverified)
+            .redacted();
+        assert_eq!(
+            out.message,
+            DiagnosticCode::LaunchUnverified.public_message()
+        );
     }
 }

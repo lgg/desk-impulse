@@ -6,7 +6,7 @@
   <p><a href="ROADMAP.md">Roadmap</a> · <a href="docs/SCOPE.md">MVP scope</a> · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="https://github.com/lgg/desk-impulse/issues/18">Development tracker</a></p>
   <table>
     <tr><th>Windows 10 / 11</th><th>macOS</th><th>Ubuntu</th></tr>
-    <tr><td>x64 Portable · v0.1.0 target</td><td>Planned</td><td>Planned</td></tr>
+    <tr><td>x64 Portable · v0.1.1</td><td>Planned</td><td>Planned</td></tr>
   </table>
 </div>
 
@@ -16,7 +16,7 @@
 
 DeskImpulse is a standalone local desktop automation utility designed to turn a single global shortcut into a complete action, without opening a launcher. The first release is focused on Windows; the portable Rust core and UI are separated from the native adapter.
 
-## v0.1.0 scope
+## MVP scope
 
 | Area | Target behavior |
 | --- | --- |
@@ -34,7 +34,7 @@ See the [user guide](docs/USER-GUIDE.md), [complete scope](docs/SCOPE.md), [road
 
 ## Download
 
-[GitHub Releases](https://github.com/lgg/desk-impulse/releases) is the authoritative source for the Windows x64 portable ZIP and SHA256. If no v0.1.0 assets are listed, the release is pending. Extract the entire archive and run DeskImpulse.exe. No installer or Flow Launcher dependency.
+[GitHub Releases](https://github.com/lgg/desk-impulse/releases) is the authoritative source for the Windows x64 portable ZIP and SHA256. Choose the latest published version; review its QA evidence and release notes. Extract the entire archive and run DeskImpulse.exe. No installer or Flow Launcher dependency.
 
 ## Development
 

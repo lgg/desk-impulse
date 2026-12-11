@@ -11,7 +11,10 @@ pub struct Rect {
 }
 impl Rect {
     pub fn valid(self) -> bool {
-        self.w > 0 && self.h > 0
+        self.w > 0
+            && self.h > 0
+            && self.x.checked_add(self.w).is_some()
+            && self.y.checked_add(self.h).is_some()
     }
     pub fn contains(self, p: [i32; 2]) -> bool {
         p[0] >= self.x
@@ -87,18 +90,22 @@ pub fn cells(area: Rect, layout: &Layout, n: usize, gap: i32, padding: i32) -> R
         "Insufficient grid cells"
     );
     let (c, r) = (cols as i32, rows as i32);
-    let w = area.w - 2 * padding - (c - 1) * gap;
-    let h = area.h - 2 * padding - (r - 1) * gap;
-    ensure!(w >= c && h >= r, "Layout cannot fit work area");
+    let w = i64::from(area.w) - 2 * i64::from(padding) - i64::from(c - 1) * i64::from(gap);
+    let h = i64::from(area.h) - 2 * i64::from(padding) - i64::from(r - 1) * i64::from(gap);
+    ensure!(
+        w >= i64::from(c) && h >= i64::from(r),
+        "Layout cannot fit work area"
+    );
+    let split = |i: i32, size: i64, count: i32| (i64::from(i) * size / i64::from(count)) as i32;
     Ok((0..n)
         .map(|i| {
             let x = (i % cols) as i32;
             let y = (i / cols) as i32;
             Rect {
-                x: area.x + padding + x * gap + x * w / c,
-                y: area.y + padding + y * gap + y * h / r,
-                w: (x + 1) * w / c - x * w / c,
-                h: (y + 1) * h / r - y * h / r,
+                x: area.x + padding + x * gap + split(x, w, c),
+                y: area.y + padding + y * gap + split(y, h, r),
+                w: split(x + 1, w, c) - split(x, w, c),
+                h: split(y + 1, h, r) - split(y, h, r),
             }
         })
         .collect())
@@ -171,5 +178,79 @@ mod tests {
             h: 1200,
         };
         assert_eq!(transfer(a, a, b), b);
+    }
+}
+
+#[cfg(test)]
+mod audit_geometry {
+    use super::*;
+    #[test]
+    fn layout_cells_never_overlap() {
+        let area = Rect {
+            x: -1920,
+            y: -1080,
+            w: 1920,
+            h: 1080,
+        };
+        for n in 1..=64 {
+            let cells = cells(area, &Layout::Auto, n, 7, 9).unwrap();
+            for (i, a) in cells.iter().enumerate() {
+                assert!(area.contains([a.x, a.y]));
+                assert!(area.contains([a.x + a.w - 1, a.y + a.h - 1]));
+                for b in &cells[i + 1..] {
+                    assert!(
+                        a.x + a.w <= b.x
+                            || b.x + b.w <= a.x
+                            || a.y + a.h <= b.y
+                            || b.y + b.h <= a.y
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn invalid_and_extreme_geometry() {
+        assert!(cells(
+            Rect {
+                x: i32::MAX,
+                y: 0,
+                w: 100,
+                h: 100
+            },
+            &Layout::Auto,
+            1,
+            0,
+            0
+        )
+        .is_err());
+        assert!(cells(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 10,
+                h: 10
+            },
+            &Layout::Grid {
+                columns: 2,
+                rows: 2
+            },
+            4,
+            10,
+            10
+        )
+        .is_err());
+        assert!(cells(
+            Rect {
+                x: 0,
+                y: 0,
+                w: i32::MAX,
+                h: i32::MAX
+            },
+            &Layout::Auto,
+            64,
+            0,
+            0
+        )
+        .is_ok());
     }
 }

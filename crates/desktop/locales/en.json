@@ -172,5 +172,12 @@
   "Remove actions referencing this snippet first": "Remove actions referencing this snippet first",
   "Display identity is ambiguous; naming is disabled until a stable device ID is available.": "Display identity is ambiguous; naming is disabled until a stable device ID is available.",
   "Rebind display and dependent actions": "Rebind display and dependent actions",
-  "Display rebound; save changes to apply": "Display rebound; save changes to apply"
+  "Display rebound; save changes to apply": "Display rebound; save changes to apply",
+  "A settings transaction is already running": "A settings transaction is already running",
+  "Saving settings; quit again to exit without waiting": "Saving settings; quit again to exit without waiting",
+  "Saved; newer edits are still unsaved": "Saved; newer edits are still unsaved",
+  "Previous text page": "Previous text page",
+  "Next text page": "Next text page",
+  "bytes": "bytes",
+  "Snippet exceeds 4 MiB or contains NUL; edit not applied": "Snippet exceeds 4 MiB or contains NUL; edit not applied"
 }

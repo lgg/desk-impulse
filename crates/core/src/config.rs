@@ -6,13 +6,21 @@ use std::{
     path::{Path, PathBuf},
 };
 pub const MAX_CONFIG: u64 = 32 * 1024 * 1024;
-pub fn read(path: &Path) -> Result<Settings> {
+fn read_bytes(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
     ensure!(
-        fs::metadata(path)?.len() <= MAX_CONFIG,
-        "Settings file too large"
+        metadata.is_file() && metadata.len() <= MAX_CONFIG,
+        "Settings must be a regular file no larger than 32 MiB"
     );
-    let bytes = fs::read(path)?;
-    decode(&bytes)
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= MAX_CONFIG, "Settings file too large");
+    Ok(bytes)
+}
+pub fn read(path: &Path) -> Result<Settings> {
+    decode(&read_bytes(path)?)
 }
 pub fn backup_path(path: &Path) -> PathBuf {
     path.with_extension("json.bak")
@@ -30,26 +38,78 @@ pub fn load(path: &Path) -> Result<(Settings, bool)> {
 }
 pub fn save(path: &Path, s: &Settings, replace: impl Fn(&Path, &Path) -> Result<()>) -> Result<()> {
     s.validate()?;
-    let bytes = serde_json::to_vec_pretty(s)?;
-    ensure!(bytes.len() as u64 <= MAX_CONFIG, "Settings too large");
+
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    let mut file = fs::File::create(&tmp)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let tmp = path.with_extension(format!("json.{}.{nonce}.tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(tmp.clone());
+    let written = write_bounded_json(
+        std::io::BufWriter::with_capacity(64 * 1024, &mut file),
+        s,
+        MAX_CONFIG,
+    )
+    .and_then(|_| {
+        file.sync_all()?;
+        Ok(())
+    });
     drop(file);
-    if read(path).is_ok() {
+    written?;
+    if let Some(previous) = read_bytes(path).ok().filter(|bytes| decode(bytes).is_ok()) {
         let b = backup_path(path);
-        let bt = path.with_extension("bak.tmp");
-        fs::copy(path, &bt)?;
-        fs::File::open(&bt)?.sync_all()?;
+        let bt = path.with_extension(format!("bak.{}.{nonce}.tmp", std::process::id()));
+        let _backup_cleanup = Cleanup(bt.clone());
+        let mut backup = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&bt)?;
+        let written = backup.write_all(&previous).and_then(|_| backup.sync_all());
+        drop(backup);
+        written?;
         replace(&bt, &b)?;
     }
     replace(&tmp, path)
 }
 
+fn write_bounded_json(writer: impl Write, s: &Settings, limit: u64) -> Result<()> {
+    struct Bounded<W> {
+        inner: W,
+        remaining: u64,
+    }
+    impl<W: Write> Write for Bounded<W> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if buf.len() as u64 > self.remaining {
+                return Err(std::io::Error::other("Settings too large"));
+            }
+            let n = self.inner.write(buf)?;
+            self.remaining -= n as u64;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+    let mut bounded = Bounded {
+        inner: writer,
+        remaining: limit,
+    };
+    serde_json::to_writer_pretty(&mut bounded, s)?;
+    bounded.flush()?;
+    Ok(())
+}
 pub fn decode(bytes: &[u8]) -> Result<Settings> {
     ensure!(bytes.len() as u64 <= MAX_CONFIG, "Settings file too large");
     let mut value: serde_json::Value =
@@ -63,7 +123,10 @@ pub fn decode(bytes: &[u8]) -> Result<Settings> {
             .as_object_mut()
             .ok_or_else(|| anyhow::anyhow!("Expected settings object"))?;
         let defaults = serde_json::to_value(Settings::default())?;
-        for (k, v) in defaults.as_object().unwrap() {
+        for (k, v) in defaults
+            .as_object()
+            .context("Default settings must be an object")?
+        {
             if k != "schema" {
                 obj.entry(k.clone()).or_insert_with(|| v.clone());
             }
@@ -86,5 +149,55 @@ mod tests {
     fn migrate_and_reject_future() {
         assert_eq!(decode(br#"{"schema":0}"#).unwrap().schema, crate::SCHEMA);
         assert!(decode(br#"{"schema":999}"#).is_err());
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    #[test]
+    fn backup_survives_corruption_and_failed_replace() {
+        let root = std::env::temp_dir().join(format!(
+            "deskimpulse-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.json");
+        let a = Settings::default();
+        let mut b = a.clone();
+        b.theme = crate::Theme::Dark;
+        let replace = |from: &Path, to: &Path| {
+            if to.exists() {
+                fs::remove_file(to)?;
+            }
+            fs::rename(from, to)?;
+            Ok(())
+        };
+        save(&path, &a, replace).unwrap();
+        save(&path, &b, replace).unwrap();
+        assert_eq!(load(&path).unwrap().0, b);
+        assert!(save(&path, &a, |_, _| anyhow::bail!("injected write failure")).is_err());
+        assert_eq!(load(&path).unwrap().0, b);
+        fs::write(&path, b"broken").unwrap();
+        assert_eq!(load(&path).unwrap(), (a, true));
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+    #[test]
+    fn bounded_serializer_stops_before_exceeding_limit() {
+        let mut bytes = Vec::new();
+        assert!(write_bounded_json(&mut bytes, &Settings::default(), 32).is_err());
+        assert!(bytes.len() <= 32);
+        let mut full = Vec::new();
+        write_bounded_json(&mut full, &Settings::default(), MAX_CONFIG).unwrap();
+        assert_eq!(decode(&full).unwrap(), Settings::default());
     }
 }

@@ -137,13 +137,87 @@ fn text_field(ui: &mut Ui, label: &str, value: &mut String) {
     ui.label(t(label));
     ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY));
 }
-fn multiline(ui: &mut Ui, label: &str, value: &mut String, rows: usize) {
-    ui.label(t(label));
-    ui.add(
-        egui::TextEdit::multiline(value)
-            .desired_rows(rows)
-            .desired_width(f32::INFINITY),
-    );
+const SNIPPET_PAGE_BYTES: usize = 16 * 1024;
+fn floor_boundary(text: &str, index: usize) -> usize {
+    let mut i = index.min(text.len());
+    while !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+fn snippet_range(text: &str, offset: usize) -> std::ops::Range<usize> {
+    let start = floor_boundary(text, offset);
+    let end = floor_boundary(text, start.saturating_add(SNIPPET_PAGE_BYTES));
+    start..end
+}
+fn previous_page(text: &str, offset: usize) -> usize {
+    let mut start = 0;
+    while start < offset {
+        let next = snippet_range(text, start).end;
+        if next >= offset || next <= start {
+            return start;
+        }
+        start = next;
+    }
+    0
+}
+fn snippet_editor(ui: &mut Ui, id: &str, text: &mut Arc<String>, offset: &mut usize) -> bool {
+    if *offset >= text.len() && *offset != 0 {
+        *offset = floor_boundary(text, text.len().saturating_sub(SNIPPET_PAGE_BYTES));
+    }
+    let range = snippet_range(text, *offset);
+    *offset = range.start;
+    let mut page = text[range.clone()].to_owned();
+    let mut navigation = 0i8;
+    ui.label(t("Exact text"));
+    if text.len() > SNIPPET_PAGE_BYTES || *offset > 0 {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(range.start > 0, egui::Button::new(t("Previous text page")))
+                .clicked()
+            {
+                navigation = -1;
+            }
+            ui.label(format!(
+                "{}–{} / {} {}",
+                range.start,
+                range.end,
+                text.len(),
+                t("bytes")
+            ));
+            if ui
+                .add_enabled(
+                    range.end < text.len(),
+                    egui::Button::new(t("Next text page")),
+                )
+                .clicked()
+            {
+                navigation = 1;
+            }
+        });
+    }
+    let changed = ui
+        .push_id((id, range.start), |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut page)
+                    .desired_rows(10)
+                    .desired_width(f32::INFINITY),
+            )
+        })
+        .inner
+        .changed();
+    if changed && page != text[range.clone()] {
+        if page.contains('\0') || text.len() - range.len() + page.len() > 4 * 1024 * 1024 {
+            return false;
+        }
+        Arc::make_mut(text).replace_range(range.clone(), &page);
+    }
+    *offset = match navigation {
+        -1 => previous_page(text, range.start),
+        1 => snippet_range(text, range.start).end,
+        _ => range.start,
+    };
+    true
 }
 fn combo<T: Clone + PartialEq>(
     ui: &mut Ui,
@@ -190,7 +264,10 @@ fn display_picker(ui: &mut Ui, id: &str, value: &mut String, s: &Settings, displ
         .selected_text(display_name(value, s, displays))
         .width(ui.available_width().min(420.0))
         .show_ui(ui, |ui| {
-            for d in displays {
+            for d in displays.iter().filter(|d| {
+                !d.id.starts_with("session:")
+                    && displays.iter().filter(|x| x.id == d.id).count() == 1
+            }) {
                 ui.selectable_value(value, d.id.clone(), display_name(&d.id, s, displays));
             }
             for (id, name) in &s.display_names {
@@ -235,7 +312,7 @@ fn target_display(
 fn placement(ui: &mut Ui, p: &mut Option<Placement>, s: &Settings, ds: &[Display]) {
     let mut enabled = p.is_some();
     if ui.checkbox(&mut enabled, t("Smart placement")).changed() {
-        *p = enabled.then(|| Placement {
+        *p = enabled.then_some(Placement {
             display: DisplayTarget::Cursor,
             move_existing: false,
             size: None,
@@ -456,16 +533,25 @@ fn preview(ui: &mut Ui, layout: &Layout, count: usize, gap: i32, padding: i32) {
         }
     }
 }
+struct EditorInventory<'a> {
+    windows: &'a [Window],
+    displays: &'a [Display],
+    tabs: &'a [TabId],
+    icons: &'a std::collections::BTreeMap<String, egui::TextureHandle>,
+}
 fn edit_action(
     ui: &mut Ui,
     a: &mut Action,
     s: &Settings,
-    windows: &[Window],
-    ds: &[Display],
-    tabs: &[TabId],
+    inventory: EditorInventory<'_>,
     query: &mut String,
-    icons: &std::collections::BTreeMap<String, egui::TextureHandle>,
 ) {
+    let EditorInventory {
+        windows,
+        displays: ds,
+        tabs,
+        icons,
+    } = inventory;
     match a {
         Action::Launch {
             executable,
@@ -862,10 +948,12 @@ fn edit_action(
 struct Desktop {
     client: Client,
     draft: Settings,
-    saved: Settings,
+    saved: Arc<Settings>,
+    pending: Option<Arc<Settings>>,
     page: usize,
     action: Option<String>,
     snippet: Option<String>,
+    snippet_page: usize,
     filter: String,
     picker_filter: String,
     windows: Vec<Window>,
@@ -883,8 +971,11 @@ struct Desktop {
     extension_id: String,
     paused: bool,
     theme: Option<bool>,
+    system_dark: bool,
     quit: bool,
+    quit_pending: bool,
     shown: bool,
+    inventory_requested: bool,
     _tray: TrayIcon,
     open: MenuItem,
     pause: MenuItem,
@@ -895,31 +986,26 @@ struct Desktop {
 }
 impl Desktop {
     fn new(
-        mut client: Client,
+        client: Client,
         ctx: &egui::Context,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let from_worker = std::mem::replace(&mut client.events, rx);
         let wake = ctx.clone();
-        std::thread::spawn(move || {
-            while let Ok(ev) = from_worker.recv() {
-                if tx.send(ev).is_err() {
-                    break;
-                }
-                wake.request_repaint();
-            }
-        });
-        let (menu_tx, menu_events) = std::sync::mpsc::channel();
+        client.events.set_waker(move || wake.request_repaint());
+        let (menu_tx, menu_events) = std::sync::mpsc::sync_channel(16);
         let wake = ctx.clone();
         MenuEvent::set_event_handler(Some(move |event| {
-            let _ = menu_tx.send(event);
-            wake.request_repaint();
+            if menu_tx.try_send(event).is_ok() {
+                wake.request_repaint();
+            }
         }));
-        let (tray_tx, tray_events) = std::sync::mpsc::channel();
+        let (tray_tx, tray_events) = std::sync::mpsc::sync_channel(4);
         let wake = ctx.clone();
         tray_icon::TrayIconEvent::set_event_handler(Some(move |event| {
-            let _ = tray_tx.send(event);
-            wake.request_repaint();
+            if matches!(&event, tray_icon::TrayIconEvent::DoubleClick { .. })
+                && tray_tx.try_send(event).is_ok()
+            {
+                wake.request_repaint();
+            }
         }));
         let brand = ctx.load_texture(
             "brand",
@@ -937,17 +1023,22 @@ impl Desktop {
             .with_tooltip("DeskImpulse")
             .with_icon(icon)
             .build()?;
-        let draft = client.initial.clone();
+        let client_system_dark = client.system_dark;
+        let draft = (*client.initial).clone();
         let paused = client.paused;
         let shown = client.visible.load(Ordering::Acquire);
-        let _ = client.submit(Job::Scan);
+        if shown {
+            let _ = client.submit(Job::Scan);
+        }
         Ok(Self {
-            saved: draft.clone(),
+            saved: client.initial.clone(),
+            pending: None,
             draft,
             client,
             page: 0,
             action: None,
             snippet: None,
+            snippet_page: 0,
             filter: String::new(),
             picker_filter: String::new(),
             windows: vec![],
@@ -965,8 +1056,11 @@ impl Desktop {
             extension_id: String::new(),
             paused,
             theme: None,
+            system_dark: client_system_dark,
             quit: false,
+            quit_pending: false,
             shown,
+            inventory_requested: shown,
             _tray: tray,
             open,
             pause,
@@ -977,20 +1071,32 @@ impl Desktop {
         })
     }
     fn submit(&mut self, job: Job) {
+        let pending = match &job {
+            Job::Apply(s) => Some(s.clone()),
+            Job::Import(_) => Some(Arc::new(self.draft.clone())),
+            _ => None,
+        };
+        if pending.is_some() && self.pending.is_some() {
+            self.status = t("A settings transaction is already running");
+            return;
+        }
         if !self.client.submit(job) {
             self.status = t("Action queue is full");
         } else {
+            if pending.is_some() {
+                self.pending = pending;
+            }
             self.status = t("Working…");
         }
     }
     fn dirty(&self) -> bool {
-        self.draft != self.saved
+        self.draft != *self.saved
     }
     fn theme(&mut self, ctx: &egui::Context) {
         let dark = match self.draft.theme {
             Theme::Dark => true,
             Theme::Light => false,
-            Theme::System => win::system_dark(),
+            Theme::System => self.system_dark,
         };
         if self.theme == Some(dark) {
             return;
@@ -1019,7 +1125,7 @@ impl Desktop {
         };
         v.selection.bg_fill = ACCENT.gamma_multiply(if dark { 0.6 } else { 0.4 });
         v.selection.stroke =
-            egui::Stroke::new(1.0, if dark { Color32::WHITE } else { Color32::BLACK });
+            egui::Stroke::new(1.0_f32, if dark { Color32::WHITE } else { Color32::BLACK });
         v.hyperlink_color = if dark {
             Color32::from_rgb(255, 178, 114)
         } else {
@@ -1032,15 +1138,39 @@ impl Desktop {
         });
     }
     fn events(&mut self, ctx: &egui::Context) {
-        while let Ok(event) = self.client.events.try_recv() {
+        for index in 0..32 {
+            let Ok(event) = self.client.events.try_recv() else {
+                break;
+            };
+            if index == 31 {
+                ctx.request_repaint();
+            }
             match event {
-                Event::Show => {}
+                Event::Show => {
+                    if self.shown {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                }
+                Event::SystemTheme(dark) => self.system_dark = dark,
                 Event::Applied(s) => {
-                    self.saved = s.clone();
-                    self.draft = s;
-                    self.status = t("Saved");
+                    if self.pending.as_deref() == Some(&self.draft) && self.draft != *s {
+                        self.draft = (*s).clone();
+                    }
+                    self.pending = None;
+                    self.saved = s;
+                    if self.quit_pending && self.dirty() {
+                        self.quit_pending = false;
+                        self.status = t("Saved; newer edits are still unsaved");
+                    } else {
+                        self.status = t("Saved");
+                    }
                 }
                 Event::Status(s) => self.status = s,
+                Event::ApplyFailed(s) => {
+                    self.pending = None;
+                    self.quit_pending = false;
+                    self.status = s;
+                }
                 Event::Outcome(id, out) => {
                     let name = self
                         .saved
@@ -1057,18 +1187,19 @@ impl Desktop {
                 Event::Inventory(w, d, icons) => {
                     self.windows = w;
                     self.displays = d;
-                    self.icons = icons
+                    self.icons.retain(|exe, _| icons.contains_key(exe));
+                    for (exe, bytes) in icons
                         .into_iter()
                         .filter(|(_, bytes)| bytes.len() == 24 * 24 * 4)
-                        .map(|(exe, bytes)| {
-                            let tex = ctx.load_texture(
+                    {
+                        self.icons.entry(exe.clone()).or_insert_with(|| {
+                            ctx.load_texture(
                                 format!("window-{exe}"),
                                 egui::ColorImage::from_rgba_unmultiplied([24, 24], &bytes),
                                 Default::default(),
-                            );
-                            (exe, tex)
-                        })
-                        .collect();
+                            )
+                        });
+                    }
                     self.status = t("Inventory refreshed");
                 }
                 Event::Tabs(tabs) => {
@@ -1118,32 +1249,42 @@ impl Desktop {
             }
         });
         text_field(ui, "Search actions", &mut self.filter);
-        for a in self
+        let needle = self.filter.to_lowercase();
+        let filtered: Vec<_> = self
             .draft
             .actions
             .iter()
-            .filter(|a| a.name.to_lowercase().contains(&self.filter.to_lowercase()))
-        {
-            let hot = self
-                .draft
-                .triggers
-                .iter()
-                .find(|x| x.action == a.id)
-                .and_then(|x| match &x.kind {
-                    TriggerKind::Hotkey(h) => Some(h.label()),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            if ui
-                .selectable_label(
-                    self.action.as_ref() == Some(&a.id),
-                    format!("{}  ·  {}  {}", a.name, t(KINDS[kind(&a.action)]), hot),
-                )
-                .clicked()
-            {
-                self.action = Some(a.id.clone());
-            }
+            .filter(|a| needle.is_empty() || a.name.to_lowercase().contains(&needle))
+            .collect();
+        let mut first = std::collections::HashMap::new();
+        for trigger in &self.draft.triggers {
+            first
+                .entry(trigger.action.as_str())
+                .or_insert(&trigger.kind);
         }
+        let row_height = ui
+            .text_style_height(&egui::TextStyle::Body)
+            .max(ui.spacing().interact_size.y);
+        egui::ScrollArea::vertical()
+            .id_salt("action-list")
+            .max_height(240.0)
+            .show_rows(ui, row_height, filtered.len(), |ui, range| {
+                for a in &filtered[range] {
+                    let hot = match first.get(a.id.as_str()) {
+                        Some(TriggerKind::Hotkey(h)) => h.label(),
+                        _ => String::new(),
+                    };
+                    if ui
+                        .selectable_label(
+                            self.action.as_ref() == Some(&a.id),
+                            format!("{}  ·  {}  {}", a.name, t(KINDS[kind(&a.action)]), hot),
+                        )
+                        .clicked()
+                    {
+                        self.action = Some(a.id.clone());
+                    }
+                }
+            });
         let Some(id) = self.action.clone() else {
             return;
         };
@@ -1154,9 +1295,11 @@ impl Desktop {
         let mut duplicate = false;
         let mut delete = false;
         let mut run = false;
-        let snapshot = self.draft.clone();
-        let a = &mut self.draft.actions[index];
-        text_field(ui, "Action name", &mut a.name);
+        text_field(ui, "Action name", &mut self.draft.actions[index].name);
+        let mut edited = std::mem::replace(
+            &mut self.draft.actions[index].action,
+            Action::Workflow { steps: Vec::new() },
+        );
         ui.horizontal_wrapped(|ui| {
             duplicate = ui.button(t("Duplicate")).clicked();
             delete = ui.button(t("Delete")).clicked();
@@ -1169,14 +1312,17 @@ impl Desktop {
         });
         edit_action(
             ui,
-            &mut a.action,
-            &snapshot,
-            &self.windows,
-            &self.displays,
-            &self.tabs,
+            &mut edited,
+            &self.draft,
+            EditorInventory {
+                windows: &self.windows,
+                displays: &self.displays,
+                tabs: &self.tabs,
+                icons: &self.icons,
+            },
             &mut self.picker_filter,
-            &self.icons,
         );
+        self.draft.actions[index].action = edited;
         ui.separator();
         ui.strong(t("Global shortcuts"));
         let mut remove = None;
@@ -1231,7 +1377,7 @@ impl Desktop {
             if self.draft.actions.iter().any(|a|matches!(&a.action,Action::Workflow{steps} if steps.iter().any(|s|s.action==id))||matches!(&a.action,Action::Arrange{selection,..} if selection.outputs.contains(&id))){self.status=t("Remove this action from dependent workflows and layouts first");}else{self.draft.actions.remove(index);self.draft.triggers.retain(|t|t.action!=id);self.action=None;}
         }
         if run {
-            self.submit(Job::Run(id, win::snapshot("ui"), None));
+            self.submit(Job::RunUi(id, win::capture_ui_invocation()));
         }
     }
     fn snippets(&mut self, ui: &mut Ui) {
@@ -1245,24 +1391,36 @@ impl Desktop {
             self.draft.snippets.push(Snippet {
                 id: id.clone(),
                 name: t("New snippet"),
-                text: String::new(),
+                text: Arc::new(String::new()),
             });
             self.snippet = Some(id);
+            self.snippet_page = 0;
         }
         text_field(ui, "Search snippets", &mut self.filter);
-        for s in self
+        let needle = self.filter.to_lowercase();
+        let filtered: Vec<_> = self
             .draft
             .snippets
             .iter()
-            .filter(|s| s.name.to_lowercase().contains(&self.filter.to_lowercase()))
-        {
-            if ui
-                .selectable_label(self.snippet.as_ref() == Some(&s.id), &s.name)
-                .clicked()
-            {
-                self.snippet = Some(s.id.clone());
-            }
-        }
+            .filter(|s| needle.is_empty() || s.name.to_lowercase().contains(&needle))
+            .collect();
+        let row_height = ui
+            .text_style_height(&egui::TextStyle::Body)
+            .max(ui.spacing().interact_size.y);
+        egui::ScrollArea::vertical()
+            .id_salt("snippet-list")
+            .max_height(200.0)
+            .show_rows(ui, row_height, filtered.len(), |ui, range| {
+                for s in &filtered[range] {
+                    if ui
+                        .selectable_label(self.snippet.as_ref() == Some(&s.id), &s.name)
+                        .clicked()
+                    {
+                        self.snippet = Some(s.id.clone());
+                        self.snippet_page = 0;
+                    }
+                }
+            });
         let Some(id) = self.snippet.clone() else {
             return;
         };
@@ -1271,7 +1429,14 @@ impl Desktop {
         };
         ui.separator();
         text_field(ui, "Snippet name", &mut self.draft.snippets[i].name);
-        multiline(ui, "Exact text", &mut self.draft.snippets[i].text, 10);
+        if !snippet_editor(
+            ui,
+            &id,
+            &mut self.draft.snippets[i].text,
+            &mut self.snippet_page,
+        ) {
+            self.status = t("Snippet exceeds 4 MiB or contains NUL; edit not applied");
+        }
         let (mut dup, mut del, mut bind) = (false, false, false);
         ui.horizontal_wrapped(|ui| {
             dup = ui.button(t("Duplicate")).clicked();
@@ -1283,6 +1448,7 @@ impl Desktop {
             s.id = fresh();
             s.name = format!("{} · {}", s.name, t("Copy"));
             self.snippet = Some(s.id.clone());
+            self.snippet_page = 0;
             self.draft.snippets.push(s);
         }
         if del {
@@ -1510,6 +1676,7 @@ impl Desktop {
                 self.draft.triggers.retain(|t| t.id != id);
             }
             self.recording = None;
+            self.record_new = false;
             win::RECORDING.store(false, Ordering::Release);
             return;
         }
@@ -1523,6 +1690,9 @@ impl Desktop {
                 ui.label(t("Press a modifier and a key. Escape cancels."));
                 if ui.button(t("Cancel")).clicked() {
                     done = true;
+                }
+                if done {
+                    return;
                 }
                 if !self.record_ready {
                     if !win::any_record_key() {
@@ -1557,21 +1727,35 @@ impl Desktop {
             self.record_new = false;
             win::RECORDING.store(false, Ordering::Release);
         }
-        ctx.request_repaint_after(Duration::from_millis(25));
+        if self.recording.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(25));
+        }
     }
 }
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.events(ctx);
-        self.theme(ctx);
+        if self.quit_pending && self.pending.is_none() {
+            self.quit = true;
+            self.client.stop();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         while let Ok(e) = self.menu_events.try_recv() {
             if e.id == self.open.id().clone() {
                 self.client.visible.store(true, Ordering::Release);
             } else if e.id == self.pause.id().clone() {
                 self.submit(Job::Pause(!self.paused));
             } else if e.id == self.exit.id().clone() {
-                self.quit = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                if self.pending.is_some() && !self.quit_pending {
+                    self.quit_pending = true;
+                    self.client.visible.store(true, Ordering::Release);
+                    self.status = t("Saving settings; quit again to exit without waiting");
+                } else {
+                    self.quit = true;
+                    self.client.stop();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
         }
         while let Ok(e) = self.tray_events.try_recv() {
@@ -1596,9 +1780,17 @@ impl eframe::App for Desktop {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
             if visible {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                if !self.inventory_requested {
+                    self.inventory_requested = self.client.submit(Job::Scan);
+                }
             }
             self.shown = visible;
         }
+        if !visible || self.quit {
+            return;
+        }
+        self.theme(ctx);
+        let dirty = self.dirty();
         let wide = ctx.input(|i| i.screen_rect().width()) > 750.0;
         let names = ["Actions", "Snippets", "Displays", "Settings", "Diagnostics"];
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
@@ -1614,18 +1806,18 @@ impl eframe::App for Desktop {
                 }
                 if ui
                     .add_enabled(
-                        self.dirty(),
+                        dirty && self.pending.is_none(),
                         egui::Button::new(t("Save changes")).fill(ACCENT.gamma_multiply(0.55)),
                     )
                     .clicked()
                 {
-                    self.submit(Job::Apply(self.draft.clone()));
+                    self.submit(Job::Apply(Arc::new(self.draft.clone())));
                 }
                 if ui
-                    .add_enabled(self.dirty(), egui::Button::new(t("Discard changes")))
+                    .add_enabled(dirty, egui::Button::new(t("Discard changes")))
                     .clicked()
                 {
-                    self.draft = self.saved.clone();
+                    self.draft = (*self.saved).clone();
                 }
             });
             if !wide {
@@ -1656,7 +1848,7 @@ impl eframe::App for Desktop {
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(&self.status).weak());
-                if self.dirty() {
+                if dirty {
                     ui.label(RichText::new(t("Unsaved")).color(ACCENT));
                 }
             });
@@ -1677,9 +1869,6 @@ impl eframe::App for Desktop {
                 });
         });
         self.recorder(ctx);
-        if visible && self.draft.theme == Theme::System {
-            ctx.request_repaint_after(Duration::from_secs(1));
-        }
     }
 }
 pub fn run(client: Client) -> anyhow::Result<()> {
@@ -1703,4 +1892,51 @@ pub fn run(client: Client) -> anyhow::Result<()> {
         Box::new(move |cc| Ok(Box::new(Desktop::new(client, &cc.egui_ctx)?))),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+#[cfg(test)]
+mod ui_load_tests {
+    use super::*;
+    #[test]
+    fn pages_cover_exact_unicode_bytes_without_splitting_characters() {
+        let text = "a🦀\r\nПривет".repeat(10000);
+        let mut cursor = 0;
+        let mut rebuilt = String::new();
+        while cursor < text.len() {
+            let range = snippet_range(&text, cursor);
+            assert!(range.len() <= SNIPPET_PAGE_BYTES);
+            assert!(range.end > cursor);
+            rebuilt.push_str(&text[range.clone()]);
+            cursor = range.end;
+        }
+        assert_eq!(rebuilt, text);
+    }
+    #[test]
+    fn previous_page_matches_forward_boundaries_after_unicode_edit() {
+        let mut text = "a🦀é\r\n".repeat(20000);
+        text.replace_range(..1, "абв");
+        let mut starts = vec![0];
+        while *starts.last().unwrap() < text.len() {
+            starts.push(snippet_range(&text, *starts.last().unwrap()).end);
+        }
+        for pair in starts.windows(2) {
+            assert_eq!(previous_page(&text, pair[1]), pair[0]);
+        }
+    }
+    #[test]
+    fn idle_headless_egui_frames_do_not_clone_or_mutate_large_snippet() {
+        let original = Arc::new("🦀\r\n".repeat(200000));
+        let mut text = original.clone();
+        let mut offset = 0;
+        let ctx = egui::Context::default();
+        for _ in 0..5 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    assert!(snippet_editor(ui, "large", &mut text, &mut offset));
+                });
+            });
+            assert!(Arc::ptr_eq(&text, &original));
+        }
+        assert_eq!(offset, 0);
+    }
 }

@@ -2,7 +2,7 @@
 
 ## Automated checks
 
-The single Windows x64 workflow normalizes Rust formatting and generates the initial Cargo.lock if needed, commits those generated changes, then runs fmt, clippy correctness, workspace tests, JavaScript syntax validation, locked release build and executable self-test. A portable ZIP, SHA256 and tested source tree identifier are produced only after checks pass. Publication reuses the tested artifact and rejects a tree mismatch, avoiding a second compilation.
+The single Windows x64 workflow requires a tracked Cargo.lock, normalizes Rust formatting if needed, then runs fmt, strict Clippy with -D warnings, workspace tests (including native Win32 hotkey and window identity checks), JavaScript syntax and browser operation tests, locked release build and executable self-test. A portable ZIP, SHA256 and tested source tree identifier are produced only after checks pass. Publication reuses the tested artifact and rejects a tree mismatch, avoiding a second compilation.
 
 This document does not assert that any run has passed. The authoritative evidence is the linked GitHub Actions run and the published artifact.
 
@@ -22,4 +22,20 @@ Hosted Windows is not proof of interactive desktop, physical displays, UAC or in
 
 ## Known technical limitations requiring verification
 
-Window foreground restrictions and elevation/UIPI are OS-enforced. Native window correlation refuses ambiguity; Terminal aliases and delegated launches may report a failed correlation despite the external application opening. Chromium logical-to-physical geometry can be ambiguous on mixed-DPI displays and must be validated interactively. Display device identity depends on Windows reporting a unique active monitor interface. The source does not claim that every graphics driver or virtual-desktop configuration is supported.
+Window foreground restrictions and elevation/UIPI are OS-enforced. Native window correlation refuses ambiguity; Terminal aliases and delegated launches may report a failed correlation despite the external application opening. Chrome placement addresses the extension's exact window ID and refuses an ambiguous display-coordinate mapping; mixed-DPI physical acceptance is still required. Browser outputs do not claim a native HWND. Display device identity depends on Windows reporting a unique active monitor interface. The source does not claim that every graphics driver or virtual-desktop configuration is supported.
+
+## Responsiveness regression gate
+
+The theme watcher uses registry change notifications rather than periodic repaint. The hidden viewport returns before drawing. Active IPC reads have absolute deadlines; cancellation is checked during active browser reads. Browser reconnect attempts are bounded; clicking the extension icon reconnects explicitly. Slow-peer and cancellation tests verify the read path. Physical resource measurements and real UAC/Chrome responsiveness remain to be measured.
+
+Control/action queue saturation and settings revision invalidation are covered by dispatch regressions. Tray-only startup defers inventory loading until the UI is opened.
+
+Third-pass regressions cover 10,000-event backpressure, duplicate inventory submissions and native registry persistence. Verify idle CPU and private working set on real hardware, including a stalled external app and Chrome disconnect; the hosted suite does not measure those conditions.
+
+Fourth pass: check cancellation during window placement/focus, shutdown with queued hotkeys and a connected IPC client, and clipboard ownership transfer to/from other apps. Automated tests cover the shutdown flag and the private clipboard owner message loop; physical clipboard contention remains manual.
+
+Fifth pass: test save-in-progress quit, repeated refresh, browser native pipe failure, and short IPC calls during long CLI execution. Bounded serialization and overlapping browser operations have automated regressions. Clippy warnings are errors in the new gate.
+
+Sixth pass: verify large Unicode snippets with page navigation, exact clipboard copy and import/export; test 1,000 actions/snippets, filtering and scrolling. Automated headless egui frames, shared-string and concurrent mailbox tests do not substitute for real native window/GPU measurement.
+
+Comment audit gate: verify that exact browser placement does not touch another window, that ambiguous mapping and stale sessions fail before mutation, and that raw OS/bridge data does not enter action diagnostics. Verify Terminal delegated launch separately; no PID heuristic is permitted. Automated tests cover the production IPC reader, diagnostic redaction, Unicode navigation, expired browser requests and display mapping.

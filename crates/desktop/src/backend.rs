@@ -83,9 +83,8 @@ fn selected(
         },
     }
     .ok_or_else(|| anyhow!("Window target missing"))?;
-    win::windows()
-        .into_iter()
-        .find(|w| &w.id == id)
+    win::window(id.handle as win::Hwnd)
+        .filter(|w| &w.id == id)
         .ok_or_else(|| anyhow!("Window closed, inaccessible or changed"))
 }
 fn basename(s: &str) -> String {
@@ -109,26 +108,31 @@ fn matches(w: &Window, exe: &str, elevated: bool) -> bool {
             || (!wanted.contains('.') && candidate == format!("{wanted}.exe"))
             || (wanted == "wt.exe" && candidate == "windowsterminal.exe"))
 }
-fn move_near(w: &Window, p: &Placement, ctx: &InvocationContext) -> Result<()> {
+fn move_near(w: &Window, p: &Placement, ctx: &InvocationContext, c: &Control<'_>) -> Result<()> {
     let d = target(&p.display, ctx, Some(w))?;
     let size = p.size.unwrap_or([w.rect.w, w.rect.h]);
+    let cursor = if d.work.contains(ctx.cursor) {
+        ctx.cursor
+    } else {
+        [d.work.x + d.work.w / 2, d.work.y + d.work.h / 2]
+    };
     win::place(
         &w.id,
-        geometry::near_cursor(d.work, ctx.cursor, size, p.center),
+        geometry::near_cursor(d.work, cursor, size, p.center),
+        c,
     )
 }
-fn launch(exe: &str, args: &[String], cwd: &str, elevated: bool) -> Result<Launched> {
+fn launch(exe: &str, args: &[String], cwd: &str, elevated: bool) -> Result<Option<Launched>> {
     if elevated {
-        let p = win::shell(exe, args, cwd, true)?
-            .ok_or_else(|| anyhow!("Elevated launch has no observable process"))?;
-        return Ok(Launched::Shell(p));
+        return Ok(win::shell(exe, args, cwd, true)?.map(Launched::Shell));
     }
-    let mut cmd = Command::new(exe);
+    let executable = win::resolve_executable(exe)?;
+    let mut cmd = Command::new(executable);
     cmd.args(args);
     if !cwd.is_empty() {
         cmd.current_dir(cwd);
     }
-    Ok(Launched::Child(cmd.spawn()?))
+    Ok(Some(Launched::Child(cmd.spawn()?)))
 }
 enum Launched {
     Child(std::process::Child),
@@ -140,6 +144,16 @@ impl Launched {
             Self::Child(p) => p.id(),
             Self::Shell(p) => win::pid(p),
         }
+    }
+    fn handle(&self) -> win::Handle {
+        use std::os::windows::io::AsRawHandle;
+        match self {
+            Self::Child(p) => p.as_raw_handle() as win::Handle,
+            Self::Shell(p) => p.0,
+        }
+    }
+    fn wait_interval(&self, timeout: Duration) -> Result<bool> {
+        win::wait_process(self.handle(), timeout)
     }
     fn exit(&mut self) -> Result<Option<i32>> {
         match self {
@@ -155,12 +169,20 @@ fn correlate(
     elevated: bool,
     c: &Control<'_>,
 ) -> Result<Window> {
-    // Require a new live window belonging to the actual spawned process; never move an unrelated existing window.
-    let deadline = std::time::Instant::now() + Duration::from_secs(12);
+    let deadline = (std::time::Instant::now() + Duration::from_secs(12)).min(c.deadline);
+    let pid = p.pid();
+    ensure!(pid != 0, "Launched process identity unavailable");
+    let started = win::process_birth(p.handle())
+        .ok_or_else(|| anyhow!("Launched process start time unavailable"))?;
+    let _watch = win::WindowWatch::start(pid)?;
     while std::time::Instant::now() < deadline {
         interrupted(c)?;
-        let mut candidates = win::windows().into_iter().filter(|w| {
-            w.id.pid == p.pid() && matches(w, exe, elevated) && !before.iter().any(|b| b.id == w.id)
+        let epoch = win::window_change_epoch();
+        let mut candidates = win::windows_for_pid(pid).into_iter().filter(|w| {
+            w.id.started == started
+                && matches(w, exe, elevated)
+                && !before.iter().any(|b| b.id == w.id)
+                && win::valid(&w.id)
         });
         if let Some(w) = candidates.next() {
             ensure!(
@@ -169,7 +191,12 @@ fn correlate(
             );
             return Ok(w);
         }
-        std::thread::sleep(Duration::from_millis(80));
+        if p.wait_interval(Duration::ZERO)? {
+            bail!("Spawned process exited before a matching window appeared; delegated launch cannot be correlated");
+        }
+        if !win::wait_window_change(epoch, deadline, Some(p.handle()), c)? {
+            break;
+        }
     }
     bail!("No unambiguous new window from launched process")
 }
@@ -192,9 +219,9 @@ impl Windows {
                 )
                 .with_output(Output::Windows(verified));
             }
-            if win::place(&w.id, *r).is_ok() {
+            if win::place(&w.id, *r, c).is_ok() {
                 undo.push(w.clone());
-                if preserve && win::restore_state(w).is_err() {
+                if preserve && win::restore_state(w, c).is_err() {
                     fail += 1;
                 } else {
                     ok += 1;
@@ -248,10 +275,11 @@ impl Windows {
                 placement,
             } => {
                 let w = selected(window, ctx, o)?;
-                win::focus(&w.id, *toggle)?;
+                let minimizing = *toggle && win::is_foreground(&w.id);
+                win::focus(&w.id, *toggle, c)?;
                 if let Some(p) = placement {
-                    if p.move_existing {
-                        move_near(&w, p, ctx)?;
+                    if p.move_existing && !minimizing {
+                        move_near(&w, p, ctx, c)?;
                     }
                 }
                 Ok(Outcome::success("Window action completed").with_output(Output::Window(w.id)))
@@ -266,16 +294,17 @@ impl Windows {
             } => {
                 let before = win::windows();
                 if *mode != LaunchMode::AlwaysNew {
-                    let mru = win::recent();
+                    let mru = win::recent_from(&before);
                     let found = mru
                         .iter()
                         .chain(before.iter())
                         .find(|w| matches(w, executable, *elevated));
                     if let Some(w) = found {
-                        win::focus(&w.id, *mode == LaunchMode::Toggle)?;
+                        let minimizing = *mode == LaunchMode::Toggle && win::is_foreground(&w.id);
+                        win::focus(&w.id, *mode == LaunchMode::Toggle, c)?;
                         if let Some(p) = placement {
-                            if p.move_existing {
-                                move_near(w, p, ctx)?;
+                            if p.move_existing && !minimizing {
+                                move_near(w, p, ctx, c)?;
                             }
                         }
                         return Ok(Outcome::success("Existing window selected")
@@ -286,12 +315,29 @@ impl Windows {
                         "No matching application window"
                     );
                 }
-                let p = launch(executable, args, cwd, *elevated)?;
-                let w = correlate(&before, &p, executable, *elevated, c)?;
+                interrupted(c)?;
+                let Some(p) = launch(executable, args, cwd, *elevated)? else {
+                    return Ok(Outcome::new(
+                        Status::Partial,
+                        "Application launched without observable process",
+                    )
+                    .with_diagnostic(DiagnosticCode::LaunchUnverified));
+                };
+                let w = match correlate(&before, &p, executable, *elevated, c) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        interrupted(c)?;
+                        return Ok(Outcome::new(
+                            Status::Partial,
+                            format!("Process started but window was not verified: {e}"),
+                        )
+                        .with_diagnostic(DiagnosticCode::LaunchUnverified));
+                    }
+                };
                 if let Some(p) = placement {
-                    move_near(&w, p, ctx)?;
+                    move_near(&w, p, ctx, c)?;
                 }
-                win::focus(&w.id, false)?;
+                win::focus(&w.id, false, c)?;
                 Ok(Outcome::success("New application window verified")
                     .with_output(Output::Window(w.id)))
             }
@@ -301,19 +347,36 @@ impl Windows {
                 cwd,
                 elevated,
             } => {
-                let mut p = launch(executable, args, cwd, *elevated)?;
+                interrupted(c)?;
+                let mut p = launch(executable, args, cwd, *elevated)?.ok_or_else(|| {
+                    anyhow!(
+                        "Command launch has no observable process; completion cannot be verified"
+                    )
+                })?;
                 loop {
                     if let Err(status) = c.check() {
+                        let mut terminated = false;
                         if let Launched::Child(child) = &mut p {
-                            let _ = child.kill();
-                            let _ = child.wait();
+                            if child.kill().is_ok() {
+                                let until = std::time::Instant::now() + Duration::from_millis(250);
+                                while std::time::Instant::now() < until {
+                                    match child.try_wait() {
+                                        Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                                        Ok(Some(_)) => {
+                                            terminated = true;
+                                            break;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
                         }
                         return Ok(Outcome::new(
                             status,
-                            if *elevated {
-                                "Elevated command interrupted; process may still be running"
+                            if terminated {
+                                "Command interrupted and process exited"
                             } else {
-                                "Command interrupted"
+                                "Command interrupted; process may still be running"
                             },
                         ));
                     }
@@ -328,7 +391,11 @@ impl Windows {
                         )
                         .with_output(Output::ExitCode(code)));
                     }
-                    std::thread::sleep(Duration::from_millis(40));
+                    let _ = p.wait_interval(
+                        c.deadline
+                            .saturating_duration_since(std::time::Instant::now())
+                            .min(Duration::from_millis(100)),
+                    )?;
                 }
             }
             Action::Browser {
@@ -348,11 +415,11 @@ impl Windows {
                             && placement.is_none(),
                         "Default handler only supports basic URL opening"
                     );
+                    interrupted(c)?;
                     win::shell(url, &[], "", false)?;
                     return Ok(Outcome::success("URL handed to the system handler"));
                 }
-                let before = win::windows();
-                let out = bridge::action(
+                let (mut tab, endpoint) = bridge::action(
                     url,
                     profile.as_deref(),
                     mode,
@@ -360,57 +427,69 @@ impl Windows {
                     selected.as_ref(),
                     c,
                 )?;
-                let needs_window = *mode == BrowserMode::NewWindow
-                    || placement.is_some()
-                    || (*mode == BrowserMode::FocusOrOpen && *fallback == BrowserMode::NewWindow);
-                let mut native = None;
-                if needs_window && out.focused {
-                    let end = std::time::Instant::now() + Duration::from_secs(3);
-                    while std::time::Instant::now() < end {
-                        interrupted(c)?;
-                        let fg = unsafe { win::GetForegroundWindow() } as u64;
-                        let mut candidates = win::windows().into_iter().filter(|w| {
-                            basename(&w.executable) == "chrome.exe"
-                                && out
-                                    .window_bounds
-                                    .is_some_and(|r| win::matches_browser_geometry(w, r))
-                                && (!before.iter().any(|b| b.id == w.id)
-                                    || placement.as_ref().is_some_and(|p| p.move_existing))
-                        });
-                        if let Some(w) = candidates.next() {
-                            if candidates.next().is_none() && w.id.handle == fg {
-                                native = Some(w);
-                                break;
-                            }
+                if let Some(p) = placement
+                    .as_ref()
+                    .filter(|p| tab.created_window || p.move_existing)
+                {
+                    let created = tab.created_window;
+                    let result = (|| -> Result<TabId> {
+                        let ds = win::displays();
+                        let target_id = match &p.display {
+                            DisplayTarget::Existing => None,
+                            DisplayTarget::Named(id) => Some(id.clone()),
+                            DisplayTarget::Cursor => Some(
+                                ctx.cursor_display
+                                    .as_ref()
+                                    .ok_or_else(|| anyhow!("Cursor display missing"))?
+                                    .id
+                                    .clone(),
+                            ),
+                            DisplayTarget::Foreground => Some(
+                                ctx.foreground_display
+                                    .as_ref()
+                                    .ok_or_else(|| anyhow!("Foreground display missing"))?
+                                    .id
+                                    .clone(),
+                            ),
+                            DisplayTarget::Primary => Some(
+                                ds.iter()
+                                    .find(|d| d.primary)
+                                    .ok_or_else(|| anyhow!("Primary display missing"))?
+                                    .id
+                                    .clone(),
+                            ),
+                        };
+                        bridge::place(
+                            &endpoint,
+                            &tab,
+                            bridge::BrowserPlacement {
+                                displays: &ds,
+                                target: target_id.as_deref(),
+                                cursor: ctx.cursor,
+                                size: p.size,
+                                center: p.center,
+                            },
+                            c,
+                        )
+                    })();
+                    match result {
+                        Ok(mut placed) => {
+                            placed.created_window = created;
+                            tab = placed;
                         }
-                        std::thread::sleep(Duration::from_millis(80));
-                    }
-                }
-                let output = Output::Browser {
-                    tab: out,
-                    window: native.as_ref().map(|w| w.id.clone()),
-                };
-                if let Some(p) = placement {
-                    if let Some(w) = native.as_ref() {
-                        if move_near(w, p, ctx).is_err() {
+                        Err(_) => {
+                            interrupted(c)?;
                             return Ok(Outcome::new(
                                 Status::Partial,
-                                "Browser tab opened, window placement failed",
+                                "Browser placement not verified",
                             )
-                            .with_output(output));
+                            .with_diagnostic(DiagnosticCode::BrowserPlacementUnverified)
+                            .with_output(Output::Browser { tab, window: None }));
                         }
-                    } else if p.move_existing || *mode == BrowserMode::NewWindow {
-                        return Ok(Outcome::new(Status::Partial,"Browser action completed; native window identity could not be verified").with_output(output));
                     }
                 }
-                if *mode == BrowserMode::NewWindow && native.is_none() {
-                    return Ok(Outcome::new(
-                        Status::Partial,
-                        "Browser created a window; native identity not verified",
-                    )
-                    .with_output(output));
-                }
-                Ok(Outcome::success("Browser tab operation completed").with_output(output))
+                Ok(Outcome::success("Browser tab operation completed")
+                    .with_output(Output::Browser { tab, window: None }))
             }
             Action::Arrange {
                 selection,
@@ -488,6 +567,10 @@ impl Windows {
                 let w = selected(window, ctx, o)?;
                 let src = named(&w.display)?;
                 let dst = named(display)?;
+                ensure!(
+                    !display.starts_with("session:"),
+                    "Destination display identity is not stable"
+                );
                 ensure!(src.id != dst.id, "Window already on target display");
                 let ws = if *group {
                     win::windows()
@@ -513,6 +596,10 @@ impl Windows {
                 second,
                 include_minimized,
             } => {
+                ensure!(
+                    !first.starts_with("session:") && !second.starts_with("session:"),
+                    "Display identity is not stable"
+                );
                 let a = named(first)?;
                 let b = named(second)?;
                 ensure!(a.id != b.id, "Select two distinct displays");
@@ -539,8 +626,8 @@ impl Windows {
                 for w in self.undo.drain(..) {
                     if c.check().is_err()
                         || named(&w.display).is_err()
-                        || win::place(&w.id, w.rect).is_err()
-                        || win::restore_state(&w).is_err()
+                        || win::place(&w.id, w.rect, c).is_err()
+                        || win::restore_state(&w, c).is_err()
                     {
                         failed.push(w)
                     } else {
@@ -602,12 +689,27 @@ impl Platform for Windows {
         outputs: &BTreeMap<String, Output>,
         control: &Control<'_>,
     ) -> Outcome {
-        match self.perform(action, settings, ctx, outputs, control) {
+        let code = match action {
+            Action::CopySnippet { .. } => DiagnosticCode::ClipboardFailed,
+            Action::Focus { .. } => DiagnosticCode::WindowFailed,
+            Action::Launch { .. } => DiagnosticCode::LaunchFailed,
+            Action::Command { .. } => DiagnosticCode::CommandFailed,
+            Action::Browser { .. } => DiagnosticCode::BrowserFailed,
+            Action::Workflow { .. } => DiagnosticCode::WorkflowFailed,
+            _ => DiagnosticCode::LayoutFailed,
+        };
+        let mut outcome = match self.perform(action, settings, ctx, outputs, control) {
             Ok(o) => o,
             Err(e) => Outcome::new(
                 control.check().err().unwrap_or(Status::Failed),
                 e.to_string(),
             ),
+        };
+        if matches!(outcome.status, Status::Partial | Status::Failed)
+            && outcome.diagnostic.is_none()
+        {
+            outcome.diagnostic = Some(code);
         }
+        outcome
     }
 }

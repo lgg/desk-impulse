@@ -8,3 +8,5 @@
 Basic URL opening does not require the extension and uses the existing Windows default URL handler. Exact matching uses standard URL parsing and retains query order and fragments. Tab IDs are session-scoped and revalidated against window and URL. No browser history access is requested.
 
 Limitations to verify: physical window placement after new Chrome window creation, exact focus across profiles, and native host startup/reconnect on installed Chrome versions. Extension loading is manual; no store publication is claimed.
+
+If connection attempts stop after five retries, click the DeskImpulse extension icon to reconnect. The companion does not retry indefinitely when the native host is unavailable.
