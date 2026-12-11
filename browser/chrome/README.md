@@ -1,0 +1,10 @@
+# Chrome companion
+
+1. Open chrome://extensions, enable Developer mode, choose Load unpacked and select this directory.
+2. Copy the extension ID into DeskImpulse's browser host setup and register explicitly. The host is registered only for the current Windows user, with that exact Chrome origin.
+3. Reload the extension. Each Chrome profile gets a persistent random profile ID. The extension exposes tab inventory and the supported actions over Chrome native messaging. The host binds an ephemeral loopback socket with a random session token stored in the user's LocalAppData directory. This is not a remote debugging interface.
+4. To remove it, unregister the host in settings and remove the extension in Chrome.
+
+Basic URL opening does not require the extension and uses the existing Windows default URL handler. Exact matching uses standard URL parsing and retains query order and fragments. Tab IDs are session-scoped and revalidated against window and URL. No browser history access is requested.
+
+Limitations to verify: physical window placement after new Chrome window creation, exact focus across profiles, and native host startup/reconnect on installed Chrome versions. Extension loading is manual; no store publication is claimed.

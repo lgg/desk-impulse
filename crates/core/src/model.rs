@@ -1,0 +1,180 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use anyhow::{bail, ensure, Result};
+use crate::geometry::Rect;
+
+pub const SCHEMA: u32 = 1;
+pub const PROTOCOL: u32 = 1;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowId { pub handle: u64, pub pid: u32, pub started: u64, #[serde(default)] pub generation: u64 }
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Window {
+    pub id: WindowId, pub title: String, pub executable: String,
+    pub display: String, pub rect: Rect, pub elevated: Option<bool>,
+    pub minimized: bool, pub maximized: bool, pub resizable: bool,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Display {
+    pub id: String, pub label: String, pub area: Rect, pub work: Rect,
+    pub dpi: u32, pub primary: bool,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct InvocationContext {
+    pub timestamp_ms: u64, pub cursor: [i32; 2],
+    pub foreground: Option<WindowId>, pub cursor_display: Option<Display>,
+    pub foreground_display: Option<Display>, pub source: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TriggerKind { Hotkey(Hotkey), External(String) }
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Hotkey { pub modifiers: u32, pub key: u32 }
+impl Hotkey {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.modifiers != 0 && self.modifiers & !15 == 0, "A modifier is required");
+        ensure!(matches!(self.key, 0x30..=0x39 | 0x41..=0x5a | 0x70..=0x87 | 0x21..=0x28 | 0x20 | 0x2d | 0x2e), "Unsupported key");
+        Ok(())
+    }
+    pub fn label(&self) -> String {
+        let mut p = Vec::new();
+        for (m, n) in [(8,"Win"),(2,"Ctrl"),(1,"Alt"),(4,"Shift")] {
+            if self.modifiers & m != 0 { p.push(n.to_owned()); }
+        }
+        p.push(match self.key {
+            0x30..=0x39 | 0x41..=0x5a => char::from_u32(self.key).unwrap_or('?').to_string(),
+            0x70..=0x87 => format!("F{}",self.key-0x6f),
+            0x20=>"Space".into(), 0x21=>"Page Up".into(),0x22=>"Page Down".into(),
+            0x23=>"End".into(),0x24=>"Home".into(),0x25=>"Left".into(),0x26=>"Up".into(),
+            0x27=>"Right".into(),0x28=>"Down".into(),0x2d=>"Insert".into(),0x2e=>"Delete".into(),
+            _=>format!("VK {}",self.key),
+        }); p.join("+")
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TriggerSpec { pub id: String, pub enabled: bool, pub kind: TriggerKind, pub action: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Snippet { pub id: String, pub name: String, pub text: String }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Theme { System, Light, Dark }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LaunchMode { AlwaysNew, FocusOnly, FocusOrLaunch, Toggle }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DisplayTarget { Cursor, Foreground, Existing, Primary, Named(String) }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Placement { pub display: DisplayTarget, pub move_existing: bool, pub size: Option<[i32;2]>, pub center: bool }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Selection { Recent, ZOrder, Visible }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WindowSelection { pub rule: Selection, pub count: usize, pub executable_filter: String, pub include_minimized: bool }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Layout { Columns(usize), Rows(usize), Grid { columns: usize, rows: usize }, Auto }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrowserMode { NewTab, NewWindow, ReplaceTab, FocusOnly, FocusOrOpen }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TabId { pub profile: String, #[serde(default)] pub session: String, pub window: i64, pub tab: i64, pub url: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum WindowTarget { Foreground, Exact(WindowId), Durable { executable: String, title: String, elevated: Option<bool> }, Output(String) }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Condition { Always, WindowExists(WindowTarget), DisplayExists(String), UrlExists(String), PreviousSucceeded }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Step { pub action: String, pub condition: Condition, pub continue_on_error: bool, pub timeout_ms: u64 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag="type", rename_all="snake_case")]
+pub enum Action {
+    CopySnippet { snippet: String },
+    Launch { executable: String, args: Vec<String>, cwd: String, mode: LaunchMode, elevated: bool, placement: Option<Placement> },
+    Focus { window: WindowTarget, toggle: bool, placement: Option<Placement> },
+    Browser { url: String, profile: Option<String>, mode: BrowserMode, fallback: BrowserMode, system: bool, selected: Option<TabId>, placement: Option<Placement> },
+    Arrange { selection: WindowSelection, display: DisplayTarget, layout: Layout, gap: i32, padding: i32 },
+    Transfer { window: WindowTarget, display: String, group: bool, include_minimized: bool },
+    Swap { first: String, second: String, include_minimized: bool },
+    Undo,
+    Command { executable: String, args: Vec<String>, cwd: String, elevated: bool },
+    Workflow { steps: Vec<Step> },
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ActionSpec { pub id: String, pub name: String, pub action: Action }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Status { Success, Partial, Failed, Unsupported, Cancelled, Timeout }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Output { Window(WindowId), Tab(TabId), Windows(Vec<WindowId>), ExitCode(i32) }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Outcome { pub status: Status, pub message: String, pub output: Option<Output> }
+impl Outcome {
+    pub fn new(status: Status, message: impl Into<String>) -> Self { Self { status, message: message.into(), output: None } }
+    pub fn success(message: impl Into<String>) -> Self { Self::new(Status::Success,message) }
+    pub fn with_output(mut self, output: Output) -> Self { self.output=Some(output); self }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProviderDescriptor { pub namespace: String, pub version: String, pub protocol: u32, pub action_ids: Vec<String>, pub capabilities: Vec<String>, pub permissions: Vec<String>, pub parameter_schema: serde_json::Value }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CommandIntent { pub alias: String, pub parameters: BTreeMap<String,serde_json::Value> }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExtensionManifest { pub provider: String, pub version: String, pub protocol_min: u32, pub protocol_max: u32, pub os: String, pub arch: String, pub artifact: String, pub sha256: String, pub capabilities: Vec<String> }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Settings {
+    pub schema: u32, pub theme: Theme, pub actions: Vec<ActionSpec>,
+    pub triggers: Vec<TriggerSpec>, pub snippets: Vec<Snippet>,
+    pub display_names: BTreeMap<String,String>, pub autostart: bool,
+}
+impl Default for Settings {
+    fn default() -> Self { Self { schema: SCHEMA, theme: Theme::System, actions: vec![], triggers: vec![], snippets: vec![], display_names: BTreeMap::new(), autostart: false } }
+}
+pub fn exact_url(a: &str,b: &str) -> bool {
+    match (url::Url::parse(a),url::Url::parse(b)) {
+        (Ok(a),Ok(b)) => a == b, _=>false,
+    }
+}
+pub fn valid_web_url(s: &str) -> bool { url::Url::parse(s).is_ok_and(|u|matches!(u.scheme(),"http"|"https") && u.host().is_some() && u.username().is_empty() && u.password().is_none()) }
+impl Settings {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.schema == SCHEMA,"Unsupported settings schema");
+        ensure!(self.actions.len()<=1000 && self.triggers.len()<=1000 && self.snippets.len()<=1000,"Too many items");
+        let mut ids=HashSet::new();
+        for (id,name) in self.actions.iter().map(|a|(&a.id,&a.name)).chain(self.snippets.iter().map(|a|(&a.id,&a.name))) {
+            ensure!(!id.is_empty() && id.len()<=128 && ids.insert(id),"Invalid or duplicate ID");
+            ensure!(!name.trim().is_empty(),"Name is required");
+        }
+        let mut keys=HashSet::new();
+        for t in &self.triggers {
+            ensure!(!t.id.is_empty() && ids.insert(&t.id),"Duplicate trigger ID");
+            ensure!(self.actions.iter().any(|a|a.id==t.action),"Missing trigger action");
+            if let TriggerKind::Hotkey(h)=&t.kind { h.validate()?; if t.enabled { ensure!(keys.insert(h),"Duplicate active hotkey"); } }
+        }
+        for s in &self.snippets { ensure!(!s.text.contains('\0') && s.text.len()<=4*1024*1024,"Snippet has NUL or exceeds 4 MiB"); }
+        let mut names=HashSet::new();
+        for (id,name) in &self.display_names { ensure!(!id.is_empty() && !name.trim().is_empty() && names.insert(name.to_lowercase()),"Duplicate or empty display name"); }
+        for a in &self.actions {
+            match &a.action {
+                Action::CopySnippet{snippet} => ensure!(self.snippets.iter().any(|s|&s.id==snippet),"Missing snippet"),
+                Action::Launch{executable,args,cwd,..}|Action::Command{executable,args,cwd,..} => ensure!(!executable.trim().is_empty() && !executable.contains('\0') && !cwd.contains('\0') && args.iter().all(|s|!s.contains('\0')),"Invalid executable or arguments"),
+                Action::Browser{url,fallback,..} => { ensure!(valid_web_url(url),"HTTP or HTTPS URL required"); ensure!(matches!(fallback,BrowserMode::NewTab|BrowserMode::NewWindow|BrowserMode::ReplaceTab),"Invalid fallback"); },
+                Action::Arrange{selection,layout,gap,padding,..} => {
+                    ensure!((1..=64).contains(&selection.count) && (0..=200).contains(gap) && (0..=200).contains(padding),"Invalid layout limits");
+                    let n=match layout {Layout::Columns(n)|Layout::Rows(n)=>*n,Layout::Grid{columns,rows}=>columns.saturating_mul(*rows),Layout::Auto=>1};
+                    ensure!((1..=64).contains(&n),"Invalid layout dimensions");
+                },
+                Action::Swap{first,second,..} => ensure!(!first.is_empty() && !second.is_empty() && first!=second,"Select two distinct displays"),
+                Action::Transfer{display,..} => ensure!(!display.is_empty(),"Target display required"),
+                Action::Workflow{steps} => {
+                    ensure!(!steps.is_empty() && steps.len()<=64,"Workflow requires 1–64 steps");
+                    for step in steps { ensure!((1..=300_000).contains(&step.timeout_ms),"Invalid step timeout");
+                        let target=self.actions.iter().find(|x|x.id==step.action).ok_or_else(||anyhow::anyhow!("Missing workflow action"))?;
+                        if matches!(target.action,Action::Workflow{..}) { bail!("Nested workflows are not supported"); }
+                    }
+                }, _=>{}
+            }
+        }
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn exact_query_fragment_order() { assert!(exact_url("https://EXAMPLE.com","https://example.com/")); assert!(!exact_url("https://example.com/?a=1&b=2","https://example.com/?b=2&a=1")); assert!(!exact_url("https://example.com/#a","https://example.com/#b")); }
+    #[test] fn unicode_roundtrip() {
+        let mut s=Settings::default(); s.snippets.push(Snippet{id:"s".into(),name:"test".into(),text:"  привет\r\n🦀\n ".into()});
+        let t:Settings=serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();assert_eq!(s.snippets[0].text,t.snippets[0].text);assert!(t.validate().is_ok());
+    }
+    #[test] fn invalid_hotkey() { assert!(Hotkey{modifiers:0,key:65}.validate().is_err()); }
+}

@@ -1,0 +1,113 @@
+//! Native messaging host and authenticated per-user loopback transport.
+use anyhow::{anyhow,bail,ensure,Context,Result};
+use desk_impulse_core::{*,engine::Control};
+use serde::{Deserialize,Serialize};
+use serde_json::{json,Value};
+use std::{fs,io::{self,Read,Write,BufRead,BufReader},net::{TcpListener,TcpStream,SocketAddr},path::PathBuf,sync::mpsc,time::{Duration,Instant}};
+const MAX:usize=1024*1024;
+#[link(name="bcrypt")]extern "system"{fn BCryptGenRandom(alg:isize,buf:*mut u8,len:u32,flags:u32)->i32;}
+pub fn token()->Result<String>{let mut b=[0u8;32];ensure!(unsafe{BCryptGenRandom(0,b.as_mut_ptr(),32,2)}>=0,"Random source unavailable");Ok(b.iter().map(|x|format!("{x:02x}")).collect())}
+pub fn user_dir()->Result<PathBuf>{
+    let p=PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or_else(||anyhow!("LocalAppData unavailable"))?).join("DeskImpulse");
+    fs::create_dir_all(&p)?;Ok(p)
+}
+fn dir()->Result<PathBuf>{let d=user_dir()?.join("bridge");fs::create_dir_all(&d)?;Ok(d)}
+fn safe_id(s:&str)->bool{!s.is_empty()&&s.len()<=80&&s.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'-')}
+#[derive(Serialize,Deserialize,Clone)]pub struct Endpoint{pub port:u16,pub token:String,pub profile:String}
+fn endpoints()->Result<Vec<Endpoint>>{
+    let mut list=Vec::new();for ent in fs::read_dir(dir()?)?.flatten(){if ent.path().extension().and_then(|x|x.to_str())!=Some("json"){continue}
+        if let Ok(b)=fs::read(ent.path()){if b.len()<4096{if let Ok(e)=serde_json::from_slice::<Endpoint>(&b){if safe_id(&e.profile)&&e.token.len()==64&&e.port>0{list.push(e)}}}}
+    }list.sort_by(|a,b|a.profile.cmp(&b.profile));Ok(list)
+}
+fn read_line(r:impl Read)->Result<Value>{
+    let mut b=Vec::new();BufReader::new(r).take((MAX+1) as u64).read_until(b'\n',&mut b)?;
+    ensure!(!b.is_empty()&&b.len()<=MAX&&b.last()==Some(&b'\n'),"Invalid bridge response");Ok(serde_json::from_slice(&b)?)
+}
+pub fn send(e:&Endpoint,body:Value,timeout:Duration)->Result<Value>{
+    let addr=SocketAddr::from(([127,0,0,1],e.port));let mut socket=TcpStream::connect_timeout(&addr,timeout.min(Duration::from_secs(2)))?;
+    socket.set_read_timeout(Some(timeout))?;socket.set_write_timeout(Some(timeout))?;
+    let request=json!({"token":e.token,"body":body});serde_json::to_writer(&mut socket,&request)?;socket.write_all(b"\n")?;
+    let reply=read_line(socket)?;
+    ensure!(reply["token"].as_str()==Some(e.token.as_str()),"Invalid bridge authentication");
+    ensure!(reply["ok"].as_bool()==Some(true),"Browser rejected action: {}",reply["error"].as_str().unwrap_or("unknown error"));
+    Ok(reply["result"].clone())
+}
+fn send_control(e:&Endpoint,body:Value,c:&Control<'_>)->Result<Value>{
+    c.check().map_err(|s|anyhow!("{s:?}"))?;
+    let remaining=c.deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(12));
+    ensure!(!remaining.is_zero(),"Bridge deadline expired");
+    let result=send(e,body,remaining);
+    c.check().map_err(|s|anyhow!("{s:?}"))?;result
+}
+pub fn tabs(c:&Control<'_>)->Result<Vec<TabId>>{
+    let mut tabs=Vec::new();let mut connected=false;
+    for e in endpoints()?{if let Ok(v)=send_control(&e,json!({"op":"list"}),c){let mut t:Vec<TabId>=serde_json::from_value(v)?;t.retain(|t|t.profile==e.profile);tabs.extend(t);connected=true;}}
+    ensure!(connected,"Chrome bridge disconnected. Load the extension and register its native host.");tabs.sort_by(|a,b|(&a.profile,a.window,a.tab).cmp(&(&b.profile,b.window,b.tab)));Ok(tabs)
+}
+pub fn action(url:&str,profile:Option<&str>,mode:&BrowserMode,fallback:&BrowserMode,selected:Option<&TabId>,c:&Control<'_>)->Result<TabId>{
+    ensure!(valid_web_url(url),"Invalid browser URL");
+    let es=endpoints()?;let mut selected_endpoint=None;
+    if selected.is_some()||matches!(mode,BrowserMode::FocusOnly|BrowserMode::FocusOrOpen){
+        let mut candidates=tabs(c)?;
+        candidates.retain(|t|profile.is_none_or(|p|p==t.profile)&&exact_url(&t.url,url));
+        if let Some(s)=selected{candidates.retain(|t|t.profile==s.profile&&t.session==s.session&&t.window==s.window&&t.tab==s.tab);}
+        if let Some(t)=candidates.first(){
+            let e=es.iter().find(|e|e.profile==t.profile).ok_or_else(||anyhow!("Selected Chrome profile disconnected"))?;
+            return Ok(serde_json::from_value(send_control(e,json!({"op":"focus","tab":t.tab,"window":t.window,"url":t.url,"session":t.session}),c)?)?)
+        }
+        ensure!(selected.is_none()&&*mode!=BrowserMode::FocusOnly,"Exact browser tab not found");
+    }
+    for e in &es{if profile.is_none_or(|p|p==e.profile)&&send_control(e,json!({"op":"ping"}),c).is_ok(){selected_endpoint=Some(e);break}}
+    let e=selected_endpoint.ok_or_else(||anyhow!("Requested Chrome profile is not connected"))?;
+    let mode=if *mode==BrowserMode::FocusOrOpen{fallback}else{mode};
+    let op=match mode{BrowserMode::NewTab=>"new_tab",BrowserMode::NewWindow=>"new_window",BrowserMode::ReplaceTab=>"replace",_=>bail!("Unsupported browser operation")};
+    Ok(serde_json::from_value(send_control(e,json!({"op":op,"url":url}),c)?)?)
+}
+fn native_read(r:&mut impl Read)->Result<Value>{
+    let mut len=[0u8;4];r.read_exact(&mut len)?;let len=u32::from_le_bytes(len) as usize;
+    ensure!(len>0&&len<=MAX,"Invalid native message size");let mut b=vec![0;len];r.read_exact(&mut b)?;Ok(serde_json::from_slice(&b)?)
+}
+fn native_write(w:&mut impl Write,v:&Value)->Result<()>{let b=serde_json::to_vec(v)?;ensure!(b.len()<=MAX,"Native message too large");w.write_all(&(b.len() as u32).to_le_bytes())?;w.write_all(&b)?;w.flush()?;Ok(())}
+fn valid_extension(id:&str)->bool{id.len()==32&&id.bytes().all(|c|(b'a'..=b'p').contains(&c))}
+fn installed_id()->Result<String>{let s=fs::read_to_string(user_dir()?.join("extension-id.txt"))?;ensure!(valid_extension(s.trim()),"Invalid registered extension ID");Ok(s.trim().into())}
+pub fn register(id:&str)->Result<()>{
+    ensure!(valid_extension(id),"Chrome extension ID must be 32 letters a–p");
+    let p=user_dir()?;let exe=std::env::current_exe()?;
+    let manifest=p.join("native-host.json");
+    fs::write(&manifest,serde_json::to_vec_pretty(&json!({"name":"space.deskimpulse.bridge","description":"DeskImpulse local browser bridge","path":exe,"type":"stdio","allowed_origins":[format!("chrome-extension://{id}/")]}))?)?;
+    fs::write(p.join("extension-id.txt"),id)?;
+    let status=std::process::Command::new("reg.exe").args(["add",r"HKCU\Software\Google\Chrome\NativeMessagingHosts\space.deskimpulse.bridge","/ve","/t","REG_SZ","/d"]).arg(&manifest).arg("/f").status()?;
+    ensure!(status.success(),"Could not register Chrome native host");Ok(())
+}
+pub fn unregister()->Result<()>{
+    let status=std::process::Command::new("reg.exe").args(["delete",r"HKCU\Software\Google\Chrome\NativeMessagingHosts\space.deskimpulse.bridge","/f"]).status()?;
+    ensure!(status.success(),"Native host registry removal failed");
+    let p=user_dir()?;for name in ["native-host.json","extension-id.txt"]{let _=fs::remove_file(p.join(name));}Ok(())
+}
+pub fn native_host(origin:&str)->Result<()>{
+    ensure!(origin==format!("chrome-extension://{}/",installed_id()?),"Unrecognized native messaging origin");
+    let (tx,rx)=mpsc::sync_channel::<Value>(8);
+    std::thread::spawn(move||{let stdin=io::stdin();let mut input=stdin.lock();while let Ok(v)=native_read(&mut input){if tx.send(v).is_err(){break}}});
+    let hello=rx.recv_timeout(Duration::from_secs(10))?;let profile=hello["profile"].as_str().ok_or_else(||anyhow!("Missing profile identity"))?.to_owned();
+    ensure!(hello["op"]=="hello"&&safe_id(&profile),"Invalid browser handshake");
+    let listener=TcpListener::bind(("127.0.0.1",0))?;listener.set_nonblocking(true)?;
+    let endpoint=Endpoint{port:listener.local_addr()?.port(),token:token()?,profile:profile.clone()};
+    let path=dir()?.join(format!("{profile}-{}.json",std::process::id()));fs::write(&path,serde_json::to_vec(&endpoint)?)?;
+    struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_file(&self.0);}}let _cleanup=Cleanup(path);
+    let stdout=io::stdout();let mut output=stdout.lock();native_write(&mut output,&json!({"op":"ready"}))?;
+    loop{
+        match rx.try_recv(){Err(mpsc::TryRecvError::Disconnected)=>break,_=>{}}
+        if installed_id().ok().as_deref()!=Some(origin.trim_start_matches("chrome-extension://").trim_end_matches('/')){break}
+        let (mut socket,_)=match listener.accept(){Ok(s)=>s,Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{std::thread::sleep(Duration::from_millis(100));continue},Err(e)=>return Err(e.into())};
+        socket.set_read_timeout(Some(Duration::from_secs(2)))?;socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+        let req=match read_line(&mut socket){Ok(v)=>v,Err(_)=>continue};
+        if req["token"].as_str()!=Some(endpoint.token.as_str()){continue}
+        let body=&req["body"];let op=body["op"].as_str().unwrap_or_default();
+        if !matches!(op,"ping"|"list"|"focus"|"new_tab"|"new_window"|"replace"){continue}
+        if matches!(op,"focus"|"new_tab"|"new_window"|"replace")&&!body["url"].as_str().is_some_and(valid_web_url){continue}
+        let id=token()?;let mut request=body.clone();request["request"]=Value::String(id.clone());native_write(&mut output,&request)?;
+        let response=match rx.recv_timeout(Duration::from_secs(10)){Ok(v) if v["request"]==id=>v,_=>json!({"ok":false,"error":"Browser response timed out"})};
+        let reply=json!({"token":endpoint.token,"ok":response["ok"],"result":response["result"],"error":response["error"]});
+        let _=serde_json::to_writer(&mut socket,&reply);let _=socket.write_all(b"\n");
+    }Ok(())
+}

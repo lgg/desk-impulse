@@ -1,0 +1,75 @@
+let port = null;
+let profile = null;
+let session = null;
+let reconnect = null;
+async function identity() {
+  const saved = await chrome.storage.local.get("profile");
+  if (saved.profile) return saved.profile;
+  const id = crypto.randomUUID();
+  await chrome.storage.local.set({profile:id});
+  return id;
+}
+function asTab(t) { return {profile,session,window:t.windowId,tab:t.id,url:t.url || t.pendingUrl || ""}; }
+function allowed(url) { const u = new URL(url); return ["http:","https:"].includes(u.protocol) && !u.username && !u.password; }
+async function execute(m) {
+  if (m.op === "ping") return true;
+  if (m.op === "list") return (await chrome.tabs.query({})).filter(t => t.id != null && typeof t.url === "string").map(asTab);
+  if (!allowed(m.url)) throw Error("Only HTTP(S) URLs without credentials are allowed");
+  if (m.op === "focus") {
+    if (m.session !== session) throw Error("Browser session changed");
+    const t = await chrome.tabs.get(m.tab);
+    if (t.windowId !== m.window || t.url !== m.url) throw Error("Tab changed or closed");
+    await chrome.tabs.update(t.id,{active:true});
+    await chrome.windows.update(t.windowId,{focused:true});
+    return asTab(await chrome.tabs.get(t.id));
+  }
+  if (m.op === "new_window") {
+    const w=await chrome.windows.create({url:m.url,focused:true});
+    const tabs=await chrome.tabs.query({windowId:w.id,active:true});
+    if (tabs.length!==1) throw Error("New window tab not identifiable");
+    return asTab(tabs[0]);
+  }
+  let w;
+  try { w=await chrome.windows.getLastFocused({windowTypes:["normal"]}); } catch {}
+  if (!w || w.id == null) {
+    if(m.op === "replace") throw Error("No active normal browser window");
+    w=await chrome.windows.create({url:m.url,focused:true});
+    const [t]=await chrome.tabs.query({windowId:w.id,active:true});
+    return asTab(t);
+  }
+  let t;
+  if (m.op === "new_tab") t=await chrome.tabs.create({windowId:w.id,url:m.url,active:true});
+  else if (m.op === "replace") {
+    const [active]=await chrome.tabs.query({windowId:w.id,active:true});
+    if(!active) throw Error("No active tab");
+    t=await chrome.tabs.update(active.id,{url:m.url,active:true});
+  } else throw Error("Unknown operation");
+  await chrome.windows.update(w.id,{focused:true});
+  return asTab(t);
+}
+let retryDelay = 1000;
+async function connect() {
+  if (port) return;
+  profile = await identity();
+  const stored = await chrome.storage.session.get('session');
+  session = stored.session || crypto.randomUUID();
+  await chrome.storage.session.set({session});
+  const p = chrome.runtime.connectNative("space.deskimpulse.bridge");
+  port=p;
+  p.onMessage.addListener(async m => {
+    if(m.op === "ready"){retryDelay=1000;return;}
+    if(typeof m.request !== "string")return;
+    try {const result=await execute(m);p.postMessage({request:m.request,ok:true,result});}
+    catch(e){try{p.postMessage({request:m.request,ok:false,error:String(e.message||"Browser operation failed").slice(0,200)});}catch{}}
+  });
+  p.onDisconnect.addListener(()=>{
+    void chrome.runtime.lastError;
+    if(port===p)port=null;
+    clearTimeout(reconnect);
+    reconnect=setTimeout(connect,retryDelay);retryDelay=Math.min(retryDelay*2,60000);
+  });
+  p.postMessage({op:"hello",profile});
+}
+chrome.runtime.onStartup.addListener(connect);
+chrome.runtime.onInstalled.addListener(connect);
+connect();
