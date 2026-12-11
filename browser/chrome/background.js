@@ -57,6 +57,10 @@ async function execute(m) {
   return asResult(t);
 }
 let retryDelay = 1000;
+let retries=0;
+const MAX_RETRIES=5;
+function scheduleReconnect(){clearTimeout(reconnect);if(retries>=MAX_RETRIES){return;}retries++;reconnect=setTimeout(connect,retryDelay);retryDelay=Math.min(retryDelay*2,30000);}
+function reconnectNow(){clearTimeout(reconnect);retries=0;retryDelay=1000;connect();}
 let connecting=false;
 async function connect() {
   if (port || connecting) return;
@@ -69,7 +73,7 @@ async function connect() {
   const p = chrome.runtime.connectNative("space.deskimpulse.bridge");
   port=p;
   p.onMessage.addListener(async m => {
-    if(m.op === "ready"){retryDelay=1000;return;}
+    if(m.op === "ready"){retryDelay=1000;retries=0;return;}
     if(typeof m.request !== "string")return;
     try {const result=await execute(m);p.postMessage({request:m.request,ok:true,result});}
     catch(e){try{p.postMessage({request:m.request,ok:false,error:String(e.message||"Browser operation failed").slice(0,200)});}catch{}}
@@ -77,16 +81,16 @@ async function connect() {
   p.onDisconnect.addListener(()=>{
     void chrome.runtime.lastError;
     if(port===p)port=null;
-    clearTimeout(reconnect);
-    reconnect=setTimeout(connect,retryDelay);retryDelay=Math.min(retryDelay*2,60000);
+    scheduleReconnect();
   });
   p.postMessage({op:"hello",profile});
-  } catch(e) { port=null; clearTimeout(reconnect); reconnect=setTimeout(connect,retryDelay); retryDelay=Math.min(retryDelay*2,60000); } finally { connecting=false; }
+  } catch(e) { port=null; scheduleReconnect(); } finally { connecting=false; }
 }
 if (typeof module !== "undefined" && module.exports) {
   module.exports = { execute, allowed };
 } else {
-  chrome.runtime.onStartup.addListener(connect);
-  chrome.runtime.onInstalled.addListener(connect);
+  chrome.runtime.onStartup.addListener(reconnectNow);
+  chrome.runtime.onInstalled.addListener(reconnectNow);
+  chrome.action.onClicked.addListener(reconnectNow);
   connect();
 }

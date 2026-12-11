@@ -23,3 +23,7 @@ Hosted Windows is not proof of interactive desktop, physical displays, UAC or in
 ## Known technical limitations requiring verification
 
 Window foreground restrictions and elevation/UIPI are OS-enforced. Native window correlation refuses ambiguity; Terminal aliases and delegated launches may report a failed correlation despite the external application opening. Chromium logical-to-physical geometry can be ambiguous on mixed-DPI displays and must be validated interactively. Display device identity depends on Windows reporting a unique active monitor interface. The source does not claim that every graphics driver or virtual-desktop configuration is supported.
+
+## Responsiveness regression gate
+
+The theme watcher uses registry change notifications rather than periodic repaint. The hidden viewport returns before drawing. Active IPC reads have absolute deadlines; cancellation is checked during active browser reads. Browser reconnect attempts are bounded; clicking the extension icon reconnects explicitly. Slow-peer and cancellation tests verify the read path. Physical resource measurements and real UAC/Chrome responsiveness remain to be measured.

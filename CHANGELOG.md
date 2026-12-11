@@ -1,6 +1,9 @@
 # DeskImpulse v0.1.1
 
-Code audit and reliability update.
+Code audit, responsiveness and reliability update.
+
+- Remove full configuration cloning during UI rendering and action execution; skip rendering when hidden and use theme-change notifications.
+- Bound IPC read duration, make active browser reads cancellable, cap reconnect attempts and avoid unbounded child-process wait.
 
 - Reject late or cancelled action results and invalid workflow output handles.
 - Validate missing window targets, display identities and placement dimensions before saving.

@@ -30,8 +30,8 @@ impl From<R> for Rect {
         Self {
             x: r.left,
             y: r.top,
-            w: r.right - r.left,
-            h: r.bottom - r.top,
+            w: r.right.saturating_sub(r.left),
+            h: r.bottom.saturating_sub(r.top),
         }
     }
 }
@@ -522,10 +522,11 @@ pub fn windows() -> Vec<Window> {
 }
 static HISTORY: OnceLock<Mutex<Vec<WindowId>>> = OnceLock::new();
 extern "system" fn foreground_event(_: Handle, _: u32, hwnd: Hwnd, _: i32, _: i32, _: u32, _: u32) {
-    if let Some(w) = window(hwnd) {
+    if hwnd==0 || unsafe{IsWindowVisible(hwnd)==0 || hwnd==GetShellWindow()} {return;}
+    if let Some(id) = identity(hwnd).filter(|id|id.pid!=unsafe{GetCurrentProcessId()}) {
         if let Ok(mut h) = HISTORY.get_or_init(Default::default).lock() {
-            h.retain(|i| i != &w.id);
-            h.insert(0, w.id);
+            h.retain(|i| i != &id);
+            h.insert(0, id);
             h.truncate(128);
         }
     }
@@ -676,7 +677,7 @@ pub fn place(id: &WindowId, r: Rect) -> Result<()> {
                 0x24,
                 0,
                 (&mut m as *mut MinMaxInfo) as isize,
-                0x2,
+                0x23,
                 100,
                 &mut result,
             );
@@ -1366,4 +1367,46 @@ mod native_regressions {
 
 pub fn seed_foreground() {
     foreground_event(0, 3, unsafe { GetForegroundWindow() }, 0, 0, 0, 0);
+}
+
+pub struct UiInvocation {cursor:[i32;2],cursor_monitor:Handle,foreground:Option<WindowId>,timestamp_ms:u64, source:String, captured:std::time::Instant}
+impl UiInvocation{pub fn expired(&self)->bool{self.captured.elapsed()>Duration::from_secs(5)}}
+pub fn invocation_expired(ctx:&InvocationContext)->bool{(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()as u64).saturating_sub(ctx.timestamp_ms)>5000}
+pub fn capture_ui_invocation()->UiInvocation {capture_invocation("ui")}
+pub fn capture_invocation(source:&str)->UiInvocation {
+    let mut point=Point::default();
+    unsafe{GetCursorPos(&mut point);}
+    let hwnd=unsafe{GetForegroundWindow()};let mut pid=0;unsafe{GetWindowThreadProcessId(hwnd,&mut pid);}
+    let foreground=if pid==unsafe{GetCurrentProcessId()} {HISTORY.get_or_init(Default::default).lock().ok().and_then(|h|h.first().cloned())}else{identity(hwnd)};
+    UiInvocation{cursor:[point.x,point.y],cursor_monitor:unsafe{MonitorFromPoint(point,2)},foreground,timestamp_ms:SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()as u64,source:source.into(),captured:std::time::Instant::now()}
+}
+pub fn resolve_ui_invocation(seed:UiInvocation)->InvocationContext {
+    let foreground=seed.foreground.filter(valid);
+    let foreground_display=foreground.as_ref().and_then(|id|display_of(id.handle as Hwnd));
+    InvocationContext{cursor:seed.cursor,cursor_display:monitor_info(seed.cursor_monitor),foreground,foreground_display,timestamp_ms:seed.timestamp_ms,source:seed.source}
+}
+#[link(name="advapi32")]extern "system"{
+    fn RegOpenKeyExW(key:Handle,sub:*const u16,options:u32,access:u32,out:*mut Handle)->i32;
+    fn RegNotifyChangeKeyValue(key:Handle,subtree:Bool,filter:u32,event:Handle,asynchronous:Bool)->i32;
+    fn RegCloseKey(key:Handle)->i32;
+}
+#[link(name="kernel32")]extern "system"{
+    fn CreateEventW(attributes:*const c_void,manual:Bool,initial:Bool,name:*const u16)->Handle;
+    
+}
+pub fn watch_system_theme(mut update:impl FnMut(bool)->bool)->Result<()> {
+    let mut key=0;let sub=wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let status=unsafe{RegOpenKeyExW(0x80000001u32 as i32 as isize,sub.as_ptr(),0,0x10,&mut key)};
+    ensure!(status==0,"Theme registry key unavailable: {status}");
+    struct Key(Handle);impl Drop for Key{fn drop(&mut self){unsafe{RegCloseKey(self.0);}}}
+    let key=Key(key);
+    let event=Owned(unsafe{CreateEventW(std::ptr::null(),0,0,std::ptr::null())});ensure!(event.0!=0,"Theme notification event unavailable");
+    let mut previous=None;
+    loop {
+        let status=unsafe{RegNotifyChangeKeyValue(key.0,0,4,event.0,1)};
+        ensure!(status==0,"Theme registry notification failed: {status}");
+        let dark=system_dark();
+        if previous!=Some(dark){if !update(dark){return Ok(())}previous=Some(dark);}
+        ensure!(unsafe{WaitForSingleObject(event.0,u32::MAX)}==0,"Theme notification wait failed");
+    }
 }

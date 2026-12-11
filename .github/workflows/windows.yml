@@ -81,7 +81,7 @@ jobs:
           New-Item -ItemType Directory -Force $package, "$package/licenses" | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/desk-impulse.exe "$package/DeskImpulse.exe"
           Copy-Item README.md,CHANGELOG.md "$package/"
-          Copy-Item docs/USER-GUIDE.md,docs/WINDOWS-QA.md "$package/"
+          Copy-Item docs/USER-GUIDE.md,docs/WINDOWS-QA.md,docs/AUDIT-v0.1.1.md,docs/AUDIT-RESPONSIVENESS.md "$package/"
           Copy-Item browser "$package/browser" -Recurse
           Copy-Item assets "$package/assets" -Recurse
           $metadata = cargo metadata --locked --format-version 1 | ConvertFrom-Json

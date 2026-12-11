@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     fs,
-    io::{BufRead, BufReader, Write},
+    io::Write,
     net::TcpListener,
     path::{Path, PathBuf},
     sync::{
@@ -22,6 +22,7 @@ use std::{
 pub enum Job {
     Apply(Settings),
     Run(String, InvocationContext, Option<Sender<Outcome>>),
+    RunUi(String, win::UiInvocation),
     Scan,
     Identify,
     Tabs,
@@ -32,6 +33,7 @@ pub enum Job {
     Unregister,
 }
 pub enum Event {
+    SystemTheme(bool),
     ApplyFailed(String),
     Show,
     Applied(Settings),
@@ -53,6 +55,7 @@ pub struct Client {
     pub initial: Settings,
     pub visible: Arc<AtomicBool>,
     pub paused: bool,
+    pub system_dark: bool,
 }
 impl Client {
     pub fn submit(&self, job: Job) -> bool {
@@ -189,9 +192,9 @@ fn start_hotkeys(jobs: SyncSender<Job>, events: Sender<Event>) -> Result<HotServ
                     if let Some(r) = active.values().find(|r| {
                         r.id == msg.wparam as i32 && !win::RECORDING.load(Ordering::Acquire)
                     }) {
-                        let ctx = win::snapshot_external("hotkey");
+                        let ctx = win::capture_invocation("hotkey");
                         if jobs
-                            .try_send(Job::Run(r.action.clone(), ctx, None))
+                            .try_send(Job::RunUi(r.action.clone(), ctx))
                             .is_err()
                         {
                             let _ = events.send(Event::Status("Action queue is full".into()));
@@ -274,7 +277,7 @@ fn startup(enable: bool) -> Result<()> {
 }
 fn apply(
     candidate: Settings,
-    settings: &Arc<RwLock<Settings>>,
+    settings: &Arc<RwLock<Arc<Settings>>>,
     hot: &HotService,
     paused: bool,
     path: &Path,
@@ -319,13 +322,13 @@ fn apply(
     }
     *settings
         .write()
-        .map_err(|_| anyhow!("Settings lock unavailable"))? = candidate;
+        .map_err(|_| anyhow!("Settings lock unavailable"))? = Arc::new(candidate);
     Ok(())
 }
 fn worker(
     rx: Receiver<Job>,
     events: Sender<Event>,
-    settings: Arc<RwLock<Settings>>,
+    settings: Arc<RwLock<Arc<Settings>>>,
     hot: HotService,
     cancel: Arc<AtomicBool>,
     path: PathBuf,
@@ -333,6 +336,7 @@ fn worker(
 ) {
     let mut platform = Windows::default();
     while let Ok(job) = rx.recv() {
+        let job=match job{Job::RunUi(id,seed)=>{if seed.expired(){continue_run_rejected(None,&events,&id,"Queued shortcut expired");continue;}Job::Run(id,win::resolve_ui_invocation(seed),None)},other=>other};
         let settings_job = matches!(&job, Job::Apply(_) | Job::Import(_));
         let result: Result<()> = (|| {
             match job {
@@ -405,16 +409,14 @@ fn worker(
                     bridge::unregister()?;
                     let _ = events.send(Event::Status("Native host unregistered".into()));
                 }
+                Job::RunUi(..)=>bail!("UI invocation was not normalized"),
                 Job::Run(id, ctx, response) => {
-                    if paused && ctx.source == "hotkey" {
-                        continue_run_rejected(response, &events, &id);
+                    if (ctx.source=="cli" && win::invocation_expired(&ctx)) || (paused && ctx.source == "hotkey") {
+                        continue_run_rejected(response, &events, &id,if paused&&ctx.source=="hotkey"{"Shortcut paused"}else{"Queued CLI request expired"});
                         return Ok(());
                     }
                     cancel.store(false, Ordering::Release);
-                    let s = settings
-                        .read()
-                        .map_err(|_| anyhow!("Settings lock unavailable"))?
-                        .clone();
+                    let s = settings.read().map_err(|_| anyhow!("Settings lock unavailable"))?.clone();
                     let out = engine::run(&mut platform, &s, &id, &ctx, &cancel);
                     if let Some(tx) = response {
                         let _ = tx.send(out.clone());
@@ -476,7 +478,7 @@ fn endpoint_path() -> Result<PathBuf> {
 }
 fn local_server(
     jobs: SyncSender<Job>,
-    settings: Arc<RwLock<Settings>>,
+    settings: Arc<RwLock<Arc<Settings>>>,
     visible: Arc<AtomicBool>,
     events: Sender<Event>,
 ) -> Result<PathBuf> {
@@ -514,19 +516,7 @@ fn local_server(
                 let _slot = ClientSlot(clients);
                 let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
                 let _ = socket.set_write_timeout(Some(Duration::from_secs(2)));
-                let mut line = String::new();
-                if BufReader::new(&mut socket)
-                    .take(65537)
-                    .read_line(&mut line)
-                    .is_err()
-                    || line.len() > 65536
-                    || !line.ends_with('\n')
-                {
-                    return;
-                }
-                let Ok(req) = serde_json::from_str::<Value>(&line) else {
-                    return;
-                };
+                let Ok(req)=bridge::read_socket_frame(&mut socket,Instant::now()+Duration::from_secs(2),None,65536) else {return;};
                 if req["token"].as_str() != Some(endpoint.token.as_str()) {
                     return;
                 }
@@ -573,7 +563,6 @@ fn local_server(
     });
     Ok(path)
 }
-use std::io::Read;
 fn remote(body: Value) -> Result<Value> {
     let path = endpoint_path()?;
     let e: bridge::Endpoint = serde_json::from_slice(&fs::read(path)?)?;
@@ -632,13 +621,16 @@ pub fn main() -> Result<()> {
     }
     let path = config_path()?;
     let (initial, recovered) = config::load(&path)?;
-    let settings = Arc::new(RwLock::new(initial.clone()));
+    let settings = Arc::new(RwLock::new(Arc::new(initial.clone())));
     let (cancel, visible) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(!args.iter().any(|a| a == "--tray"))),
     );
     let (job_tx, job_rx) = mpsc::sync_channel(16);
     let (event_tx, event_rx) = mpsc::channel();
+    let system_dark=win::system_dark();
+    let theme_events=event_tx.clone();
+    std::thread::Builder::new().name("theme-notification".into()).spawn(move||{if let Err(e)=win::watch_system_theme(|dark|theme_events.send(Event::SystemTheme(dark)).is_ok()){let _=theme_events.send(Event::Status(format!("System theme notification unavailable: {e}")));}})?;
     let hot = start_hotkeys(job_tx.clone(), event_tx.clone())?;
     let paused = match hot.set(initial.triggers.clone()) {
         Ok(()) => false,
@@ -677,6 +669,7 @@ pub fn main() -> Result<()> {
         initial,
         visible,
         paused,
+        system_dark,
     };
     let result = ui::run(client);
     let _ = fs::remove_file(endpoint);
@@ -684,8 +677,8 @@ pub fn main() -> Result<()> {
     result
 }
 
-fn continue_run_rejected(response: Option<Sender<Outcome>>, events: &Sender<Event>, id: &str) {
-    let out = Outcome::new(Status::Cancelled, "Shortcut paused");
+fn continue_run_rejected(response: Option<Sender<Outcome>>, events: &Sender<Event>, id: &str, reason:&str) {
+    let out = Outcome::new(Status::Cancelled, reason);
     if let Some(tx) = response {
         let _ = tx.send(out.clone());
     }

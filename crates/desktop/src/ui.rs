@@ -887,6 +887,7 @@ struct Desktop {
     extension_id: String,
     paused: bool,
     theme: Option<bool>,
+    system_dark: bool,
     quit: bool,
     shown: bool,
     _tray: TrayIcon,
@@ -941,6 +942,7 @@ impl Desktop {
             .with_tooltip("DeskImpulse")
             .with_icon(icon)
             .build()?;
+        let client_system_dark=client.system_dark;
         let draft = client.initial.clone();
         let paused = client.paused;
         let shown = client.visible.load(Ordering::Acquire);
@@ -970,6 +972,7 @@ impl Desktop {
             extension_id: String::new(),
             paused,
             theme: None,
+            system_dark: client_system_dark,
             quit: false,
             shown,
             _tray: tray,
@@ -1007,7 +1010,7 @@ impl Desktop {
         let dark = match self.draft.theme {
             Theme::Dark => true,
             Theme::Light => false,
-            Theme::System => win::system_dark(),
+            Theme::System => self.system_dark,
         };
         if self.theme == Some(dark) {
             return;
@@ -1049,9 +1052,12 @@ impl Desktop {
         });
     }
     fn events(&mut self, ctx: &egui::Context) {
-        while let Ok(event) = self.client.events.try_recv() {
+        for index in 0..32 {
+            let Ok(event)=self.client.events.try_recv() else { break };
+            if index==31 {ctx.request_repaint();}
             match event {
-                Event::Show => {}
+                Event::Show => {},
+                Event::SystemTheme(dark)=>self.system_dark=dark,
                 Event::Applied(s) => {
                     if self.pending.as_ref() == Some(&self.draft) {
                         self.draft = s.clone();
@@ -1178,9 +1184,8 @@ impl Desktop {
         let mut duplicate = false;
         let mut delete = false;
         let mut run = false;
-        let snapshot = self.draft.clone();
-        let a = &mut self.draft.actions[index];
-        text_field(ui, "Action name", &mut a.name);
+        text_field(ui, "Action name", &mut self.draft.actions[index].name);
+        let mut edited = std::mem::replace(&mut self.draft.actions[index].action, Action::Workflow { steps: Vec::new() });
         ui.horizontal_wrapped(|ui| {
             duplicate = ui.button(t("Duplicate")).clicked();
             delete = ui.button(t("Delete")).clicked();
@@ -1193,14 +1198,15 @@ impl Desktop {
         });
         edit_action(
             ui,
-            &mut a.action,
-            &snapshot,
+            &mut edited,
+            &self.draft,
             &self.windows,
             &self.displays,
             &self.tabs,
             &mut self.picker_filter,
             &self.icons,
         );
+        self.draft.actions[index].action = edited;
         ui.separator();
         ui.strong(t("Global shortcuts"));
         let mut remove = None;
@@ -1255,7 +1261,7 @@ impl Desktop {
             if self.draft.actions.iter().any(|a|matches!(&a.action,Action::Workflow{steps} if steps.iter().any(|s|s.action==id))||matches!(&a.action,Action::Arrange{selection,..} if selection.outputs.contains(&id))){self.status=t("Remove this action from dependent workflows and layouts first");}else{self.draft.actions.remove(index);self.draft.triggers.retain(|t|t.action!=id);self.action=None;}
         }
         if run {
-            self.submit(Job::Run(id, win::snapshot_external("ui"), None));
+            self.submit(Job::RunUi(id, win::capture_ui_invocation()));
         }
     }
     fn snippets(&mut self, ui: &mut Ui) {
@@ -1590,7 +1596,6 @@ impl Desktop {
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.events(ctx);
-        self.theme(ctx);
         while let Ok(e) = self.menu_events.try_recv() {
             if e.id == self.open.id().clone() {
                 self.client.visible.store(true, Ordering::Release);
@@ -1626,6 +1631,9 @@ impl eframe::App for Desktop {
             }
             self.shown = visible;
         }
+        if !visible || self.quit { return; }
+        self.theme(ctx);
+        let dirty=self.dirty();
         let wide = ctx.input(|i| i.screen_rect().width()) > 750.0;
         let names = ["Actions", "Snippets", "Displays", "Settings", "Diagnostics"];
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
@@ -1641,7 +1649,7 @@ impl eframe::App for Desktop {
                 }
                 if ui
                     .add_enabled(
-                        self.dirty() && self.pending.is_none(),
+                        dirty && self.pending.is_none(),
                         egui::Button::new(t("Save changes")).fill(ACCENT.gamma_multiply(0.55)),
                     )
                     .clicked()
@@ -1649,7 +1657,7 @@ impl eframe::App for Desktop {
                     self.submit(Job::Apply(self.draft.clone()));
                 }
                 if ui
-                    .add_enabled(self.dirty(), egui::Button::new(t("Discard changes")))
+                    .add_enabled(dirty, egui::Button::new(t("Discard changes")))
                     .clicked()
                 {
                     self.draft = self.saved.clone();
@@ -1683,7 +1691,7 @@ impl eframe::App for Desktop {
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(&self.status).weak());
-                if self.dirty() {
+                if dirty {
                     ui.label(RichText::new(t("Unsaved")).color(ACCENT));
                 }
             });
@@ -1704,9 +1712,7 @@ impl eframe::App for Desktop {
                 });
         });
         self.recorder(ctx);
-        if visible && self.draft.theme == Theme::System {
-            ctx.request_repaint_after(Duration::from_secs(1));
-        }
+
     }
 }
 pub fn run(client: Client) -> anyhow::Result<()> {

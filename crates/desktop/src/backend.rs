@@ -159,7 +159,7 @@ fn correlate(
     c: &Control<'_>,
 ) -> Result<Window> {
     // Require a new live window belonging to the actual spawned process; never move an unrelated existing window.
-    let deadline = std::time::Instant::now() + Duration::from_secs(12);
+    let deadline = (std::time::Instant::now() + Duration::from_secs(12)).min(c.deadline);
     while std::time::Instant::now() < deadline {
         interrupted(c)?;
         let mut candidates = win::windows().into_iter().filter(|w| {
@@ -319,8 +319,7 @@ impl Windows {
                 loop {
                     if let Err(status) = c.check() {
                         if let Launched::Child(child) = &mut p {
-                            let _ = child.kill();
-                            let _ = child.wait();
+                            if child.kill().is_ok() { let until=std::time::Instant::now()+Duration::from_millis(250); while std::time::Instant::now()<until {match child.try_wait(){Ok(None)=>std::thread::sleep(Duration::from_millis(10)),_=>break}} }
                         }
                         return Ok(Outcome::new(
                             status,

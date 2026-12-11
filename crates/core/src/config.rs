@@ -62,7 +62,7 @@ pub fn save(path: &Path, s: &Settings, replace: impl Fn(&Path, &Path) -> Result<
         let bt = path.with_extension(format!("bak.{}.{nonce}.tmp", std::process::id()));
         let _backup_cleanup = Cleanup(bt.clone());
         fs::copy(path, &bt)?;
-        fs::File::open(&bt)?.sync_all()?;
+        fs::OpenOptions::new().write(true).open(&bt)?.sync_all()?;
         replace(&bt, &b)?;
     }
     replace(&tmp, path)
