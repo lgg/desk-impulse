@@ -250,7 +250,8 @@ fn matches(w: &Window, exe: &str, elevated: bool) -> bool {
     w.elevated == Some(elevated)
         && (candidate == wanted
             || (!wanted.contains('.') && candidate == format!("{wanted}.exe"))
-            || (wanted == "wt.exe" && candidate == "windowsterminal.exe"))
+            || (matches!(wanted.as_str(), "wt" | "wt.exe")
+                && candidate == "windowsterminal.exe"))
 }
 fn layout_status(confirmed: usize, failures: usize) -> Status {
     if failures == 0 {
@@ -694,15 +695,23 @@ impl Windows {
                     );
                 }
                 interrupted(c)?;
-                let launch_args = terminal_launch_args(executable, args);
-                let Some(p) = launch(executable, &launch_args, cwd, *elevated)? else {
-                    return Ok(Outcome::new(
-                        Status::Partial,
-                        "Application launched without observable process",
-                    )
-                    .with_diagnostic(DiagnosticCode::LaunchUnverified));
+                let probe = if crate::terminal::default_recipe(executable, args) {
+                    Some(crate::terminal::Probe::prepare()?)
+                } else {
+                    None
                 };
-                let w = match correlate(&before, &p, executable, *elevated, c) {
+                interrupted(c)?;
+                let direct_args = terminal_launch_args(executable, args);
+                let launch_args = probe
+                    .as_ref()
+                    .map_or(direct_args.as_slice(), |probe| probe.args.as_slice());
+                let process = launch(executable, launch_args, cwd, *elevated)?;
+                let result = match (probe, process) {
+                    (Some(probe), _process) => probe.wait(*elevated, c),
+                    (None, Some(process)) => correlate(&before, &process, executable, *elevated, c),
+                    (None, None) => Err(anyhow!("Application launched without observable process")),
+                };
+                let w = match result {
                     Ok(w) => w,
                     Err(e) => {
                         interrupted(c)?;
@@ -1239,6 +1248,18 @@ mod mixed_workflow_tests {
         let custom = vec!["-w".into(), "last".into()];
         assert_eq!(terminal_launch_args("wt.exe", &custom), custom);
         assert!(terminal_launch_args("notepad.exe", &[]).is_empty());
+    }
+    #[test]
+    fn terminal_alias_reuses_verified_host_at_requested_elevation() {
+        let w = Window {
+            executable: "WindowsTerminal.exe".into(),
+            elevated: Some(false),
+            ..Default::default()
+        };
+        assert!(matches(&w, "wt", false));
+        assert!(matches(&w, "wt.exe", false));
+        assert!(!matches(&w, "wt", true));
+        assert!(!matches(&w, "C:/other/wt.exe", false));
     }
     #[test]
     fn layout_topology_rejects_changed_geometry_and_duplicate_displays() {

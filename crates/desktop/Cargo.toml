@@ -1,5 +1,6 @@
 [package]
 name = "desk-impulse"
+default-run = "desk-impulse"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

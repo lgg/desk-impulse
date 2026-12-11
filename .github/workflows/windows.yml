@@ -105,6 +105,9 @@ jobs:
         run: |
           cargo build --release --locked --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $probe = Resolve-Path target/x86_64-pc-windows-msvc/release/desk-impulse-terminal-probe.exe
+          $probeVersion = & $probe --version
+          if ($LASTEXITCODE -ne 0 -or "$probeVersion".Trim() -ne 'DeskImpulseTerminalProbe.exe 0.1.10') { throw 'Terminal helper version mismatch' }
           $exe = Resolve-Path target/x86_64-pc-windows-msvc/release/desk-impulse.exe
           $p = Start-Process -FilePath $exe -ArgumentList '--self-test' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Executable self-test failed: $($p.ExitCode)" }
@@ -117,6 +120,7 @@ jobs:
           $package = 'dist/DeskImpulse'
           New-Item -ItemType Directory -Force $package, "$package/licenses" | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/desk-impulse.exe "$package/DeskImpulse.exe"
+          Copy-Item target/x86_64-pc-windows-msvc/release/desk-impulse-terminal-probe.exe "$package/DeskImpulseTerminalProbe.exe"
           Copy-Item README.md,CHANGELOG.md "$package/"
           Copy-Item docs/USER-GUIDE.md,docs/WINDOWS-QA.md,docs/AUDIT-v0.1.1.md,docs/AUDIT-RESPONSIVENESS.md,docs/AUDIT-COMMENTS.md "$package/"
           Copy-Item browser "$package/browser" -Recurse
@@ -140,7 +144,9 @@ jobs:
           git rev-parse HEAD | Set-Content dist/tested-commit.txt -Encoding ascii
           git rev-parse 'HEAD^{tree}' | Set-Content dist/tested-tree.txt -Encoding ascii
           Expand-Archive $archive dist/verify
-          if (!(Test-Path dist/verify/DeskImpulse.exe) -or !(Test-Path dist/verify/browser/chrome/manifest.json)) { throw 'Portable ZIP is missing required files' }
+          if (!(Test-Path dist/verify/DeskImpulse.exe) -or !(Test-Path dist/verify/DeskImpulseTerminalProbe.exe) -or !(Test-Path dist/verify/browser/chrome/manifest.json)) { throw 'Portable ZIP is missing required files' }
+          $probeVersion = & (Resolve-Path dist/verify/DeskImpulseTerminalProbe.exe) --version
+          if ($LASTEXITCODE -ne 0 -or "$probeVersion".Trim() -ne 'DeskImpulseTerminalProbe.exe 0.1.10') { throw 'Packaged Terminal helper version mismatch' }
           $test = Start-Process -FilePath (Resolve-Path dist/verify/DeskImpulse.exe) -ArgumentList '--self-test' -Wait -PassThru
           if ($test.ExitCode -ne 0) { throw 'Packaged executable self-test failed' }
       - uses: actions/upload-artifact@v4

@@ -23,7 +23,7 @@ fn probe_args(path: &Path, port: u16, token: &str) -> Result<Vec<String>> {
         !path.contains([';', '\n', '\r']),
         "Terminal probe path contains unsupported command separators"
     );
-    Ok([
+    Ok(vec![
         "--window".to_owned(),
         "new".into(),
         "new-tab".into(),
@@ -38,8 +38,7 @@ fn probe_args(path: &Path, port: u16, token: &str) -> Result<Vec<String>> {
         "focus-tab".into(),
         "-t".into(),
         "0".into(),
-    ]
-    .to_vec())
+    ])
 }
 pub struct Probe {
     listener: TcpListener,
@@ -83,7 +82,7 @@ impl Probe {
                 Some(c),
                 MAX_RECEIPT,
             );
-            let Ok(receipt) = frame.and_then(|v| Ok(serde_json::from_value::<Receipt>(v)?)) else {
+            let Ok(receipt) = frame.and_then(|v| serde_json::from_value::<Receipt>(v).map_err(Into::into)) else {
                 continue;
             };
             if receipt.token != self.token {
@@ -103,7 +102,18 @@ impl Probe {
             );
             let hwnd = win::Hwnd::try_from(receipt.handle)?;
             ensure!(win::is_terminal_host(hwnd), "Terminal host class unavailable");
-            let w = win::window(hwnd).ok_or_else(|| anyhow!("Terminal host is not accessible"))?;
+            let visible_deadline = deadline.min(Instant::now() + Duration::from_secs(1));
+            let w = loop {
+                c.check().map_err(|status| anyhow!("{status:?}"))?;
+                ensure!(
+                    Instant::now() < visible_deadline,
+                    "Terminal host is not accessible"
+                );
+                if let Some(window) = win::window(hwnd) {
+                    break window;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
             ensure!(
                 receipt_matches(&receipt, &w, elevated, &self.before),
                 "Terminal receipt does not match the live window"
@@ -115,6 +125,7 @@ impl Probe {
             socket.write_all(b"1")?;
             ensure!(win::valid(&w.id), "Terminal window identity changed");
             c.check().map_err(|status| anyhow!("{status:?}"))?;
+            ensure!(Instant::now() < deadline, "Terminal verification timed out");
             return Ok(w);
         }
     }
