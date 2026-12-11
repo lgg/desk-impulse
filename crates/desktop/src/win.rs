@@ -707,28 +707,41 @@ fn window_cached(hwnd: Hwnd, cache: &mut ScanCache) -> Option<Window> {
         })
     }
 }
-pub fn windows() -> Vec<Window> {
+fn complete_windows(completed: bool, windows: Vec<Window>) -> Result<Vec<Window>> {
+    ensure!(completed, "Window enumeration incomplete");
+    Ok(windows)
+}
+fn scan_windows(pid: Option<u32>) -> Result<Vec<Window>> {
     struct Scan {
+        pid: Option<u32>,
         windows: Vec<Window>,
         cache: ScanCache,
     }
     extern "system" fn cb(hwnd: Hwnd, data: isize) -> Bool {
         // SAFETY: EnumWindows calls synchronously with the unique live Scan pointer supplied below.
         let scan = unsafe { &mut *(data as *mut Scan) };
+        if let Some(expected) = scan.pid {
+            let mut pid = 0;
+            if unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } == 0 || pid != expected {
+                return 1;
+            }
+        }
         if let Some(w) = window_cached(hwnd, &mut scan.cache) {
             scan.windows.push(w);
         }
         1
     }
     let mut scan = Scan {
+        pid,
         windows: Vec::new(),
         cache: ScanCache::default(),
     };
     // SAFETY: scan outlives the synchronous enumeration; the callback does not retain its pointer.
-    unsafe {
-        EnumWindows(cb, (&mut scan as *mut Scan) as isize);
-    }
-    scan.windows
+    let completed = unsafe { EnumWindows(cb, (&mut scan as *mut Scan) as isize) };
+    complete_windows(completed != 0, scan.windows)
+}
+pub fn windows() -> Result<Vec<Window>> {
+    scan_windows(None)
 }
 static HISTORY: OnceLock<Mutex<Vec<WindowId>>> = OnceLock::new();
 extern "system" fn foreground_event(_: Handle, _: u32, hwnd: Hwnd, _: i32, _: i32, _: u32, _: u32) {
@@ -774,8 +787,8 @@ impl Drop for Hook {
         }
     }
 }
-pub fn recent() -> Vec<Window> {
-    recent_from(&windows())
+pub fn recent() -> Result<Vec<Window>> {
+    Ok(recent_from(&windows()?))
 }
 pub fn recent_from(windows: &[Window]) -> Vec<Window> {
     let history = HISTORY
@@ -898,21 +911,33 @@ pub fn focus(
         bail!("Windows refused foreground activation")
     }
 }
+pub fn placement_matches(actual: Rect, expected: Rect, resize: bool) -> bool {
+    actual.valid()
+        && expected.valid()
+        && actual.x.abs_diff(expected.x) <= 4
+        && actual.y.abs_diff(expected.y) <= 4
+        && (!resize
+            || (actual.w.abs_diff(expected.w) <= 4 && actual.h.abs_diff(expected.h) <= 4))
+        && actual.w <= expected.w.saturating_add(4)
+        && actual.h <= expected.h.saturating_add(4)
+}
 pub fn place(id: &WindowId, r: Rect, c: &desk_impulse_core::engine::Control<'_>) -> Result<()> {
-    place_tracked(id, r, c).0
+    place_tracked(id, r, false, c).0
 }
 pub fn place_tracked(
     id: &WindowId,
     r: Rect,
+    outer_geometry: bool,
     c: &desk_impulse_core::engine::Control<'_>,
 ) -> (Result<()>, bool) {
     let mut issued = false;
-    let result = place_inner(id, r, c, &mut issued);
+    let result = place_inner(id, r, outer_geometry, c, &mut issued);
     (result, issued)
 }
 fn place_inner(
     id: &WindowId,
     r: Rect,
+    outer_geometry: bool,
     c: &desk_impulse_core::engine::Control<'_>,
     issued: &mut bool,
 ) -> Result<()> {
@@ -954,7 +979,11 @@ fn place_inner(
         if GetWindowRect(h, &mut outer) == 0 {
             return Err(last());
         }
-        let visible = bounds(h).unwrap_or_else(|| outer.into());
+        let visible = if outer_geometry {
+            outer.into()
+        } else {
+            bounds(h).ok_or_else(|| anyhow!("Window bounds unavailable"))?
+        };
         let left = i64::from(visible.x) - i64::from(outer.left);
         let top = i64::from(visible.y) - i64::from(outer.top);
         let right = i64::from(outer.right) - i64::from(visible.x) - i64::from(visible.w);
@@ -1000,11 +1029,14 @@ fn place_inner(
         for _ in 0..30 {
             native_check(c)?;
             ensure!(valid(id), "Window changed during placement");
-            if let Some(actual) = bounds(h) {
-                if actual.x.abs_diff(r.x) <= 4
-                    && actual.y.abs_diff(r.y) <= 4
-                    && (!resize || (actual.w.abs_diff(r.w) <= 4 && actual.h.abs_diff(r.h) <= 4))
-                {
+            let actual = if outer_geometry {
+                let mut rect = R::default();
+                (GetWindowRect(h, &mut rect) != 0).then(|| Rect::from(rect))
+            } else {
+                bounds(h)
+            };
+            if let Some(actual) = actual {
+                if placement_matches(actual, r, resize) {
                     return Ok(());
                 }
             }
@@ -2033,39 +2065,9 @@ mod registry_tests {
     }
 }
 
-pub fn windows_for_pid(pid: u32) -> Vec<Window> {
-    if pid == 0 {
-        return Vec::new();
-    }
-    struct Scan {
-        pid: u32,
-        windows: Vec<Window>,
-        cache: ScanCache,
-    }
-    extern "system" fn cb(hwnd: Hwnd, data: isize) -> Bool {
-        // SAFETY: EnumWindows supplies the unique, live Scan pointer from the enclosing synchronous call.
-        let scan = unsafe { &mut *(data as *mut Scan) };
-        let mut pid = 0;
-        unsafe {
-            GetWindowThreadProcessId(hwnd, &mut pid);
-        }
-        if pid == scan.pid {
-            if let Some(w) = window_cached(hwnd, &mut scan.cache) {
-                scan.windows.push(w);
-            }
-        }
-        1
-    }
-    let mut scan = Scan {
-        pid,
-        windows: Vec::new(),
-        cache: ScanCache::default(),
-    };
-    // SAFETY: scan outlives the synchronous enumeration; the callback does not retain its pointer.
-    unsafe {
-        EnumWindows(cb, (&mut scan as *mut Scan) as isize);
-    }
-    scan.windows
+pub fn windows_for_pid(pid: u32) -> Result<Vec<Window>> {
+    ensure!(pid != 0, "Process identity unavailable");
+    scan_windows(Some(pid))
 }
 pub fn wait_process(handle: Handle, timeout: Duration) -> Result<bool> {
     let ms = timeout.as_millis().clamp(1, u32::MAX as u128 - 1) as u32;
@@ -2274,5 +2276,25 @@ mod display_inventory_tests {
         };
         assert!(complete_displays(true, vec![primary, invalid]).is_err());
         assert!(complete_displays(true, vec![]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod checked_window_scan_tests {
+    use super::*;
+    #[test]
+    fn failed_scan_never_publishes_partial_windows() {
+        let w = Window::default();
+        assert!(complete_windows(false, vec![w.clone()]).is_err());
+        assert_eq!(complete_windows(true, vec![w]).unwrap().len(), 1);
+        assert!(complete_windows(true, vec![]).unwrap().is_empty());
+        assert!(windows_for_pid(0).is_err());
+    }
+    #[test]
+    fn placement_verification_requires_position_and_fit() {
+        let target = Rect { x: 100, y: 200, w: 800, h: 600 };
+        assert!(placement_matches(target, target, true));
+        assert!(!placement_matches(Rect { x: 110, ..target }, target, true));
+        assert!(!placement_matches(Rect { w: 900, ..target }, target, false));
     }
 }
