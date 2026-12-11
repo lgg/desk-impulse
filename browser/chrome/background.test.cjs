@@ -192,10 +192,10 @@ test("workflow layout uses exact unfocused browser window and restores original 
   const req={session:null,tab:1,window:3,url:"https://example.com/?x=1#one"};
   const original=await execute({...req,op:"layout_snapshot",layout:{displays:[native]}});
   const cell={x:960,y:0,w:960,h:1040};
-  const placed=await execute({...req,op:"layout_set",layout:{displays:[native],target:"monitor",expected:original.bounds,cell,restore:null}});
+  const placed=await execute({...req,op:"layout_set_v2",layout:{displays:[native],target:"monitor",expected:original.bounds,cell,restore:null}});
   assert.deepEqual(placed.bounds,cell);
   assert.deepEqual(calls.at(-1),["window",3,{left:960,top:0,width:960,height:1040}]);
-  const restored=await execute({...req,op:"layout_set",layout:{displays:[native],target:"monitor",expected:placed.bounds,cell:null,restore:original}});
+  const restored=await execute({...req,op:"layout_set_v2",layout:{displays:[native],target:"monitor",expected:placed.bounds,cell:null,restore:original}});
   assert.deepEqual(restored.bounds,original.bounds);
 });
 test("workflow layout rejects stale session, changed geometry and ambiguous mapping before mutation",async()=>{
@@ -204,10 +204,10 @@ test("workflow layout rejects stale session, changed geometry and ambiguous mapp
   const req={session:null,tab:1,window:3,url:"https://example.com/?x=1#one"};
   const original=await execute({...req,op:"layout_snapshot",layout:{displays:[native]}});
   const layout={displays:[native],target:"monitor",expected:original.bounds,cell:{x:0,y:0,w:800,h:600},restore:null};
-  await assert.rejects(execute({...req,session:"stale",op:"layout_set",layout}),/session changed/);
-  await assert.rejects(execute({...req,op:"layout_set",layout:{...layout,expected:{...original.bounds,x:99}}}),/geometry changed/);
+  await assert.rejects(execute({...req,session:"stale",op:"layout_set_v2",layout}),/session changed/);
+  await assert.rejects(execute({...req,op:"layout_set_v2",layout:{...layout,expected:{...original.bounds,x:99}}}),/geometry changed/);
   chrome.system.display.getInfo=async()=>[display,display];
-  await assert.rejects(execute({...req,op:"layout_set",layout}),/not unique/);
+  await assert.rejects(execute({...req,op:"layout_set_v2",layout}),/not unique/);
   assert.equal(calls.length,0);
 });
 test("workflow layout refuses non-normal window and verifies rejected geometry",async()=>{
@@ -218,16 +218,16 @@ test("workflow layout refuses non-normal window and verifies rejected geometry",
   const get=chrome.windows.get;
   chrome.windows.get=async id=>({...await get(id),state:"maximized"});
   const layout={displays:[native],target:"monitor",expected:original.bounds,cell:{x:0,y:0,w:800,h:600},restore:null};
-  await assert.rejects(execute({...req,op:"layout_set",layout}),/normal browser window/);
+  await assert.rejects(execute({...req,op:"layout_set_v2",layout}),/normal browser window/);
   assert.equal(calls.length,0);
   chrome.windows.get=get;
   const update=chrome.windows.update;
   chrome.windows.update=async(id,p)=>update(id,{...p,width:p.width+10});
-  const partial=await execute({...req,op:"layout_set",layout});
+  const partial=await execute({...req,op:"layout_set_v2",layout});
   assert.equal(partial.matched,false);
   assert.deepEqual(partial.bounds,{x:0,y:0,w:810,h:600});
   chrome.windows.update=update;
-  const restored=await execute({...req,op:"layout_set",layout:{displays:[native],target:"monitor",expected:partial.bounds,cell:null,restore:original}});
+  const restored=await execute({...req,op:"layout_set_v2",layout:{displays:[native],target:"monitor",expected:partial.bounds,cell:null,restore:original}});
   assert.equal(restored.matched,true);
   assert.deepEqual(restored.bounds,original.bounds);
 });
@@ -239,7 +239,7 @@ test("workflow layout refuses topology changes between preflight and mutation",a
   const original=await execute({...req,op:"layout_snapshot",layout:{displays:[native]}});
   let checks=0;
   chrome.system.display.getInfo=async()=>++checks===1?[display]:[display,display];
-  await assert.rejects(execute({...req,op:"layout_set",layout:{displays:[native],target:"monitor",expected:original.bounds,cell:{x:0,y:0,w:800,h:600},restore:null}}),/not unique/);
+  await assert.rejects(execute({...req,op:"layout_set_v2",layout:{displays:[native],target:"monitor",expected:original.bounds,cell:{x:0,y:0,w:800,h:600},restore:null}}),/not unique/);
   assert.equal(calls.length,0);
 });
 test("workflow layout maps adjacent mixed-DPI cells without overlap",async()=>{
@@ -250,8 +250,8 @@ test("workflow layout maps adjacent mixed-DPI cells without overlap",async()=>{
   chrome.system={display:{getInfo:async()=>[display,scaledBrowser]}};
   const req={session:null,tab:1,window:3,url:"https://example.com/?x=1#one"};
   const original=await execute({...req,op:"layout_snapshot",layout:{displays}});
-  const first=await execute({...req,op:"layout_set",layout:{displays,target:"scaled",expected:original.bounds,cell:{x:1920,y:0,w:961,h:1080},restore:null}});
-  const second=await execute({...req,op:"layout_set",layout:{displays,target:"scaled",expected:first.bounds,cell:{x:2881,y:0,w:959,h:1080},restore:null}});
+  const first=await execute({...req,op:"layout_set_v2",layout:{displays,target:"scaled",expected:original.bounds,cell:{x:1920,y:0,w:961,h:1080},restore:null}});
+  const second=await execute({...req,op:"layout_set_v2",layout:{displays,target:"scaled",expected:first.bounds,cell:{x:2881,y:0,w:959,h:1080},restore:null}});
   assert.equal(first.bounds.x+first.bounds.w,second.bounds.x);
   assert.equal(second.bounds.x+second.bounds.w,3200);
 });
@@ -263,13 +263,42 @@ test("post-update topology failure retains exact observed geometry for safe retr
   const original=await execute({...req,op:"layout_snapshot",layout:{displays:[native]}});
   let checks=0;
   chrome.system.display.getInfo=async()=>++checks<3?[display]:[display,display];
-  const partial=await execute({...req,op:"layout_set",layout:{displays:[native],target:"monitor",expected:original.bounds,cell:{x:200,y:100,w:800,h:600},restore:null}});
+  const partial=await execute({...req,op:"layout_set_v2",layout:{displays:[native],target:"monitor",expected:original.bounds,cell:{x:200,y:100,w:800,h:600},restore:null}});
   assert.equal(partial.matched,false);
   assert.deepEqual(partial.bounds,{x:200,y:100,w:800,h:600});
   assert.equal(calls.length,1);
   chrome.system.display.getInfo=async()=>[display];
   const undo={displays:[native],target:"monitor",expected:partial.bounds,cell:null,restore:original};
   await chrome.windows.update(3,{left:300});
-  await assert.rejects(execute({...req,op:"layout_set",layout:undo}),/geometry changed/);
+  await assert.rejects(execute({...req,op:"layout_set_v2",layout:undo}),/geometry changed/);
   assert.equal(calls.length,2);
+});
+
+test("legacy layout mutation is rejected before touching a window",async()=>{
+  const {calls}=setup();
+  chrome.system={display:{getInfo:async()=>[display]}};
+  const req={session:null,tab:1,window:3,url:"https://example.com/?x=1#one"};
+  const original=await execute({...req,op:"layout_snapshot",layout:{displays:[native]}});
+  await assert.rejects(execute({...req,op:"layout_set",layout:{displays:[native],target:"monitor",expected:original.bounds,cell:{x:200,y:100,w:800,h:600},restore:null}}),/Unknown operation/);
+  assert.equal(calls.length,0);
+});
+test("partial restoration reports new guard geometry for a second undo attempt",async()=>{
+  const {calls}=setup();
+  chrome.system={display:{getInfo:async()=>[display]}};
+  const req={session:null,tab:1,window:3,url:"https://example.com/?x=1#one"};
+  const original=await execute({...req,op:"layout_snapshot",layout:{displays:[native]}});
+  const moved=await execute({...req,op:"layout_set_v2",layout:{displays:[native],target:"monitor",expected:original.bounds,cell:{x:200,y:100,w:800,h:600},restore:null}});
+  const update=chrome.windows.update;
+  chrome.windows.update=async(id,p)=>update(id,{...p,width:p.width+10});
+  const restore={displays:[native],target:"monitor",expected:moved.bounds,cell:null,restore:original};
+  const partial=await execute({...req,op:"layout_set_v2",layout:restore});
+  assert.equal(partial.matched,false);
+  assert.deepEqual(partial.bounds,{...original.bounds,w:original.bounds.w+10});
+  chrome.windows.update=update;
+  const before=calls.length;
+  await assert.rejects(execute({...req,op:"layout_set_v2",layout:restore}),/geometry changed/);
+  assert.equal(calls.length,before);
+  const completed=await execute({...req,op:"layout_set_v2",layout:{...restore,expected:partial.bounds}});
+  assert.equal(completed.matched,true);
+  assert.deepEqual(completed.bounds,original.bounds);
 });

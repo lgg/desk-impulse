@@ -499,7 +499,7 @@ pub fn layout_set(
     let mut result: BrowserLayoutChange = serde_json::from_value(layout_request(
         endpoint,
         tab,
-        "layout_set",
+        "layout_set_v2",
         serde_json::to_value(&mutation)?,
         c,
     )?)?;
@@ -790,7 +790,7 @@ pub fn native_host(origin: &str) -> Result<()> {
                 | "replace"
                 | "place"
                 | "layout_snapshot"
-                | "layout_set"
+                | "layout_set_v2"
         ) {
             continue;
         }
@@ -802,7 +802,7 @@ pub fn native_host(origin: &str) -> Result<()> {
                 | "replace"
                 | "place"
                 | "layout_snapshot"
-                | "layout_set"
+                | "layout_set_v2"
         ) && !body["url"].as_str().is_some_and(valid_web_url)
         {
             continue;

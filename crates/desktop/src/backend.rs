@@ -18,6 +18,21 @@ struct BrowserUndo {
     applied: Rect,
     displays: Vec<Display>,
 }
+impl BrowserUndo {
+    fn from_change(
+        tab: TabId,
+        original: bridge::BrowserLayoutSnapshot,
+        change: &bridge::BrowserLayoutChange,
+        displays: &[Display],
+    ) -> Option<Self> {
+        (change.bounds != original.bounds).then(|| Self {
+            tab,
+            original,
+            applied: change.bounds,
+            displays: displays.to_vec(),
+        })
+    }
+}
 enum PreparedLayout {
     Native(Window),
     Browser(Box<PreparedBrowserLayout>),
@@ -434,9 +449,7 @@ impl Windows {
             if c.check().is_err() {
                 break;
             }
-            if !win::displays()
-                .is_ok_and(|current| same_display_topology(&displays, &current))
-            {
+            if !win::displays().is_ok_and(|current| same_display_topology(&displays, &current)) {
                 failed += 1;
                 break;
             }
@@ -477,14 +490,11 @@ impl Windows {
                             } else {
                                 failed += 1;
                             }
-                            if applied.bounds != original.bounds {
+                            if let Some(entry) =
+                                BrowserUndo::from_change(tab, original, &applied, &displays)
+                            {
                                 changed = true;
-                                browser_undo.push(BrowserUndo {
-                                    tab,
-                                    original,
-                                    applied: applied.bounds,
-                                    displays: displays.clone(),
-                                });
+                                browser_undo.push(entry);
                             }
                         }
                         Err(_) => failed += 1,
@@ -962,7 +972,7 @@ impl Platform for Windows {
         interrupted(c)?;
         match condition {
             Condition::WindowExists(t) => Ok(selected(t, ctx, outputs).is_ok()),
-            Condition::DisplayExists(id) => Ok(named(id).is_ok()),
+            Condition::DisplayExists(id) => Ok(win::displays()?.iter().any(|d| &d.id == id)),
             Condition::UrlExists(url) => {
                 Ok(bridge::tabs(c)?.iter().any(|t| exact_url(&t.url, url)))
             }
@@ -1156,5 +1166,46 @@ mod mixed_workflow_tests {
         );
         selection.outputs.push("missing".into());
         assert!(workflow_layout_targets(&selection, &outputs).is_err());
+    }
+}
+
+#[cfg(test)]
+mod browser_partial_undo_tests {
+    use super::*;
+    #[test]
+    fn confirmed_partial_change_retains_original_and_actual_bounds() {
+        let tab = TabId {
+            profile: "test".into(),
+            session: "session".into(),
+            tab: 1,
+            window: 2,
+            url: "https://example.com/".into(),
+            window_bounds: None,
+            focused: false,
+            created_window: false,
+        };
+        let bounds = Rect {
+            x: 10,
+            y: 20,
+            w: 800,
+            h: 600,
+        };
+        let original = bridge::BrowserLayoutSnapshot {
+            tab: tab.clone(),
+            bounds,
+            display: "display".into(),
+            work: bounds,
+        };
+        let change = bridge::BrowserLayoutChange {
+            tab: tab.clone(),
+            bounds: Rect { x: 30, ..bounds },
+            matched: false,
+        };
+        let entry = BrowserUndo::from_change(tab.clone(), original.clone(), &change, &[]).unwrap();
+        assert_eq!(entry.original.bounds, bounds);
+        assert_eq!(entry.applied, change.bounds);
+        assert!(!change.matched);
+        let unchanged = bridge::BrowserLayoutChange { bounds, ..change };
+        assert!(BrowserUndo::from_change(tab, original, &unchanged, &[]).is_none());
     }
 }

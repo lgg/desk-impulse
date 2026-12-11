@@ -203,7 +203,7 @@ async function execute(m) {
   if (m.op === "list") return (await chrome.tabs.query({})).filter(t=>t.id!=null&&typeof (t.pendingUrl||t.url)==="string").map(asTab);
   if (!allowed(m.url)) throw Error("Only HTTP(S) URLs without credentials are allowed");
   if (m.op === "place") return place(m);
-  if (m.op==="layout_snapshot" || m.op==="layout_set") return layoutOperation(m);
+  if (m.op==="layout_snapshot" || m.op==="layout_set_v2") return layoutOperation(m);
   if (m.op === "focus") {
     const t=await exactTab(m);
     checkDeadline(m);
