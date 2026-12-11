@@ -163,7 +163,7 @@ async function layoutOperation(m) {
     const browser=unique(browserDisplays.filter(d=>inside(current,rect(d.workArea))),"Browser window not contained in a unique work area");
     const native=unique(p.displays.filter(d=>matchesDisplay(d,browser)),"Layout display mapping not unique");
     const mapped=mappedDisplay(p.displays,browserDisplays,native.id);
-    return {bounds:current,display:mapped.native.id,work:mapped.work};
+    return {tab:asTab(await exactTab(m)),bounds:current,display:mapped.native.id,work:mapped.work};
   }
   if (!sameRect(current,p.expected)) throw Error("Browser window geometry changed before layout");
   const {native,work}=mappedDisplay(p.displays,browserDisplays,p.target);
@@ -185,7 +185,7 @@ async function layoutOperation(m) {
   await chrome.windows.update(m.window,{left:desired.x,top:desired.y,width:desired.w,height:desired.h});
   const actual=await normalLayoutWindow(m);
   if (!sameRect(actual,desired)) throw Error("Browser rejected layout cell");
-  return {bounds:actual,display:native.id,work};
+  return {tab:asTab(await exactTab(m)),bounds:actual,display:native.id,work};
 }
 async function execute(m) {
   checkDeadline(m);

@@ -15,6 +15,7 @@ pub struct Windows {
 struct BrowserUndo {
     tab: TabId,
     original: bridge::BrowserLayoutSnapshot,
+    applied: bridge::BrowserLayoutSnapshot,
 }
 enum PreparedLayout {
     Native(Window),
@@ -108,7 +109,12 @@ fn basename(s: &str) -> String {
         .to_lowercase()
 }
 fn terminal_launch_args(executable: &str, args: &[String]) -> Vec<String> {
-    if args.is_empty() && matches!(basename(executable).as_str(), "wt" | "wt.exe" | "windowsterminal.exe") {
+    if args.is_empty()
+        && matches!(
+            basename(executable).as_str(),
+            "wt" | "wt.exe" | "windowsterminal.exe"
+        )
+    {
         vec!["--window".into(), "new".into()]
     } else {
         args.to_vec()
@@ -324,7 +330,7 @@ impl Windows {
         }
         if !undo.is_empty() {
             self.undo = undo;
-                    self.browser_undo.clear();
+            self.browser_undo.clear();
         }
         Outcome::new(
             layout_status(placed, fail),
@@ -351,7 +357,9 @@ impl Windows {
             interrupted(c)?;
             match id {
                 LayoutWindow::Native(id) => {
-                    let w = live.iter().find(|w| w.id == id)
+                    let w = live
+                        .iter()
+                        .find(|w| w.id == id)
                         .ok_or_else(|| anyhow!("Workflow output window is no longer live"))?;
                     if mixed {
                         ensure!(
@@ -367,15 +375,26 @@ impl Windows {
                 }
                 LayoutWindow::Browser(tab) => {
                     if !needle.is_empty() {
-                        ensure!("chrome.exe".contains(&needle), "Browser output does not match executable filter");
+                        ensure!(
+                            "chrome.exe".contains(&needle),
+                            "Browser output does not match executable filter"
+                        );
                     }
                     let endpoint = bridge::layout_endpoint(&tab, c)?;
                     let original = bridge::layout_snapshot(&endpoint, &tab, &displays, c)?;
-                    prepared.push(PreparedLayout::Browser { tab, endpoint, original });
+                    prepared.push(PreparedLayout::Browser {
+                        tab,
+                        endpoint,
+                        original,
+                    });
                 }
             }
         }
         prepared.truncate(selection.count);
+        ensure!(
+            win::displays().iter().any(|d| d == display),
+            "Layout target display changed during preparation"
+        );
         let count = prepared.len();
         let cells = geometry::cells(display.work, layout, count, spacing.0, spacing.1)?;
         let mut native_undo = Vec::new();
@@ -397,7 +416,11 @@ impl Windows {
                         native_undo.push(w);
                     }
                 }
-                PreparedLayout::Browser { tab, endpoint, original } => {
+                PreparedLayout::Browser {
+                    tab,
+                    endpoint,
+                    original,
+                } => {
                     let result = bridge::layout_set(
                         &endpoint,
                         &tab,
@@ -410,12 +433,17 @@ impl Windows {
                         },
                         c,
                     );
-                    if result.is_ok() {
-                        verified.push(LayoutWindow::Browser(tab.clone()));
-                    } else {
-                        failed += 1;
+                    match result {
+                        Ok(applied) => {
+                            verified.push(LayoutWindow::Browser(tab.clone()));
+                            browser_undo.push(BrowserUndo {
+                                tab,
+                                original,
+                                applied,
+                            });
+                        }
+                        Err(_) => failed += 1,
                     }
-                    browser_undo.push(BrowserUndo { tab, original });
                 }
             }
         }
@@ -432,8 +460,10 @@ impl Windows {
                 Status::Success
             }
         });
-        Ok(Outcome::new(status, "Workflow layout completed with verified outputs")
-            .with_output(Output::Layout(verified)))
+        Ok(
+            Outcome::new(status, "Workflow layout completed with verified outputs")
+                .with_output(Output::Layout(verified)),
+        )
     }
     fn perform(
         &mut self,
@@ -818,7 +848,14 @@ impl Windows {
                     let result = (|| -> Result<()> {
                         interrupted(c)?;
                         let endpoint = bridge::layout_endpoint(&entry.tab, c)?;
-                        let current = bridge::layout_snapshot(&endpoint, &entry.tab, &displays, c)?;
+                        let current =
+                            bridge::layout_snapshot(&endpoint, &entry.tab, &displays, c)?;
+                        ensure!(
+                            current.bounds == entry.applied.bounds
+                                && current.display == entry.applied.display
+                                && current.work == entry.applied.work,
+                            "Browser layout changed after application"
+                        );
                         bridge::layout_set(
                             &endpoint,
                             &entry.tab,
@@ -980,5 +1017,68 @@ mod cursor_placement_tests {
         };
         let ctx = InvocationContext::default();
         assert_eq!(placement_cursor(&ctx, area), [500, 400]);
+    }
+}
+
+#[cfg(test)]
+mod mixed_workflow_tests {
+    use super::*;
+    #[test]
+    fn terminal_default_recipe_requests_new_window_but_custom_args_are_preserved() {
+        assert_eq!(terminal_launch_args("wt.exe", &[]), ["--window", "new"]);
+        let custom = vec!["-w".into(), "last".into()];
+        assert_eq!(terminal_launch_args("wt.exe", &custom), custom);
+        assert!(terminal_launch_args("notepad.exe", &[]).is_empty());
+    }
+    #[test]
+    fn mixed_workflow_outputs_keep_order_and_deduplicate_browser_window_identity() {
+        let tab = TabId {
+            profile: "profile".into(),
+            session: "session".into(),
+            window: 4,
+            tab: 1,
+            url: "https://example.com/".into(),
+            window_bounds: None,
+            focused: false,
+            created_window: true,
+        };
+        let other_tab = TabId {
+            tab: 2,
+            ..tab.clone()
+        };
+        let native = WindowId {
+            handle: 10,
+            ..Default::default()
+        };
+        let outputs = BTreeMap::from([
+            ("native".into(), Output::Window(native.clone())),
+            (
+                "browser".into(),
+                Output::Browser {
+                    tab: tab.clone(),
+                    window: None,
+                },
+            ),
+            (
+                "duplicate".into(),
+                Output::Browser {
+                    tab: other_tab,
+                    window: None,
+                },
+            ),
+        ]);
+        let mut selection = WindowSelection {
+            rule: Selection::WorkflowOutputs,
+            count: 2,
+            executable_filter: String::new(),
+            include_minimized: false,
+            outputs: vec!["native".into(), "browser".into(), "duplicate".into()],
+        };
+        assert_eq!(
+            workflow_layout_targets(&selection, &outputs).unwrap(),
+            vec![LayoutWindow::Native(native), LayoutWindow::Browser(tab)]
+        );
+        selection.outputs.push("missing".into());
+        assert!(workflow_layout_targets(&selection, &outputs).is_err());
     }
 }

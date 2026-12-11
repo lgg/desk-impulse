@@ -399,6 +399,7 @@ pub fn place(e: &Endpoint, tab: &TabId, p: BrowserPlacement<'_>, c: &Control<'_>
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct BrowserLayoutSnapshot {
+    pub tab: TabId,
     pub bounds: desk_impulse_core::geometry::Rect,
     pub display: String,
     pub work: desk_impulse_core::geometry::Rect,
@@ -438,7 +439,14 @@ fn layout_request(
         c,
     )?)?;
     ensure!(
-        snapshot.bounds.valid() && snapshot.work.valid() && !snapshot.display.is_empty(),
+        snapshot.tab.profile == tab.profile
+            && snapshot.tab.session == tab.session
+            && snapshot.tab.window == tab.window
+            && snapshot.tab.tab == tab.tab
+            && exact_url(&snapshot.tab.url, &tab.url)
+            && snapshot.bounds.valid()
+            && snapshot.work.valid()
+            && !snapshot.display.is_empty(),
         "Invalid browser layout geometry"
     );
     Ok(snapshot)
@@ -465,13 +473,21 @@ pub fn layout_set(
     mutation: BrowserLayoutMutation<'_>,
     c: &Control<'_>,
 ) -> Result<BrowserLayoutSnapshot> {
-    layout_request(
+    let result = layout_request(
         endpoint,
         tab,
         "layout_set",
-        serde_json::to_value(mutation)?,
+        serde_json::to_value(&mutation)?,
         c,
-    )
+    )?;
+    ensure!(
+        result.display == mutation.target
+            && mutation.restore.is_none_or(|original| {
+                result.bounds == original.bounds && result.work == original.work
+            }),
+        "Browser layout result differs from requested target"
+    );
+    Ok(result)
 }
 fn request_deadline(body: &Value, now: u64) -> Result<Duration> {
     let expires = body["expires_at_ms"]
@@ -740,11 +756,22 @@ pub fn native_host(origin: &str) -> Result<()> {
         let op = body["op"].as_str().unwrap_or_default();
         if !matches!(
             op,
-            "ping" | "list" | "focus" | "new_tab" | "new_window" | "replace" | "place" | "layout_snapshot" | "layout_set"
+            "ping"
+                | "list"
+                | "focus"
+                | "new_tab"
+                | "new_window"
+                | "replace"
+                | "place"
+                | "layout_snapshot"
+                | "layout_set"
         ) {
             continue;
         }
-        if matches!(op, "focus" | "new_tab" | "new_window" | "replace" | "place" | "layout_snapshot" | "layout_set")
+        if matches!(
+            op,
+            "focus" | "new_tab" | "new_window" | "replace" | "place" | "layout_snapshot" | "layout_set"
+        )
             && !body["url"].as_str().is_some_and(valid_web_url)
         {
             continue;
