@@ -81,7 +81,10 @@ pub fn decode(bytes: &[u8]) -> Result<Settings> {
             .as_object_mut()
             .ok_or_else(|| anyhow::anyhow!("Expected settings object"))?;
         let defaults = serde_json::to_value(Settings::default())?;
-        for (k, v) in defaults.as_object().context("Default settings must be an object")? {
+        for (k, v) in defaults
+            .as_object()
+            .context("Default settings must be an object")?
+        {
             if k != "schema" {
                 obj.entry(k.clone()).or_insert_with(|| v.clone());
             }

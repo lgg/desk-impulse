@@ -617,8 +617,14 @@ pub fn snapshot(source: &str) -> InvocationContext {
 pub fn is_foreground(id: &WindowId) -> bool {
     valid(id) && unsafe { GetForegroundWindow() == id.handle as Hwnd }
 }
-fn native_check(c:&desk_impulse_core::engine::Control<'_>)->Result<()> {c.check().map_err(|status|anyhow!("{status:?}"))}
-pub fn focus(id: &WindowId, toggle: bool,c:&desk_impulse_core::engine::Control<'_>) -> Result<()> {
+fn native_check(c: &desk_impulse_core::engine::Control<'_>) -> Result<()> {
+    c.check().map_err(|status| anyhow!("{status:?}"))
+}
+pub fn focus(
+    id: &WindowId,
+    toggle: bool,
+    c: &desk_impulse_core::engine::Control<'_>,
+) -> Result<()> {
     native_check(c)?;
     ensure!(valid(id), "Window is missing or changed");
     let h = id.handle as Hwnd;
@@ -645,10 +651,11 @@ pub fn focus(id: &WindowId, toggle: bool,c:&desk_impulse_core::engine::Control<'
             }
             ensure!(IsIconic(h) == 0, "Window did not restore");
         }
-        native_check(c)?;ensure!(valid(id),"Window changed during focus");
+        native_check(c)?;
+        ensure!(valid(id), "Window changed during focus");
         SetForegroundWindow(h);
         for _ in 0..15 {
-                native_check(c)?;
+            native_check(c)?;
             if GetForegroundWindow() == h && valid(id) {
                 return Ok(());
             }
@@ -657,7 +664,7 @@ pub fn focus(id: &WindowId, toggle: bool,c:&desk_impulse_core::engine::Control<'
         bail!("Windows refused foreground activation")
     }
 }
-pub fn place(id: &WindowId, r: Rect,c:&desk_impulse_core::engine::Control<'_>) -> Result<()> {
+pub fn place(id: &WindowId, r: Rect, c: &desk_impulse_core::engine::Control<'_>) -> Result<()> {
     native_check(c)?;
     ensure!(
         valid(id) && r.valid(),
@@ -737,7 +744,7 @@ pub fn place(id: &WindowId, r: Rect,c:&desk_impulse_core::engine::Control<'_>) -
             return Err(last());
         }
         for _ in 0..30 {
-                native_check(c)?;
+            native_check(c)?;
             ensure!(valid(id), "Window changed during placement");
             if let Some(actual) = bounds(h) {
                 if (actual.x - r.x).abs() <= 4
@@ -752,7 +759,7 @@ pub fn place(id: &WindowId, r: Rect,c:&desk_impulse_core::engine::Control<'_>) -
         bail!("Window rejected requested bounds or did not respond")
     }
 }
-pub fn restore_state(w: &Window,c:&desk_impulse_core::engine::Control<'_>) -> Result<()> {
+pub fn restore_state(w: &Window, c: &desk_impulse_core::engine::Control<'_>) -> Result<()> {
     native_check(c)?;
     ensure!(valid(&w.id), "Window closed");
     let h = w.id.handle as Hwnd;
@@ -765,7 +772,7 @@ pub fn restore_state(w: &Window,c:&desk_impulse_core::engine::Control<'_>) -> Re
             return Ok(());
         }
         for _ in 0..15 {
-                native_check(c)?;
+            native_check(c)?;
             if (w.minimized && IsIconic(h) != 0) || (w.maximized && IsZoomed(h) != 0) {
                 return Ok(());
             }
@@ -841,19 +848,62 @@ extern "system" {
         param: *const c_void,
     ) -> Hwnd;
 }
-static CLIP_OWNER:std::sync::atomic::AtomicIsize=std::sync::atomic::AtomicIsize::new(0);
+static CLIP_OWNER: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 // Must be constructed and destroyed on the existing Win32 message-loop thread.
-pub struct ClipboardOwner{hwnd:Hwnd,_thread:std::marker::PhantomData<std::rc::Rc<()>>}
-impl ClipboardOwner{
-    pub fn create()->Result<Self>{
-        let hwnd=unsafe{CreateWindowExW(0,wide("STATIC").as_ptr(),wide("DeskImpulse Clipboard").as_ptr(),0,0,0,0,0,-3,0,0,std::ptr::null())};
-        ensure!(hwnd!=0,"Clipboard owner window creation failed");
-        if CLIP_OWNER.compare_exchange(0,hwnd,std::sync::atomic::Ordering::AcqRel,std::sync::atomic::Ordering::Acquire).is_err(){unsafe{DestroyWindow(hwnd);}bail!("Clipboard owner already exists");}
-        Ok(Self{hwnd,_thread:std::marker::PhantomData})
+pub struct ClipboardOwner {
+    hwnd: Hwnd,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+impl ClipboardOwner {
+    pub fn create() -> Result<Self> {
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                wide("DeskImpulse Clipboard").as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                -3,
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        ensure!(hwnd != 0, "Clipboard owner window creation failed");
+        if CLIP_OWNER
+            .compare_exchange(
+                0,
+                hwnd,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            unsafe {
+                DestroyWindow(hwnd);
+            }
+            bail!("Clipboard owner already exists");
+        }
+        Ok(Self {
+            hwnd,
+            _thread: std::marker::PhantomData,
+        })
     }
 }
-impl Drop for ClipboardOwner{fn drop(&mut self){CLIP_OWNER.store(0,std::sync::atomic::Ordering::Release);unsafe{DestroyWindow(self.hwnd);}}}
-fn clipboard_owner()->Hwnd{CLIP_OWNER.load(std::sync::atomic::Ordering::Acquire)}
+impl Drop for ClipboardOwner {
+    fn drop(&mut self) {
+        CLIP_OWNER.store(0, std::sync::atomic::Ordering::Release);
+        unsafe {
+            DestroyWindow(self.hwnd);
+        }
+    }
+}
+fn clipboard_owner() -> Hwnd {
+    CLIP_OWNER.load(std::sync::atomic::Ordering::Acquire)
+}
 pub fn atomic_replace(from: &Path, to: &Path) -> Result<()> {
     unsafe {
         if MoveFileExW(
@@ -1705,19 +1755,35 @@ pub fn wait_process(handle: Handle, timeout: Duration) -> Result<bool> {
     }
 }
 
-#[cfg(test)]mod clipboard_owner_tests{
+#[cfg(test)]
+mod clipboard_owner_tests {
     use super::*;
-    #[test]fn clipboard_owner_answers_messages_on_owning_thread(){
-        let (tx,rx)=std::sync::mpsc::channel();
-        let thread=std::thread::spawn(move||{
-            let owner=ClipboardOwner::create().unwrap();let mut msg=Msg::default();
-            unsafe{PeekMessageW(&mut msg,0,0,0,0);}
-            tx.send((owner.hwnd,unsafe{GetCurrentThreadId()})).unwrap();
-            while unsafe{GetMessageW(&mut msg,0,0,0)}>0{unsafe{TranslateMessage(&msg);DispatchMessageW(&msg);}}
+    #[test]
+    fn clipboard_owner_answers_messages_on_owning_thread() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let owner = ClipboardOwner::create().unwrap();
+            let mut msg = Msg::default();
+            unsafe {
+                PeekMessageW(&mut msg, 0, 0, 0, 0);
+            }
+            tx.send((owner.hwnd, unsafe { GetCurrentThreadId() }))
+                .unwrap();
+            while unsafe { GetMessageW(&mut msg, 0, 0, 0) } > 0 {
+                unsafe {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
         });
-        let (hwnd,id)=rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        let mut result=0usize;let answered=unsafe{SendMessageTimeoutW(hwnd,0,0,0,0x23,500,&mut result)};
-        unsafe{PostThreadMessageW(id,0x12,0,0);}
-        thread.join().unwrap();assert_ne!(answered,0);assert_eq!(clipboard_owner(),0);
+        let (hwnd, id) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let mut result = 0usize;
+        let answered = unsafe { SendMessageTimeoutW(hwnd, 0, 0, 0, 0x23, 500, &mut result) };
+        unsafe {
+            PostThreadMessageW(id, 0x12, 0, 0);
+        }
+        thread.join().unwrap();
+        assert_ne!(answered, 0);
+        assert_eq!(clipboard_owner(), 0);
     }
 }
