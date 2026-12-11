@@ -267,8 +267,12 @@ fn correlate(
 }
 fn same_display_topology(expected: &[Display], actual: &[Display]) -> bool {
     expected.len() == actual.len()
-        && expected.iter().all(|d| actual.iter().filter(|other| *other == d).count() == 1)
-        && actual.iter().all(|d| expected.iter().filter(|other| *other == d).count() == 1)
+        && expected
+            .iter()
+            .all(|d| actual.iter().filter(|other| *other == d).count() == 1)
+        && actual
+            .iter()
+            .all(|d| expected.iter().filter(|other| *other == d).count() == 1)
 }
 fn workflow_layout_targets(
     selection: &WindowSelection,
