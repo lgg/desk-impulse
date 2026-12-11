@@ -25,15 +25,20 @@ pub fn read(path: &Path) -> Result<Settings> {
 pub fn backup_path(path: &Path) -> PathBuf {
     path.with_extension("json.bak")
 }
-fn not_found(e:&anyhow::Error)->bool{e.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::NotFound)}
+fn not_found(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
 pub fn load(path: &Path) -> Result<(Settings, bool)> {
-    match read(path){
-        Ok(s)=>Ok((s,false)),
-        Err(primary)=>match read(&backup_path(path)){
-            Ok(s)=>Ok((s,true)),
-            Err(backup) if not_found(&primary)&&not_found(&backup)=>Ok((Settings::default(),false)),
-            Err(backup)=>Err(backup.context("Settings and recovery backup are unreadable")),
-        }
+    match read(path) {
+        Ok(s) => Ok((s, false)),
+        Err(primary) => match read(&backup_path(path)) {
+            Ok(s) => Ok((s, true)),
+            Err(backup) if not_found(&primary) && not_found(&backup) => {
+                Ok((Settings::default(), false))
+            }
+            Err(backup) => Err(backup.context("Settings and recovery backup are unreadable")),
+        },
     }
 }
 pub fn save(path: &Path, s: &Settings, replace: impl Fn(&Path, &Path) -> Result<()>) -> Result<()> {
@@ -70,10 +75,7 @@ pub fn save(path: &Path, s: &Settings, replace: impl Fn(&Path, &Path) -> Result<
     written?;
     let previous = match read_bytes(path) {
         Ok(bytes) => Some(bytes),
-        Err(e) if not_found(&e) =>
-        {
-            None
-        }
+        Err(e) if not_found(&e) => None,
         Err(e) => {
             return Err(e.context("Cannot read previous settings safely; refusing replacement"))
         }
@@ -219,7 +221,7 @@ mod recovery_tests {
                 .as_nanos()
         ));
         let path = root.join("settings.json");
-        assert_eq!(load(&path).unwrap(),(Settings::default(),false));
+        assert_eq!(load(&path).unwrap(), (Settings::default(), false));
         fs::create_dir_all(&path).unwrap();
         let calls = std::cell::Cell::new(0);
         assert!(save(&path, &Settings::default(), |_, _| {

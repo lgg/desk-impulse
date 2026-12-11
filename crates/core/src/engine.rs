@@ -122,7 +122,7 @@ pub fn run(
     let mut previous = false;
     let mut failed = false;
     let mut executed = 0;
-    let mut completed=0;
+    let mut completed = 0;
     let mut last: Option<(String, Output)> = None;
     for step in steps {
         if let Err(s) = control.check() {
@@ -160,7 +160,15 @@ pub fn run(
                 previous = false;
                 failed = true;
                 if !step.continue_on_error {
-                    return Outcome::new(if completed>0{Status::Partial}else{Status::Failed},"Workflow condition failed").with_diagnostic(DiagnosticCode::WorkflowFailed);
+                    return Outcome::new(
+                        if completed > 0 {
+                            Status::Partial
+                        } else {
+                            Status::Failed
+                        },
+                        "Workflow condition failed",
+                    )
+                    .with_diagnostic(DiagnosticCode::WorkflowFailed);
                 }
                 continue;
             }
@@ -178,7 +186,9 @@ pub fn run(
         );
         executed += 1;
         previous = outcome.status == Status::Success;
-        if matches!(outcome.status,Status::Success|Status::Partial){completed+=1;}
+        if matches!(outcome.status, Status::Success | Status::Partial) {
+            completed += 1;
+        }
         if let Some(output) = outcome
             .output
             .clone()
@@ -190,7 +200,13 @@ pub fn run(
         if !previous {
             failed = true;
             if !step.continue_on_error || outcome.status == Status::Cancelled {
-                if outcome.status==Status::Failed&&completed>0{return Outcome::new(Status::Partial,"Workflow stopped after earlier completed steps").with_diagnostic(DiagnosticCode::WorkflowFailed);}
+                if outcome.status == Status::Failed && completed > 0 {
+                    return Outcome::new(
+                        Status::Partial,
+                        "Workflow stopped after earlier completed steps",
+                    )
+                    .with_diagnostic(DiagnosticCode::WorkflowFailed);
+                }
                 return outcome;
             }
         }

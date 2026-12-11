@@ -587,7 +587,9 @@ fn window_cached(hwnd: Hwnd, cache: &mut ScanCache) -> Option<Window> {
             return None;
         }
         let mut pid = 0;
-        if GetWindowThreadProcessId(hwnd,&mut pid)==0||pid==0{return None;}
+        if GetWindowThreadProcessId(hwnd, &mut pid) == 0 || pid == 0 {
+            return None;
+        }
         if pid == GetCurrentProcessId() {
             return None;
         }
@@ -624,9 +626,11 @@ fn window_cached(hwnd: Hwnd, cache: &mut ScanCache) -> Option<Window> {
             .as_ref()?;
         let rect = normal_bounds(hwnd, monitor)?;
         let display = monitor.id.clone();
-        let observed_generation=generation(hwnd);
-        let mut current_pid=0;
-        if GetWindowThreadProcessId(hwnd,&mut current_pid)==0||current_pid!=pid{return None;}
+        let observed_generation = generation(hwnd);
+        let mut current_pid = 0;
+        if GetWindowThreadProcessId(hwnd, &mut current_pid) == 0 || current_pid != pid {
+            return None;
+        }
         Some(Window {
             id: WindowId {
                 handle: hwnd as u64,
@@ -950,13 +954,23 @@ pub fn restore_state(w: &Window, c: &desk_impulse_core::engine::Control<'_>) -> 
     }
     bail!("Window state was not restored")
 }
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum ClipboardEffect{Copied,ClearedButCopyFailed}
-fn clipboard_result(cleared:bool,copied:bool)->Result<ClipboardEffect>{
-    ensure!(cleared,"Windows refused to clear clipboard");
-    Ok(if copied{ClipboardEffect::Copied}else{ClipboardEffect::ClearedButCopyFailed})
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardEffect {
+    Copied,
+    ClearedButCopyFailed,
 }
-pub fn clipboard(text: &str, control: &desk_impulse_core::engine::Control<'_>) -> Result<ClipboardEffect> {
+fn clipboard_result(cleared: bool, copied: bool) -> Result<ClipboardEffect> {
+    ensure!(cleared, "Windows refused to clear clipboard");
+    Ok(if copied {
+        ClipboardEffect::Copied
+    } else {
+        ClipboardEffect::ClearedButCopyFailed
+    })
+}
+pub fn clipboard(
+    text: &str,
+    control: &desk_impulse_core::engine::Control<'_>,
+) -> Result<ClipboardEffect> {
     ensure!(!text.contains('\0'), "Clipboard text contains NUL");
     let utf: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
     unsafe {
@@ -998,11 +1012,13 @@ pub fn clipboard(text: &str, control: &desk_impulse_core::engine::Control<'_>) -
             GlobalFree(mem);
             bail!("Clipboard operation interrupted");
         }
-        let cleared=EmptyClipboard()!=0;
-        let copied=cleared&&SetClipboardData(13,mem)!=0;
+        let cleared = EmptyClipboard() != 0;
+        let copied = cleared && SetClipboardData(13, mem) != 0;
         CloseClipboard();
-        if !copied{GlobalFree(mem);}
-        clipboard_result(cleared,copied)
+        if !copied {
+            GlobalFree(mem);
+        }
+        clipboard_result(cleared, copied)
     }
 }
 #[link(name = "user32")]
@@ -1716,8 +1732,8 @@ extern "system" {
 }
 #[link(name = "kernel32")]
 extern "system" {
-    fn SetEvent(event:Handle)->Bool;
-    fn WaitForMultipleObjects(count:u32,handles:*const Handle,all:Bool,ms:u32)->u32;
+    fn SetEvent(event: Handle) -> Bool;
+    fn WaitForMultipleObjects(count: u32, handles: *const Handle, all: Bool, ms: u32) -> u32;
     fn CreateEventW(
         attributes: *const c_void,
         manual: Bool,
@@ -1727,15 +1743,35 @@ extern "system" {
 
 }
 pub struct ThemeStop(std::sync::Arc<Owned>);
-impl ThemeStop{
-    pub fn new()->Result<Self>{let event=Owned(unsafe{CreateEventW(std::ptr::null(),1,0,std::ptr::null())});ensure!(event.0!=0,"Theme stop event unavailable");Ok(Self(std::sync::Arc::new(event)))}
-    pub fn handle(&self)->std::sync::Arc<Owned>{self.0.clone()}
+impl ThemeStop {
+    pub fn new() -> Result<Self> {
+        let event = Owned(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) });
+        ensure!(event.0 != 0, "Theme stop event unavailable");
+        Ok(Self(std::sync::Arc::new(event)))
+    }
+    pub fn handle(&self) -> std::sync::Arc<Owned> {
+        self.0.clone()
+    }
 }
-impl Drop for ThemeStop{fn drop(&mut self){unsafe{SetEvent(self.0.0);}}}
-fn theme_wait(change:Handle,stop:Handle)->Result<bool>{
-    let handles=[stop,change];match unsafe{WaitForMultipleObjects(2,handles.as_ptr(),0,u32::MAX)}{0=>Ok(false),1=>Ok(true),_=>Err(last())}
+impl Drop for ThemeStop {
+    fn drop(&mut self) {
+        unsafe {
+            SetEvent(self.0 .0);
+        }
+    }
 }
-pub fn watch_system_theme(stop:std::sync::Arc<Owned>,mut update: impl FnMut(bool) -> bool) -> Result<()> {
+fn theme_wait(change: Handle, stop: Handle) -> Result<bool> {
+    let handles = [stop, change];
+    match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX) } {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(last()),
+    }
+}
+pub fn watch_system_theme(
+    stop: std::sync::Arc<Owned>,
+    mut update: impl FnMut(bool) -> bool,
+) -> Result<()> {
     let mut key = 0;
     let sub = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
     let status = unsafe {
@@ -1770,7 +1806,9 @@ pub fn watch_system_theme(stop:std::sync::Arc<Owned>,mut update: impl FnMut(bool
             }
             previous = Some(dark);
         }
-        if !theme_wait(event.0,stop.0)?{return Ok(());}
+        if !theme_wait(event.0, stop.0)? {
+            return Ok(());
+        }
     }
 }
 
@@ -1984,23 +2022,37 @@ mod window_change_tests {
 }
 
 #[cfg(test)]
-mod theme_shutdown_tests{
+mod theme_shutdown_tests {
     use super::*;
-    #[test]fn stop_event_releases_wait_without_registry_change(){
-        let stop=ThemeStop::new().unwrap();let stop_handle=stop.handle();
-        let change=Owned(unsafe{CreateEventW(std::ptr::null(),0,0,std::ptr::null())});assert_ne!(change.0,0);
-        let(tx,rx)=std::sync::mpsc::channel();
-        let worker=std::thread::spawn(move||{tx.send(theme_wait(change.0,stop_handle.0)).unwrap();});
-        drop(stop);assert!(!rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap());worker.join().unwrap();
+    #[test]
+    fn stop_event_releases_wait_without_registry_change() {
+        let stop = ThemeStop::new().unwrap();
+        let stop_handle = stop.handle();
+        let change = Owned(unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) });
+        assert_ne!(change.0, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            tx.send(theme_wait(change.0, stop_handle.0)).unwrap();
+        });
+        drop(stop);
+        assert!(!rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap());
+        worker.join().unwrap();
     }
 }
 
 #[cfg(test)]
-mod clipboard_effect_tests{
+mod clipboard_effect_tests {
     use super::*;
-    #[test]fn clipboard_clear_is_distinct_from_rejected_clear_and_successful_copy(){
-        assert!(clipboard_result(false,false).is_err());
-        assert_eq!(clipboard_result(true,false).unwrap(),ClipboardEffect::ClearedButCopyFailed);
-        assert_eq!(clipboard_result(true,true).unwrap(),ClipboardEffect::Copied);
+    #[test]
+    fn clipboard_clear_is_distinct_from_rejected_clear_and_successful_copy() {
+        assert!(clipboard_result(false, false).is_err());
+        assert_eq!(
+            clipboard_result(true, false).unwrap(),
+            ClipboardEffect::ClearedButCopyFailed
+        );
+        assert_eq!(
+            clipboard_result(true, true).unwrap(),
+            ClipboardEffect::Copied
+        );
     }
 }

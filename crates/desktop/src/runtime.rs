@@ -929,7 +929,7 @@ fn local_server(
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let endpoint = bridge::Endpoint::new(listener.local_addr()?.port(), "desktop".into())?;
     let path = endpoint_path()?;
-    bridge::publish_endpoint(&path,&endpoint)?;
+    bridge::publish_endpoint(&path, &endpoint)?;
     let port = endpoint.port;
     std::thread::Builder::new()
         .name("ipc-listener".into())
@@ -1124,14 +1124,14 @@ pub fn main() -> Result<()> {
     let event_rx = event_tx.clone();
     let system_dark = win::system_dark();
     let theme_events = event_tx.clone();
-    let theme_stop=win::ThemeStop::new()?;
-    let theme_handle=theme_stop.handle();
+    let theme_stop = win::ThemeStop::new()?;
+    let theme_handle = theme_stop.handle();
     std::thread::Builder::new()
         .name("theme-notification".into())
         .spawn(move || {
-            if let Err(e) =
-                win::watch_system_theme(theme_handle,|dark| theme_events.send(Event::SystemTheme(dark)).is_ok())
-            {
+            if let Err(e) = win::watch_system_theme(theme_handle, |dark| {
+                theme_events.send(Event::SystemTheme(dark)).is_ok()
+            }) {
                 let _ = theme_events.send(Event::Status(format!(
                     "System theme notification unavailable: {e}"
                 )));

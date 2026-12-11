@@ -108,7 +108,15 @@ fn matches(w: &Window, exe: &str, elevated: bool) -> bool {
             || (!wanted.contains('.') && candidate == format!("{wanted}.exe"))
             || (wanted == "wt.exe" && candidate == "windowsterminal.exe"))
 }
-fn clipboard_outcome(effect:win::ClipboardEffect)->Outcome{match effect{win::ClipboardEffect::Copied=>Outcome::success("Snippet copied"),win::ClipboardEffect::ClearedButCopyFailed=>Outcome::new(Status::Partial,"Clipboard cleared; copy failed").with_diagnostic(DiagnosticCode::ClipboardCleared)}}
+fn clipboard_outcome(effect: win::ClipboardEffect) -> Outcome {
+    match effect {
+        win::ClipboardEffect::Copied => Outcome::success("Snippet copied"),
+        win::ClipboardEffect::ClearedButCopyFailed => {
+            Outcome::new(Status::Partial, "Clipboard cleared; copy failed")
+                .with_diagnostic(DiagnosticCode::ClipboardCleared)
+        }
+    }
+}
 fn existing_placement(
     placement: Option<&Placement>,
     effect: win::FocusEffect,
@@ -285,7 +293,7 @@ impl Windows {
                     .find(|s| &s.id == snippet)
                     .ok_or_else(|| anyhow!("Snippet missing"))?
                     .text;
-                Ok(clipboard_outcome(win::clipboard(text,c)?))
+                Ok(clipboard_outcome(win::clipboard(text, c)?))
             }
             Action::Focus {
                 window,
@@ -768,11 +776,21 @@ mod focus_effect_tests {
     }
 }
 
-#[cfg(test)]mod clipboard_outcome_tests{
+#[cfg(test)]
+mod clipboard_outcome_tests {
     use super::*;
-    #[test]fn confirmed_clipboard_clear_has_typed_public_partial_outcome(){
-        let outcome=clipboard_outcome(win::ClipboardEffect::ClearedButCopyFailed).redacted();
-        assert_eq!(outcome.status,Status::Partial);assert_eq!(outcome.diagnostic,Some(DiagnosticCode::ClipboardCleared));assert_eq!(outcome.message,"Clipboard was cleared, but Windows refused the new text");
-        assert_eq!(clipboard_outcome(win::ClipboardEffect::Copied).status,Status::Success);
+    #[test]
+    fn confirmed_clipboard_clear_has_typed_public_partial_outcome() {
+        let outcome = clipboard_outcome(win::ClipboardEffect::ClearedButCopyFailed).redacted();
+        assert_eq!(outcome.status, Status::Partial);
+        assert_eq!(outcome.diagnostic, Some(DiagnosticCode::ClipboardCleared));
+        assert_eq!(
+            outcome.message,
+            "Clipboard was cleared, but Windows refused the new text"
+        );
+        assert_eq!(
+            clipboard_outcome(win::ClipboardEffect::Copied).status,
+            Status::Success
+        );
     }
 }
