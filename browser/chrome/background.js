@@ -43,8 +43,13 @@ function allowed(url) {
   const u = new URL(url);
   return ["http:","https:"].includes(u.protocol) && !u.username && !u.password;
 }
-async function focusWindow(id, m) {
+async function focusWindow(id, m, expectedTab) {
   const w = await chrome.windows.get(id);
+  const latest=await chrome.tabs.get(expectedTab.id);
+  if (latest.id!==expectedTab.id || latest.windowId!==id || !latest.active ||
+      (latest.pendingUrl||latest.url)!==(expectedTab.pendingUrl||expectedTab.url)) {
+    throw Error("Browser tab changed before window focus");
+  }
   checkDeadline(m);
   if (w.focused && w.state!=="minimized") return;
   await chrome.windows.update(id, w.state === "minimized" ? {state:"normal",focused:true} : {focused:true});
@@ -104,26 +109,27 @@ async function place(m) {
   const t=await exactTab(m);
   const w=await chrome.windows.get(t.windowId);
   if (!t.active || !w.focused || w.type && w.type!=="normal") throw Error("Browser window no longer active");
-  const displays=await chrome.system.display.getInfo();
-  const bounds=placementBounds(m.placement,displays,activeBounds(w));
-  checkDeadline(m);
-  const latest=await exactTab(m);
-  const latestWindow=await chrome.windows.get(m.window);
-  if (!latest.active || !latestWindow.focused) throw Error("Browser tab no longer active");
+  let displays=await chrome.system.display.getInfo();
+  let latestWindow=await chrome.windows.get(m.window);
+  let latest=await exactTab(m);
+  if (!latest.active || !latestWindow.focused || latestWindow.type && latestWindow.type!=="normal") throw Error("Browser tab no longer active");
+  let bounds=placementBounds(m.placement,displays,activeBounds(latestWindow));
   if (latestWindow.state!=="normal") {
     checkDeadline(m);
     await chrome.windows.update(m.window,{state:"normal"});
-    const restored=await exactTab(m);
-    const restoredWindow=await chrome.windows.get(m.window);
-    if (!restored.active || !restoredWindow.focused || restoredWindow.state!=="normal") throw Error("Browser window changed during restore");
+    displays=await chrome.system.display.getInfo();
+    latestWindow=await chrome.windows.get(m.window);
+    latest=await exactTab(m);
+    if (!latest.active || !latestWindow.focused || latestWindow.state!=="normal" || latestWindow.type && latestWindow.type!=="normal") throw Error("Browser window changed during restore");
+    bounds=placementBounds(m.placement,displays,activeBounds(latestWindow));
   }
   checkDeadline(m);
   await chrome.windows.update(m.window,bounds);
-  const actual=await chrome.windows.get(m.window);
-  if (!Object.entries(bounds).every(([key,value])=>Number.isFinite(actual[key])&&Math.abs(actual[key]-value)<=1)) {
+  const result=await asResult(await exactTab(m));
+  const actual=result.window_bounds;
+  if (![["left","x"],["top","y"],["width","w"],["height","h"]].every(([key,field])=>Math.abs(actual[field]-bounds[key])<=1)) {
     throw Error("Browser rejected requested bounds");
   }
-  const result=await asResult(await exactTab(m));
   checkDeadline(m);
   return result;
 }
@@ -139,7 +145,7 @@ async function execute(m) {
     await chrome.tabs.update(t.id,{active:true});
     const activated=await exactTab(m);
     if (!activated.active) throw Error("Browser did not activate requested tab");
-    await focusWindow(t.windowId,m);
+    await focusWindow(t.windowId,m,activated);
     return asResult(await exactTab(m));
   }
   if (m.op === "new_window") {
@@ -168,11 +174,11 @@ async function execute(m) {
   } else {
     const active=unique(await chrome.tabs.query({windowId:w.id,active:true}),"No unique active tab");
     const current=await chrome.tabs.get(active.id);
-    if (!current.active || current.windowId!==w.id) throw Error("Active tab changed before replacement");
+    if (current.id!==active.id || !current.active || current.windowId!==w.id) throw Error("Active tab changed before replacement");
     checkDeadline(m);
     t=await chrome.tabs.update(active.id,{url:m.url,active:true});
   }
-  await focusWindow(w.id,m);
+  await focusWindow(w.id,m,t);
   return asResult(await chrome.tabs.get(t.id));
 }
 function scheduleReconnect() {

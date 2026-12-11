@@ -263,12 +263,10 @@ fn action_from_endpoints(
     let mut selected_endpoint = None;
     if selected.is_some() || matches!(mode, BrowserMode::FocusOnly | BrowserMode::FocusOrOpen) {
         let scanned = inventory(es, selected.map(|s| s.profile.as_str()).or(profile), c)?;
-        if selected.is_some() {
-            ensure!(
-                scanned.complete,
-                "Cannot verify pinned tab; browser inventory is incomplete"
-            );
-        }
+        ensure!(
+            scanned.complete,
+            "Cannot choose an exact tab; browser inventory is incomplete"
+        );
         let mut candidates: Vec<_> = scanned
             .profiles
             .iter()
@@ -313,10 +311,6 @@ fn action_from_endpoints(
         ensure!(
             selected.is_none() && *mode != BrowserMode::FocusOnly,
             "Exact browser tab not found"
-        );
-        ensure!(
-            scanned.complete,
-            "Cannot open fallback; browser inventory is incomplete"
         );
         selected_endpoint = es.iter().find(|e| {
             scanned
@@ -1067,6 +1061,38 @@ mod inventory_decision_tests {
             &c,
         );
         assert!(matches!(result,Err(e) if e.to_string().contains("profile identity is ambiguous")));
+    }
+    #[test]
+    fn incomplete_inventory_cannot_focus_a_found_tab() {
+        let tab = TabId {
+            profile: "a".into(),
+            session: "session".into(),
+            tab: 1,
+            window: 1,
+            url: "https://example.com/".into(),
+            window_bounds: None,
+            focused: true,
+            created_window: false,
+        };
+        let (a, ta) = profile_server_result("a", true, json!([tab]));
+        let (b, tb) = profile_server("b", false);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let c = Control {
+            cancelled: &cancel,
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+        let result = action_from_endpoints(
+            &[a, b],
+            "https://example.com/",
+            None,
+            &BrowserMode::FocusOnly,
+            &BrowserMode::NewTab,
+            None,
+            &c,
+        );
+        assert!(matches!(result,Err(e) if e.to_string().contains("inventory is incomplete")));
+        ta.join().unwrap();
+        tb.join().unwrap();
     }
     #[test]
     fn incomplete_inventory_cannot_create_fallback_tab() {

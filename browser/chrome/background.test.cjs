@@ -132,3 +132,51 @@ test("selected tab ID cannot be substituted by a different returned tab",async()
   await assert.rejects(execute({op:"focus",session:null,tab:1,window:3,url:"https://example.com/?x=1#one"}),/changed/);
   assert.equal(calls.length,0);
 });
+
+test("focus refuses a tab that changes while fetching its window",async()=>{
+  const {calls}=setup();
+  const get=chrome.windows.get;
+  chrome.windows.get=async id=>{
+    const window=await get(id);
+    const getTab=chrome.tabs.get;
+    chrome.tabs.get=async tabId=>({...await getTab(tabId),active:false});
+    return window;
+  };
+  await assert.rejects(execute({op:"focus",session:null,tab:1,window:3,url:"https://example.com/?x=1#one"}),/changed before window focus/);
+  assert.deepEqual(calls.map(x=>x[0]),["update"]);
+});
+test("replace rejects a substituted active tab identity",async()=>{
+  const {calls}=setup();
+  const get=chrome.tabs.get;
+  chrome.tabs.get=async id=>({...await get(id),id:99});
+  await assert.rejects(execute({op:"replace",url:"https://example.com/new"}),/Active tab changed/);
+  assert.equal(calls.length,0);
+});
+test("placement preserves fresh size after asynchronous display discovery",async()=>{
+  setup();
+  const url="https://example.com/?x=1#one";
+  await execute({op:"focus",session:null,tab:1,window:3,url});
+  chrome.system={display:{getInfo:async()=>{await chrome.windows.update(3,{width:500,height:400});return [display];}}};
+  const result=await execute({op:"place",session:null,tab:1,window:3,url,placement:{displays:[native],target:"monitor",cursor:[900,500],size:null,center:true}});
+  assert.deepEqual(result.window_bounds,{x:650,y:300,w:500,h:400});
+});
+test("placement rejects bounds different from the final observed window",async()=>{
+  setup();
+  const url="https://example.com/?x=1#one";
+  await execute({op:"focus",session:null,tab:1,window:3,url});
+  chrome.system={display:{getInfo:async()=>[display]}};
+  const update=chrome.windows.update;
+  chrome.windows.update=async(id,options)=>update(id,{...options,width:options.width+20});
+  await assert.rejects(execute({op:"place",session:null,tab:1,window:3,url,placement:{displays:[native],target:"monitor",cursor:[900,500],size:[800,600],center:true}}),/rejected requested bounds/);
+});
+test("placement uses restored normal size rather than maximized bounds",async()=>{
+  setup();
+  const url="https://example.com/?x=1#one";
+  await execute({op:"focus",session:null,tab:1,window:3,url});
+  await chrome.windows.update(3,{state:"maximized",width:1920,height:1040});
+  chrome.system={display:{getInfo:async()=>[display]}};
+  const update=chrome.windows.update;
+  chrome.windows.update=async(id,options)=>update(id,options.state==="normal"?{...options,width:700,height:500}:options);
+  const result=await execute({op:"place",session:null,tab:1,window:3,url,placement:{displays:[native],target:"monitor",cursor:[900,500],size:null,center:true}});
+  assert.deepEqual(result.window_bounds,{x:550,y:250,w:700,h:500});
+});

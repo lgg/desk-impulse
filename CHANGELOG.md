@@ -1,3 +1,12 @@
+# DeskImpulse v0.1.4
+
+Unpublished targeted reliability candidate; supersedes v0.1.3.
+
+- Reject incomplete Chrome inventory before choosing even a found matching tab.
+- Recheck active tab identity immediately before native browser window focus and reject substituted active tab identities.
+- Preserve fresh/restored normal browser geometry and verify the final returned bounds.
+- Add targeted browser and loopback regression tests; allow explicit final CI on the audit branch without intermediate automatic builds.
+
 # DeskImpulse v0.1.3
 
 Final candidate after the accumulated unpublished v0.1.2 audits.
