@@ -965,6 +965,7 @@ struct Desktop {
     quit: bool,
     quit_pending: bool,
     quit_prompt: bool,
+    startup_verified: Option<bool>,
     shown: bool,
     inventory_requested: bool,
     _tray: TrayIcon,
@@ -1051,6 +1052,7 @@ impl Desktop {
             quit: false,
             quit_pending: false,
             quit_prompt: false,
+            startup_verified: None,
             shown,
             inventory_requested: shown,
             _tray: tray,
@@ -1203,6 +1205,7 @@ impl Desktop {
                     self.tabs = tabs;
                     self.status = t("Browser tabs refreshed");
                 }
+                Event::StartupVerified(verified) => self.startup_verified = Some(verified),
                 Event::Paused(v) => {
                     self.paused = v;
                     self.status = t(if v {
@@ -1615,6 +1618,13 @@ impl Desktop {
             ],
         );
         ui.checkbox(&mut self.draft.autostart, t("Start with Windows"));
+        if self.startup_verified == Some(false) {
+            ui.label(t("Saved autostart and the Windows Run entry do not match or could not be verified."));
+            if ui.add_enabled(self.pending.is_none() && !self.dirty(),
+                egui::Button::new(t("Repair saved autostart"))).clicked() {
+                self.submit(Job::Apply(self.saved.clone()));
+            }
+        }
         ui.label(t("Configuration location"));
         ui.monospace(self.client.path.display().to_string());
         ui.separator();

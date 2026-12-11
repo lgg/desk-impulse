@@ -4,7 +4,7 @@ use desk_impulse_core::{geometry::Rect, *};
 use std::{
     collections::HashMap,
     ffi::c_void,
-    os::windows::ffi::OsStrExt,
+    os::windows::ffi::{OsStrExt, OsStringExt},
     path::Path,
     sync::{Condvar, Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -2036,6 +2036,34 @@ impl Drop for RegistryKey {
     }
 }
 const HKCU: Handle = 0x80000001u32 as i32 as isize;
+pub fn registry_read_string(sub: &str, name: &str) -> Result<Option<std::ffi::OsString>> {
+    let sub = wide(sub);
+    let name = wide(name);
+    let mut size = 0u32;
+    // SAFETY: both UTF-16 names are terminated and the size pointer is writable.
+    let status = unsafe {
+        RegGetValueW(HKCU, sub.as_ptr(), name.as_ptr(), 2, std::ptr::null_mut(),
+            std::ptr::null_mut(), &mut size)
+    };
+    if status == 2 {
+        return Ok(None);
+    }
+    ensure!(status == 0 && (2..=65536).contains(&size) && size % 2 == 0,
+        "Registry string unavailable: {status}");
+    let mut data = vec![0u16; size as usize / 2];
+    let capacity = size;
+    // SAFETY: the UTF-16 buffer is aligned and writable for capacity bytes.
+    let status = unsafe {
+        RegGetValueW(HKCU, sub.as_ptr(), name.as_ptr(), 2, std::ptr::null_mut(),
+            data.as_mut_ptr().cast(), &mut size)
+    };
+    ensure!(status == 0 && size >= 2 && size <= capacity && size % 2 == 0,
+        "Registry string changed or unavailable: {status}");
+    data.truncate(size as usize / 2);
+    ensure!(data.pop() == Some(0) && !data.contains(&0), "Invalid registry string");
+    Ok(Some(std::ffi::OsString::from_wide(&data)))
+}
+
 pub fn registry_set(sub: &str, name: Option<&str>, value: &std::ffi::OsStr) -> Result<()> {
     let mut h = 0;
     let rc = unsafe {

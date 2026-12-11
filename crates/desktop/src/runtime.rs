@@ -45,6 +45,7 @@ pub enum Event {
     ),
     Tabs(Vec<TabId>),
     Paused(bool),
+    StartupVerified(bool),
 }
 struct QueuedAction {
     job: Job,
@@ -293,6 +294,7 @@ enum HotkeyFailure {
     Removal,
     Rollback,
     StartupRollback,
+    BothRollbacks,
 }
 impl std::fmt::Display for HotkeyFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -300,7 +302,8 @@ impl std::fmt::Display for HotkeyFailure {
             Self::Conflict(h)=>write!(f,"Shortcut {} is reserved or already in use; previous bindings retained",h.label()),
             Self::Removal=>write!(f,"Windows refused shortcut removal; previous bindings retained"),
             Self::Rollback=>write!(f,"Hotkey rollback failed; shortcuts disabled until successful re-registration or restart"),
-            Self::StartupRollback=>write!(f,"Settings write failed and Windows autostart rollback failed; review startup settings"),
+            Self::StartupRollback=>write!(f,"Windows autostart rollback could not be verified; review startup settings"),
+            Self::BothRollbacks=>write!(f,"Autostart and hotkey rollback failed; shortcuts disabled; review startup settings"),
         }
     }
 }
@@ -645,15 +648,54 @@ fn safe_export(destination: &Path, active: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn startup(enable: bool) -> Result<()> {
-    let key = r"Software\Microsoft\Windows\CurrentVersion\Run";
-    if enable {
-        let exe = std::env::current_exe()?;
-        let value = format!("\"{}\" --tray", exe.display());
-        win::registry_set(key, Some("DeskImpulse"), std::ffi::OsStr::new(&value))
-    } else {
-        win::registry_delete_value(key, "DeskImpulse")
+const STARTUP_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const STARTUP_NAME: &str = "DeskImpulse";
+fn startup_value(enable: bool) -> Result<Option<std::ffi::OsString>> {
+    if !enable {
+        return Ok(None);
     }
+    let exe = std::env::current_exe()?;
+    let mut value = std::ffi::OsString::from("\"");
+    value.push(exe.as_os_str());
+    value.push("\" --tray");
+    Ok(Some(value))
+}
+fn read_startup() -> Result<Option<std::ffi::OsString>> {
+    win::registry_read_string(STARTUP_KEY, STARTUP_NAME)
+}
+fn write_startup(value: Option<&std::ffi::OsStr>) -> Result<()> {
+    match value {
+        Some(value) => win::registry_set(STARTUP_KEY, Some(STARTUP_NAME), value),
+        None => win::registry_delete_value(STARTUP_KEY, STARTUP_NAME),
+    }
+}
+fn startup_matches_saved(saved: &Settings) -> bool {
+    startup_value(saved.autostart).and_then(|desired| Ok(read_startup()? == desired)).unwrap_or(false)
+}
+fn startup_transaction(
+    desired: Option<std::ffi::OsString>,
+    mut read: impl FnMut() -> Result<Option<std::ffi::OsString>>,
+    mut write: impl FnMut(Option<&std::ffi::OsStr>) -> Result<()>,
+    commit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let previous = read()?;
+    let changed = previous != desired;
+    let result = (|| {
+        if changed {
+            write(desired.as_deref())?;
+            ensure!(read()? == desired, "Windows autostart write could not be verified");
+        }
+        commit()
+    })();
+    if result.is_err() && changed && !read().is_ok_and(|actual| actual == previous) {
+        let restored = write(previous.as_deref())
+            .and_then(|_| read())
+            .is_ok_and(|actual| actual == previous);
+        if !restored {
+            return Err(HotkeyFailure::StartupRollback.into());
+        }
+    }
+    result
 }
 
 fn apply(
@@ -673,32 +715,18 @@ fn apply(
     if rebind {
         hot.set(candidate.triggers.clone())?;
     }
-    if candidate.autostart != previous.autostart {
-        if let Err(e) = startup(candidate.autostart) {
-            if rebind && hot.set(previous.triggers.clone()).is_err() {
-                hot.blocked.store(true, Ordering::Release);
-                return Err(HotkeyFailure::Rollback.into());
-            }
-            return Err(e);
-        }
-    }
-    if let Err(e) = config::save(path, &candidate, win::atomic_replace) {
-        let hot_result = if rebind {
-            hot.set(previous.triggers.clone())
-        } else {
-            Ok(())
-        };
-        let startup_result = if candidate.autostart != previous.autostart {
-            startup(previous.autostart)
-        } else {
-            Ok(())
-        };
-        if hot_result.is_err() {
+    let startup_result = startup_value(candidate.autostart).and_then(|desired| {
+        startup_transaction(desired, read_startup, write_startup, || {
+            config::save(path, &candidate, win::atomic_replace)
+        })
+    });
+    if let Err(e) = startup_result {
+        if rebind && hot.set(previous.triggers.clone()).is_err() {
             hot.blocked.store(true, Ordering::Release);
+            if matches!(e.downcast_ref::<HotkeyFailure>(), Some(HotkeyFailure::StartupRollback)) {
+                return Err(HotkeyFailure::BothRollbacks.into());
+            }
             return Err(HotkeyFailure::Rollback.into());
-        }
-        if startup_result.is_err() {
-            return Err(HotkeyFailure::StartupRollback.into());
         }
         return Err(e);
     }
@@ -808,6 +836,10 @@ fn worker(
         if reported_paused != effective_paused {
             reported_paused = effective_paused;
             let _ = events.send(Event::Paused(effective_paused));
+        }
+        if settings_job {
+            let verified = settings.read().is_ok_and(|s| startup_matches_saved(&s));
+            let _ = events.send(Event::StartupVerified(verified));
         }
         if let Err(e) = result {
             let _ = events.send(if settings_job {
@@ -1317,6 +1349,7 @@ pub fn main() -> Result<()> {
     if recovered {
         let _ = event_tx.send(Event::Status("Recovered settings from backup".into()));
     }
+    let _ = event_tx.send(Event::StartupVerified(startup_matches_saved(&initial)));
     let paused_state = Arc::new(AtomicBool::new(paused));
     let hot_blocked = hot.blocked.clone();
     let (endpoint, ipc_port) = local_server(
@@ -1940,5 +1973,56 @@ mod export_publication_tests {
         assert!(!config::backup_path(&dest).exists());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod startup_transaction_regression {
+    use super::*;
+    use std::{cell::{Cell, RefCell}, ffi::OsString};
+
+    #[test]
+    fn rollback_restores_actual_registry_value_not_saved_boolean() {
+        let old = Some(OsString::from("old portable path"));
+        let registry = RefCell::new(old.clone());
+        let result = startup_transaction(
+            None, || Ok(registry.borrow().clone()),
+            |value| { registry.replace(value.map(|s| s.to_os_string())); Ok(()) },
+            || bail!("disk unavailable"),
+        );
+        assert!(result.is_err());
+        assert_eq!(*registry.borrow(), old);
+    }
+
+    #[test]
+    fn failed_write_and_failed_rollback_are_distinguished() {
+        let old = Some(OsString::from("previous"));
+        let registry = RefCell::new(old);
+        let writes = Cell::new(0);
+        let result = startup_transaction(
+            None, || Ok(registry.borrow().clone()),
+            |value| {
+                writes.set(writes.get()+1);
+                if writes.get() == 1 {
+                    registry.replace(value.map(|s| s.to_os_string()));
+                }
+                bail!("registry refused operation")
+            },
+            || panic!("cannot save if autostart write failed"),
+        );
+        assert!(matches!(result.unwrap_err().downcast_ref::<HotkeyFailure>(), Some(HotkeyFailure::StartupRollback)));
+        assert_eq!(writes.get(), 2);
+    }
+
+    #[test]
+    fn unchanged_saved_setting_can_repair_actual_registry() {
+        let registry = RefCell::new(None);
+        let desired = Some(OsString::from("current"));
+        startup_transaction(
+            desired.clone(), || Ok(registry.borrow().clone()),
+            |value| { registry.replace(value.map(|s| s.to_os_string())); Ok(()) },
+            || Ok(()),
+        ).unwrap();
+        assert_eq!(*registry.borrow(), desired);
     }
 }

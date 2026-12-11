@@ -186,5 +186,7 @@
   "Wait and quit": "Wait and quit",
   "Unsaved settings will be lost if discarded.": "Unsaved settings will be lost if discarded.",
   "Save and quit": "Save and quit",
-  "Discard and quit": "Discard and quit"
+  "Discard and quit": "Discard and quit",
+  "Saved autostart and the Windows Run entry do not match or could not be verified.": "Saved autostart and the Windows Run entry do not match or could not be verified.",
+  "Repair saved autostart": "Repair saved autostart"
 }
