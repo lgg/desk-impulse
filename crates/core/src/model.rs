@@ -1,7 +1,7 @@
 use crate::geometry::Rect;
 use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::{collections::{BTreeMap, HashSet},sync::Arc};
 
 pub const SCHEMA: u32 = 1;
 pub const PROTOCOL: u32 = 1;
@@ -103,7 +103,7 @@ pub struct TriggerSpec {
 pub struct Snippet {
     pub id: String,
     pub name: String,
-    pub text: String,
+    pub text: Arc<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Theme {
@@ -659,7 +659,7 @@ mod tests {
         s.snippets.push(Snippet {
             id: "s".into(),
             name: "test".into(),
-            text: "  привет\r\n🦀\n ".into(),
+            text: Arc::new("  привет\r\n🦀\n ".into()),
         });
         let t: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(s.snippets[0].text, t.snippets[0].text);
@@ -793,5 +793,17 @@ mod audit_validation {
             },
         });
         assert!(s.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests{
+    use super::*;
+    #[test]fn cloned_settings_share_large_snippet_until_edited(){
+        let mut settings=Settings::default();settings.snippets.push(Snippet{id:"big".into(),name:"big".into(),text:Arc::new("🦀".repeat(1024*1024))});
+        let mut draft=settings.clone();assert!(Arc::ptr_eq(&settings.snippets[0].text,&draft.snippets[0].text));assert_eq!(settings,draft);
+        Arc::make_mut(&mut draft.snippets[0].text).replace_range(..4,"test");
+        assert_ne!(settings,draft);assert!(settings.snippets[0].text.starts_with("🦀"));
+        let json=serde_json::to_value(&settings).unwrap();assert!(json["snippets"][0]["text"].is_string());
     }
 }

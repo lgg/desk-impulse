@@ -35,3 +35,5 @@ Third-pass regressions cover 10,000-event backpressure, duplicate inventory subm
 Fourth pass: check cancellation during window placement/focus, shutdown with queued hotkeys and a connected IPC client, and clipboard ownership transfer to/from other apps. Automated tests cover the shutdown flag and the private clipboard owner message loop; physical clipboard contention remains manual.
 
 Fifth pass: test save-in-progress quit, repeated refresh, browser native pipe failure, and short IPC calls during long CLI execution. Bounded serialization and overlapping browser operations have automated regressions. Clippy warnings are errors in the new gate.
+
+Sixth pass: verify large Unicode snippets with page navigation, exact clipboard copy and import/export; test 1,000 actions/snippets, filtering and scrolling. Automated headless egui frames, shared-string and concurrent mailbox tests do not substitute for real native window/GPU measurement.

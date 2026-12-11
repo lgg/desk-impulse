@@ -2,6 +2,8 @@
 
 Code audit, responsiveness and reliability update.
 
+- Virtualize long lists, bound visible snippet editing work with UTF-8 pages, share immutable large snippet strings, and reuse per-scan Win32 metadata.
+
 - Share applied configuration snapshots, stream bounded JSON writes, skip unchanged hotkey registration and reuse cached application icons.
 - Protect settings saves during normal quit, reserve IPC capacity for short commands and bound native Chrome pipe writes.
 

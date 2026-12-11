@@ -2,6 +2,7 @@
 use anyhow::{anyhow, bail, ensure, Result};
 use desk_impulse_core::{geometry::Rect, *};
 use std::{
+    collections::HashMap,
     ffi::c_void,
     os::windows::ffi::OsStrExt,
     path::Path,
@@ -478,7 +479,10 @@ fn bounds(hwnd: Hwnd) -> Option<Rect> {
         r.valid().then_some(r)
     }
 }
-pub fn window(hwnd: Hwnd) -> Option<Window> {
+type ProcessInfo=(u64,String,Option<bool>);
+#[derive(Default)]struct ScanCache{processes:HashMap<u32,Option<ProcessInfo>>,monitors:HashMap<Handle,Option<Display>>}
+pub fn window(hwnd:Hwnd)->Option<Window>{window_cached(hwnd,&mut ScanCache::default())}
+fn window_cached(hwnd: Hwnd,cache:&mut ScanCache) -> Option<Window> {
     unsafe {
         if hwnd == 0 || hwnd == GetShellWindow() || IsWindowVisible(hwnd) == 0 {
             return None;
@@ -507,10 +511,11 @@ pub fn window(hwnd: Hwnd) -> Option<Window> {
         if title.is_empty() {
             return None;
         }
-        let (started, executable, elevated) = process(pid)?;
-        let monitor = display_of(hwnd)?;
-        let rect = normal_bounds(hwnd, &monitor)?;
-        let display = monitor.id;
+        let (started,executable,elevated)=cache.processes.entry(pid).or_insert_with(||process(pid)).as_ref()?.clone();
+        let m=MonitorFromWindow(hwnd,2);
+        let monitor=cache.monitors.entry(m).or_insert_with(||monitor_info(m)).as_ref()?;
+        let rect=normal_bounds(hwnd,monitor)?;
+        let display=monitor.id.clone();
         Some(Window {
             id: WindowId {
                 handle: hwnd as u64,
@@ -530,17 +535,11 @@ pub fn window(hwnd: Hwnd) -> Option<Window> {
     }
 }
 pub fn windows() -> Vec<Window> {
-    extern "system" fn cb(hwnd: Hwnd, data: isize) -> Bool {
-        if let Some(w) = window(hwnd) {
-            unsafe { (&mut *(data as *mut Vec<Window>)).push(w) }
-        }
-        1
-    }
-    let mut list = Vec::new();
-    unsafe {
-        EnumWindows(cb, (&mut list as *mut Vec<Window>) as isize);
-    }
-    list
+    struct Scan{windows:Vec<Window>,cache:ScanCache}
+    extern "system" fn cb(hwnd:Hwnd,data:isize)->Bool{let scan=unsafe{&mut *(data as *mut Scan)};if let Some(w)=window_cached(hwnd,&mut scan.cache){scan.windows.push(w);}1}
+    let mut scan=Scan{windows:Vec::new(),cache:ScanCache::default()};
+    unsafe{EnumWindows(cb,(&mut scan as *mut Scan)as isize);}
+    scan.windows
 }
 static HISTORY: OnceLock<Mutex<Vec<WindowId>>> = OnceLock::new();
 extern "system" fn foreground_event(_: Handle, _: u32, hwnd: Hwnd, _: i32, _: i32, _: u32, _: u32) {
@@ -1303,6 +1302,7 @@ pub fn window_icon(executable: &str) -> Option<Vec<u8>> {
         let bitmap = CreateDIBSection(dc, &info, 0, &mut bits, 0, 0);
         let result = if bitmap != 0 && !bits.is_null() {
             let old = SelectObject(dc, bitmap);
+            if old==0||old == -1 {DeleteObject(bitmap);DeleteDC(dc);DestroyIcon(icon);return None;}
             std::ptr::write_bytes(bits.cast::<u8>(), 0, 24 * 24 * 4);
             let result = if DrawIconEx(dc, 0, 0, icon, 24, 24, 0, 0, 3) != 0 {
                 let mut rgba = std::slice::from_raw_parts(bits.cast::<u8>(), 24 * 24 * 4).to_vec();
@@ -1321,6 +1321,7 @@ pub fn window_icon(executable: &str) -> Option<Vec<u8>> {
             DeleteObject(bitmap);
             result
         } else {
+            if bitmap!=0{DeleteObject(bitmap);}
             None
         };
         DeleteDC(dc);
@@ -1723,6 +1724,7 @@ pub fn windows_for_pid(pid: u32) -> Vec<Window> {
     struct Scan {
         pid: u32,
         windows: Vec<Window>,
+        cache:ScanCache,
     }
     extern "system" fn cb(hwnd: Hwnd, data: isize) -> Bool {
         let scan = unsafe { &mut *(data as *mut Scan) };
@@ -1731,7 +1733,7 @@ pub fn windows_for_pid(pid: u32) -> Vec<Window> {
             GetWindowThreadProcessId(hwnd, &mut pid);
         }
         if pid == scan.pid {
-            if let Some(w) = window(hwnd) {
+            if let Some(w) = window_cached(hwnd,&mut scan.cache) {
                 scan.windows.push(w);
             }
         }
@@ -1740,6 +1742,7 @@ pub fn windows_for_pid(pid: u32) -> Vec<Window> {
     let mut scan = Scan {
         pid,
         windows: Vec::new(),
+        cache:ScanCache::default(),
     };
     unsafe {
         EnumWindows(cb, (&mut scan as *mut Scan) as isize);
@@ -1761,6 +1764,7 @@ mod clipboard_owner_tests {
     #[test]
     fn clipboard_owner_answers_messages_on_owning_thread() {
         let (tx, rx) = std::sync::mpsc::channel();
+        let (done_tx,done_rx)=std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
             let owner = ClipboardOwner::create().unwrap();
             let mut msg = Msg::default();
@@ -1775,13 +1779,13 @@ mod clipboard_owner_tests {
                     DispatchMessageW(&msg);
                 }
             }
+            drop(owner);done_tx.send(()).unwrap();
         });
         let (hwnd, id) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
         let mut result = 0usize;
         let answered = unsafe { SendMessageTimeoutW(hwnd, 0, 0, 0, 0x23, 500, &mut result) };
-        unsafe {
-            PostThreadMessageW(id, 0x12, 0, 0);
-        }
+        assert_ne!(unsafe{PostThreadMessageW(id,0x12,0,0)},0);
+        done_rx.recv_timeout(Duration::from_secs(3)).expect("Clipboard owner thread must exit");
         thread.join().unwrap();
         assert_ne!(answered, 0);
         assert_eq!(clipboard_owner(), 0);

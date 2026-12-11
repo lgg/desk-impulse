@@ -145,6 +145,36 @@ fn multiline(ui: &mut Ui, label: &str, value: &mut String, rows: usize) {
             .desired_width(f32::INFINITY),
     );
 }
+const SNIPPET_PAGE_BYTES:usize=16*1024;
+fn floor_boundary(text:&str,index:usize)->usize{
+    let mut i=index.min(text.len());
+    while !text.is_char_boundary(i){i-=1;}i
+}
+fn snippet_range(text:&str,offset:usize)->std::ops::Range<usize>{
+    let start=floor_boundary(text,offset);
+    let end=floor_boundary(text,start.saturating_add(SNIPPET_PAGE_BYTES));
+    start..end
+}
+fn snippet_editor(ui:&mut Ui,id:&str,text:&mut Arc<String>,offset:&mut usize)->bool{
+    if *offset>=text.len()&&*offset!=0{*offset=floor_boundary(text,text.len().saturating_sub(SNIPPET_PAGE_BYTES));}
+    let range=snippet_range(text,*offset);
+    *offset=range.start;
+    let mut page=text[range.clone()].to_owned();
+    ui.label(t("Exact text"));
+    if text.len()>SNIPPET_PAGE_BYTES||*offset>0{
+        ui.horizontal_wrapped(|ui|{
+            if ui.add_enabled(range.start>0,egui::Button::new(t("Previous text page"))).clicked(){*offset=floor_boundary(text,range.start.saturating_sub(SNIPPET_PAGE_BYTES));}
+            ui.label(format!("{}–{} / {} {}",range.start,range.end,text.len(),t("bytes")));
+            if ui.add_enabled(range.end<text.len(),egui::Button::new(t("Next text page"))).clicked(){*offset=range.end;}
+        });
+    }
+    let changed=ui.push_id((id,range.start),|ui|ui.add(egui::TextEdit::multiline(&mut page).desired_rows(10).desired_width(f32::INFINITY))).inner.changed();
+    if changed&&page!=text[range.clone()]{
+        if page.contains('\0')||text.len()-range.len()+page.len()>4*1024*1024{return false;}
+        Arc::make_mut(text).replace_range(range,&page);
+    }
+    true
+}
 fn combo<T: Clone + PartialEq>(
     ui: &mut Ui,
     id: &str,
@@ -879,6 +909,7 @@ struct Desktop {
     page: usize,
     action: Option<String>,
     snippet: Option<String>,
+    snippet_page:usize,
     filter: String,
     picker_filter: String,
     windows: Vec<Window>,
@@ -963,6 +994,7 @@ impl Desktop {
             page: 0,
             action: None,
             snippet: None,
+            snippet_page:0,
             filter: String::new(),
             picker_filter: String::new(),
             windows: vec![],
@@ -1173,32 +1205,17 @@ impl Desktop {
             }
         });
         text_field(ui, "Search actions", &mut self.filter);
-        for a in self
-            .draft
-            .actions
-            .iter()
-            .filter(|a| a.name.to_lowercase().contains(&self.filter.to_lowercase()))
-        {
-            let hot = self
-                .draft
-                .triggers
-                .iter()
-                .find(|x| x.action == a.id)
-                .and_then(|x| match &x.kind {
-                    TriggerKind::Hotkey(h) => Some(h.label()),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            if ui
-                .selectable_label(
-                    self.action.as_ref() == Some(&a.id),
-                    format!("{}  ·  {}  {}", a.name, t(KINDS[kind(&a.action)]), hot),
-                )
-                .clicked()
-            {
-                self.action = Some(a.id.clone());
+        let needle=self.filter.to_lowercase();
+        let filtered:Vec<_>=self.draft.actions.iter().filter(|a|needle.is_empty()||a.name.to_lowercase().contains(&needle)).collect();
+        let mut first=std::collections::HashMap::new();
+        for trigger in &self.draft.triggers{first.entry(trigger.action.as_str()).or_insert(&trigger.kind);}
+        let row_height=ui.text_style_height(&egui::TextStyle::Body).max(ui.spacing().interact_size.y);
+        egui::ScrollArea::vertical().id_salt("action-list").max_height(240.0).show_rows(ui,row_height,filtered.len(),|ui,range|{
+            for a in &filtered[range]{
+                let hot=match first.get(a.id.as_str()){Some(TriggerKind::Hotkey(h))=>h.label(),_=>String::new()};
+                if ui.selectable_label(self.action.as_ref()==Some(&a.id),format!("{}  ·  {}  {}",a.name,t(KINDS[kind(&a.action)]),hot)).clicked(){self.action=Some(a.id.clone());}
             }
-        }
+        });
         let Some(id) = self.action.clone() else {
             return;
         };
@@ -1305,24 +1322,17 @@ impl Desktop {
             self.draft.snippets.push(Snippet {
                 id: id.clone(),
                 name: t("New snippet"),
-                text: String::new(),
+                text: Arc::new(String::new()),
             });
-            self.snippet = Some(id);
+            self.snippet = Some(id);self.snippet_page=0;
         }
         text_field(ui, "Search snippets", &mut self.filter);
-        for s in self
-            .draft
-            .snippets
-            .iter()
-            .filter(|s| s.name.to_lowercase().contains(&self.filter.to_lowercase()))
-        {
-            if ui
-                .selectable_label(self.snippet.as_ref() == Some(&s.id), &s.name)
-                .clicked()
-            {
-                self.snippet = Some(s.id.clone());
-            }
-        }
+        let needle=self.filter.to_lowercase();
+        let filtered:Vec<_>=self.draft.snippets.iter().filter(|s|needle.is_empty()||s.name.to_lowercase().contains(&needle)).collect();
+        let row_height=ui.text_style_height(&egui::TextStyle::Body).max(ui.spacing().interact_size.y);
+        egui::ScrollArea::vertical().id_salt("snippet-list").max_height(200.0).show_rows(ui,row_height,filtered.len(),|ui,range|{
+            for s in &filtered[range]{if ui.selectable_label(self.snippet.as_ref()==Some(&s.id),&s.name).clicked(){self.snippet=Some(s.id.clone());self.snippet_page=0;}}
+        });
         let Some(id) = self.snippet.clone() else {
             return;
         };
@@ -1331,7 +1341,7 @@ impl Desktop {
         };
         ui.separator();
         text_field(ui, "Snippet name", &mut self.draft.snippets[i].name);
-        multiline(ui, "Exact text", &mut self.draft.snippets[i].text, 10);
+        if !snippet_editor(ui,&id,&mut self.draft.snippets[i].text,&mut self.snippet_page){self.status=t("Snippet exceeds 4 MiB or contains NUL; edit not applied");}
         let (mut dup, mut del, mut bind) = (false, false, false);
         ui.horizontal_wrapped(|ui| {
             dup = ui.button(t("Duplicate")).clicked();
@@ -1342,7 +1352,7 @@ impl Desktop {
             let mut s = self.draft.snippets[i].clone();
             s.id = fresh();
             s.name = format!("{} · {}", s.name, t("Copy"));
-            self.snippet = Some(s.id.clone());
+            self.snippet = Some(s.id.clone());self.snippet_page=0;
             self.draft.snippets.push(s);
         }
         if del {
@@ -1786,4 +1796,19 @@ pub fn run(client: Client) -> anyhow::Result<()> {
         Box::new(move |cc| Ok(Box::new(Desktop::new(client, &cc.egui_ctx)?))),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+#[cfg(test)]
+mod ui_load_tests{
+    use super::*;
+    #[test]fn pages_cover_exact_unicode_bytes_without_splitting_characters(){
+        let text="a🦀\r\nПривет".repeat(10000);let mut cursor=0;let mut rebuilt=String::new();
+        while cursor<text.len(){let range=snippet_range(&text,cursor);assert!(range.len()<=SNIPPET_PAGE_BYTES);assert!(range.end>cursor);rebuilt.push_str(&text[range.clone()]);cursor=range.end;}
+        assert_eq!(rebuilt,text);
+    }
+    #[test]fn idle_headless_egui_frames_do_not_clone_or_mutate_large_snippet(){
+        let original=Arc::new("🦀\r\n".repeat(200000));let mut text=original.clone();let mut offset=0;let ctx=egui::Context::default();
+        for _ in 0..5{let _=ctx.run(egui::RawInput::default(),|ctx|{egui::CentralPanel::default().show(ctx,|ui|{assert!(snippet_editor(ui,"large",&mut text,&mut offset));});});assert!(Arc::ptr_eq(&text,&original));}
+        assert_eq!(offset,0);
+    }
 }
