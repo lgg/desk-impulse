@@ -91,3 +91,7 @@ Rechecked affected call sites and added explicit mutation contract versioning, a
 ## v0.1.9 unified Undo audit
 
 The historical v0.1.8 candidate passed hosted CI 48872513254 (127 tests) and publication 48874451947. The next audit fixes replacement of the previous Undo by a failed/no-op batch and recording native windows on failure without observed change. One ordered batch now holds native and Chrome recovery entries and original topology; native recovery requires an acknowledged OS mutation plus a matching live identity and actual state difference. Preflight and postflight are separate observations, not atomic. Guarded partial restoration updates the observed state; missing observations are not converted into success. Current documentation uses the latest-release URL, with immutable version-specific evidence recorded separately. Eight new Rust regression tests, CI deferred by request.
+
+## v0.1.10 checked-snapshot audit
+
+The v0.1.9 release passed 135 automated tests (48879469306) and publication 48880783191. This audit consolidates both native enumeration paths into a checked scanner, propagates failure in selection and launch decisions, resolves all layout coordinates using the same display inventory used by the execution guard, and verifies preserved native state geometry instead of bypassing geometry checks. Four regression cases added. No check suppression. CI deferred by request; physical Windows acceptance remains open.

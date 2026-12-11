@@ -849,7 +849,12 @@ fn inventory_worker(
         let result: Result<()> = (|| {
             match job {
                 Job::Scan => {
-                    let windows = win::windows();
+                    let displays = win::displays()?;
+                    let windows = win::windows()?;
+                    anyhow::ensure!(
+                        crate::backend::same_display_topology(&displays, &win::displays()?),
+                        "Display topology changed during window inventory"
+                    );
                     let executables: std::collections::BTreeSet<_> = windows
                         .iter()
                         .map(|w| w.executable.as_str())
@@ -870,7 +875,10 @@ fn inventory_worker(
                         .iter()
                         .filter_map(|(exe, icon)| icon.as_ref().map(|i| (exe.clone(), i.clone())))
                         .collect();
-                    let displays = win::displays()?;
+                    anyhow::ensure!(
+                        crate::backend::same_display_topology(&displays, &win::displays()?),
+                        "Display topology changed before inventory publication"
+                    );
                     let _ = events.send(Event::Inventory(windows, displays, icons));
                 }
                 Job::Identify => {

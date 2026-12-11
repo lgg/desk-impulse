@@ -63,14 +63,26 @@ impl NativeUndo {
         (complete, progress)
     }
 }
+fn verified_native_geometry(actual: &Window, rect: Rect, displays: &[Display]) -> bool {
+    if !rect.valid() {
+        return false;
+    }
+    let center = [rect.x + rect.w / 2, rect.y + rect.h / 2];
+    let mut targets = displays.iter().filter(|d| d.area.contains(center));
+    targets.next().is_some_and(|d| d.id == actual.display)
+        && targets.next().is_none()
+        && win::placement_matches(actual.rect, rect, actual.resizable)
+}
 fn native_move(
     original: &Window,
     rect: Rect,
+    displays: &[Display],
     preserve: bool,
     c: &Control<'_>,
 ) -> (bool, Option<NativeUndo>) {
     let result = native_transition(original, native_observation, |before| {
-        let (placed, issued) = win::place_tracked(&before.id, rect, c);
+        let outer_geometry = preserve && (before.minimized || before.maximized);
+        let (placed, issued) = win::place_tracked(&before.id, rect, outer_geometry, c);
         let matched = placed.is_ok() && (!preserve || win::restore_state(before, c).is_ok());
         (matched, issued)
     });
@@ -82,14 +94,8 @@ fn native_move(
     } else {
         !actual.minimized && !actual.maximized
     };
-    let geometry_matches = if actual.minimized || actual.maximized {
-        preserve
-    } else {
-        actual.rect.x.abs_diff(rect.x) <= 4
-            && actual.rect.y.abs_diff(rect.y) <= 4
-            && (!actual.resizable
-                || (actual.rect.w.abs_diff(rect.w) <= 4 && actual.rect.h.abs_diff(rect.h) <= 4))
-    };
+    let geometry_matches = verified_native_geometry(&actual, rect, displays)
+        && win::displays().is_ok_and(|current| same_display_topology(displays, &current));
     (
         matched && expected_state && geometry_matches,
         NativeUndo::from_change(original.clone(), actual),
@@ -128,38 +134,53 @@ struct PreparedBrowserLayout {
 fn interrupted(c: &Control<'_>) -> Result<()> {
     c.check().map_err(|s| anyhow!("{s:?}"))
 }
-fn named(id: &str) -> Result<Display> {
-    let mut ds = win::displays()?.into_iter().filter(|d| d.id == id);
+fn named(displays: &[Display], id: &str) -> Result<Display> {
+    let mut ds = displays.iter().filter(|d| d.id == id);
     let d = ds
         .next()
         .ok_or_else(|| anyhow!("Target display is disconnected"))?;
     ensure!(ds.next().is_none(), "Display identity is ambiguous");
-    Ok(d)
+    Ok(d.clone())
 }
-fn target(t: &DisplayTarget, ctx: &InvocationContext, w: Option<&Window>) -> Result<Display> {
+fn target(
+    displays: &[Display],
+    t: &DisplayTarget,
+    ctx: &InvocationContext,
+    w: Option<&Window>,
+) -> Result<Display> {
     match t {
-        DisplayTarget::Named(id) => named(id),
+        DisplayTarget::Named(id) => named(displays, id),
         DisplayTarget::Cursor => named(
+            displays,
             &ctx.cursor_display
                 .as_ref()
                 .ok_or_else(|| anyhow!("Cursor display missing"))?
                 .id,
         ),
         DisplayTarget::Foreground => named(
+            displays,
             &ctx.foreground_display
                 .as_ref()
                 .ok_or_else(|| anyhow!("Foreground display missing"))?
                 .id,
         ),
         DisplayTarget::Existing => named(
+            displays,
             &w.ok_or_else(|| anyhow!("Existing window required"))?
                 .display,
         ),
-        DisplayTarget::Primary => win::displays()?
-            .into_iter()
+        DisplayTarget::Primary => displays
+            .iter()
             .find(|d| d.primary)
+            .cloned()
             .ok_or_else(|| anyhow!("Primary display missing")),
     }
+}
+fn durable_matches(w: &Window, executable: &str, title: &str, elevated: Option<bool>) -> bool {
+    !executable.is_empty()
+        && w.executable.eq_ignore_ascii_case(executable)
+        && w.title == title
+        && w.elevated == elevated
 }
 fn selected(
     t: &WindowTarget,
@@ -172,12 +193,9 @@ fn selected(
         elevated,
     } = t
     {
-        let mut matches = win::windows().into_iter().filter(|w| {
-            !executable.is_empty()
-                && w.executable.eq_ignore_ascii_case(executable)
-                && w.title == *title
-                && w.elevated == *elevated
-        });
+        let mut matches = win::windows()?
+            .into_iter()
+            .filter(|w| durable_matches(w, executable, title, *elevated));
         let w = matches
             .next()
             .ok_or_else(|| anyhow!("Durable window match missing"))?;
@@ -277,9 +295,14 @@ fn placement_cursor(ctx: &InvocationContext, area: Rect) -> [i32; 2] {
     }
 }
 fn move_near(w: &Window, p: &Placement, ctx: &InvocationContext, c: &Control<'_>) -> Result<()> {
-    let d = target(&p.display, ctx, Some(w))?;
+    let displays = win::displays()?;
+    let d = target(&displays, &p.display, ctx, Some(w))?;
     let size = p.size.unwrap_or([w.rect.w, w.rect.h]);
     let cursor = placement_cursor(ctx, d.work);
+    ensure!(
+        same_display_topology(&displays, &win::displays()?),
+        "Placement display topology changed"
+    );
     win::place(
         &w.id,
         geometry::near_cursor(d.work, cursor, size, p.center),
@@ -342,7 +365,7 @@ fn correlate(
     while std::time::Instant::now() < deadline {
         interrupted(c)?;
         let epoch = win::window_change_epoch();
-        let mut candidates = win::windows_for_pid(pid).into_iter().filter(|w| {
+        let mut candidates = win::windows_for_pid(pid)?.into_iter().filter(|w| {
             w.id.started == started
                 && matches(w, exe, elevated)
                 && !before.iter().any(|b| b.id == w.id)
@@ -364,7 +387,7 @@ fn correlate(
     }
     bail!("No unambiguous new window from launched process")
 }
-fn same_display_topology(expected: &[Display], actual: &[Display]) -> bool {
+pub(crate) fn same_display_topology(expected: &[Display], actual: &[Display]) -> bool {
     expected.len() == actual.len()
         && expected
             .iter()
@@ -407,13 +430,16 @@ impl Windows {
             self.undo = Some(UndoBatch { displays, entries });
         }
     }
-    fn apply(&mut self, moves: Vec<(Window, Rect)>, preserve: bool, c: &Control<'_>) -> Outcome {
+    fn apply(
+        &mut self,
+        displays: Vec<Display>,
+        moves: Vec<(Window, Rect)>,
+        preserve: bool,
+        c: &Control<'_>,
+    ) -> Outcome {
         if moves.is_empty() {
             return Outcome::new(Status::Failed, "No eligible windows");
         }
-        let Ok(displays) = win::displays() else {
-            return Outcome::new(Status::Failed, "Display inventory unavailable");
-        };
         let mut undo = Vec::new();
         let mut verified = Vec::new();
         let mut fail = 0;
@@ -425,7 +451,7 @@ impl Windows {
                 fail += 1;
                 break;
             }
-            let (matched, entry) = native_move(w, *r, preserve, c);
+            let (matched, entry) = native_move(w, *r, &displays, preserve, c);
             if matched {
                 verified.push(w.id.clone());
             } else {
@@ -455,14 +481,14 @@ impl Windows {
         selection: &WindowSelection,
         layout: &Layout,
         spacing: (i32, i32),
-        display: &Display,
+        target: (Display, Vec<Display>),
         outputs: &BTreeMap<String, Output>,
         c: &Control<'_>,
     ) -> Result<Outcome> {
+        let (display, displays) = target;
         let ids = workflow_layout_targets(selection, outputs)?;
         let mixed = ids.iter().any(|id| matches!(id, LayoutWindow::Browser(_)));
-        let live = win::windows();
-        let displays = win::displays()?;
+        let live = win::windows()?;
         let needle = selection.executable_filter.to_lowercase();
         let mut prepared = Vec::new();
         for id in ids {
@@ -501,7 +527,7 @@ impl Windows {
         }
         prepared.truncate(selection.count);
         ensure!(
-            displays.iter().any(|d| d == display)
+            displays.iter().any(|d| d == &display)
                 && same_display_topology(&displays, &win::displays()?),
             "Layout displays changed during preparation"
         );
@@ -519,7 +545,7 @@ impl Windows {
                     PreparedLayout::Browser(_) => None,
                 })
                 .collect();
-            let mut outcome = self.apply(moves, false, c);
+            let mut outcome = self.apply(displays, moves, false, c);
             if count < selection.count && outcome.status == Status::Success {
                 outcome.status = Status::Partial;
             }
@@ -538,7 +564,7 @@ impl Windows {
             }
             match window {
                 PreparedLayout::Native(w) => {
-                    let (matched, entry) = native_move(&w, cell, false, c);
+                    let (matched, entry) = native_move(&w, cell, &displays, false, c);
                     if matched {
                         verified.push(LayoutWindow::Native(w.id.clone()));
                     } else {
@@ -644,7 +670,7 @@ impl Windows {
                 elevated,
                 placement,
             } => {
-                let before = win::windows();
+                let before = win::windows()?;
                 if *mode != LaunchMode::AlwaysNew {
                     let mru = win::recent_from(&before);
                     let found = mru
@@ -865,14 +891,22 @@ impl Windows {
                 gap,
                 padding,
             } => {
-                let d = target(display, ctx, None)?;
+                let displays = win::displays()?;
+                let d = target(&displays, display, ctx, None)?;
                 if selection.rule == Selection::WorkflowOutputs {
-                    return self.arrange_outputs(selection, layout, (*gap, *padding), &d, o, c);
+                    return self.arrange_outputs(
+                        selection,
+                        layout,
+                        (*gap, *padding),
+                        (d, displays),
+                        o,
+                        c,
+                    );
                 }
                 let all = if selection.rule == Selection::Recent {
-                    win::recent()
+                    win::recent()?
                 } else {
-                    win::windows()
+                    win::windows()?
                 };
                 let ws = geometry::select(
                     &all,
@@ -885,7 +919,8 @@ impl Windows {
                 );
                 let count = ws.len();
                 let cells = geometry::cells(d.work, layout, count, *gap, *padding)?;
-                let mut out = self.apply(ws.into_iter().zip(cells).collect(), false, c);
+                let mut out =
+                    self.apply(displays, ws.into_iter().zip(cells).collect(), false, c);
                 if count < selection.count && out.status == Status::Success {
                     out.status = Status::Partial;
                     out.message = format!(
@@ -901,16 +936,17 @@ impl Windows {
                 group,
                 include_minimized,
             } => {
+                let displays = win::displays()?;
                 let w = selected(window, ctx, o)?;
-                let src = named(&w.display)?;
-                let dst = named(display)?;
+                let src = named(&displays, &w.display)?;
+                let dst = named(&displays, display)?;
                 ensure!(
                     !display.starts_with("session:"),
                     "Destination display identity is not stable"
                 );
                 ensure!(src.id != dst.id, "Window already on target display");
                 let ws = if *group {
-                    win::windows()
+                    win::windows()?
                         .into_iter()
                         .filter(|x| x.display == src.id && (*include_minimized || !x.minimized))
                         .collect()
@@ -918,6 +954,7 @@ impl Windows {
                     vec![w]
                 };
                 Ok(self.apply(
+                    displays,
                     ws.into_iter()
                         .map(|w| {
                             let r = geometry::transfer(w.rect, src.work, dst.work);
@@ -937,10 +974,11 @@ impl Windows {
                     !first.starts_with("session:") && !second.starts_with("session:"),
                     "Display identity is not stable"
                 );
-                let a = named(first)?;
-                let b = named(second)?;
+                let displays = win::displays()?;
+                let a = named(&displays, first)?;
+                let b = named(&displays, second)?;
                 ensure!(a.id != b.id, "Select two distinct displays");
-                let snapshot = win::windows();
+                let snapshot = win::windows()?;
                 let moves = snapshot
                     .into_iter()
                     .filter(|w| *include_minimized || !w.minimized)
@@ -955,7 +993,7 @@ impl Windows {
                         Some((w, r))
                     })
                     .collect();
-                Ok(self.apply(moves, true, c))
+                Ok(self.apply(displays, moves, true, c))
             }
             Action::Undo => {
                 let displays = win::displays()?;
@@ -982,7 +1020,12 @@ impl Windows {
                             let result =
                                 native_transition(&entry.applied, native_observation, |before| {
                                     let (placed, issued) =
-                                        win::place_tracked(&before.id, entry.original.rect, c);
+                                        win::place_tracked(
+                                            &before.id,
+                                            entry.original.rect,
+                                            entry.original.minimized || entry.original.maximized,
+                                            c,
+                                        );
                                     let matched = placed.is_ok()
                                         && win::restore_state(&entry.original, c).is_ok();
                                     (matched, issued)
@@ -1049,7 +1092,7 @@ impl Platform for Windows {
     fn snapshot(&self, source: &str) -> InvocationContext {
         win::snapshot(source)
     }
-    fn windows(&self, recent: bool) -> Vec<Window> {
+    fn windows(&self, recent: bool) -> Result<Vec<Window>> {
         if recent {
             win::recent()
         } else {
@@ -1068,6 +1111,18 @@ impl Platform for Windows {
     ) -> Result<bool> {
         interrupted(c)?;
         match condition {
+            Condition::WindowExists(WindowTarget::Durable {
+                executable,
+                title,
+                elevated,
+            }) => {
+                let windows = win::windows()?;
+                Ok(windows
+                    .iter()
+                    .filter(|w| durable_matches(w, executable, title, *elevated))
+                    .count()
+                    == 1)
+            }
             Condition::WindowExists(t) => Ok(selected(t, ctx, outputs).is_ok()),
             Condition::DisplayExists(id) => Ok(win::displays()?.iter().any(|d| &d.id == id)),
             Condition::UrlExists(url) => {
@@ -1463,5 +1518,65 @@ mod native_undo_tests {
         )
         .is_none());
         assert_eq!(entry.observe_restore(true, window(0)), (true, true));
+    }
+}
+
+#[cfg(test)]
+mod checked_snapshot_tests {
+    use super::*;
+    #[test]
+    fn target_resolution_uses_planned_inventory() {
+        let d = Display {
+            id: "target".into(),
+            primary: true,
+            ..Default::default()
+        };
+        let ctx = InvocationContext::default();
+        assert_eq!(
+            target(std::slice::from_ref(&d), &DisplayTarget::Primary, &ctx, None).unwrap(),
+            d
+        );
+        assert!(named(&[], "target").is_err());
+        assert!(named(&[d.clone(), d], "target").is_err());
+    }
+    #[test]
+    fn preserved_window_must_match_geometry_and_display() {
+        let rect = Rect {
+            x: 100,
+            y: 100,
+            w: 800,
+            h: 600,
+        };
+        let display = Display {
+            id: "target".into(),
+            area: Rect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080,
+            },
+            ..Default::default()
+        };
+        let mut w = Window {
+            rect,
+            display: display.id.clone(),
+            maximized: true,
+            resizable: true,
+            ..Default::default()
+        };
+        assert!(verified_native_geometry(
+            &w,
+            rect,
+            std::slice::from_ref(&display)
+        ));
+        w.rect.x += 50;
+        assert!(!verified_native_geometry(
+            &w,
+            rect,
+            std::slice::from_ref(&display)
+        ));
+        w.rect = rect;
+        w.display = "wrong".into();
+        assert!(!verified_native_geometry(&w, rect, &[display]));
     }
 }

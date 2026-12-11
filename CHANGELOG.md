@@ -1,3 +1,12 @@
+# DeskImpulse v0.1.10
+
+- Reject incomplete Win32 window enumeration in action selection, launch correlation, conditions and inventory publication.
+- Resolve layout targets and calculate movement geometry from one checked display snapshot; preserve that snapshot through execution and Undo.
+- Verify the final monitor and restored geometry of minimized/maximized native windows instead of accepting state alone. Use outer restoration coordinates for preserved non-normal windows and their Undo.
+- Add regression cases for scan failure, target resolution, monitor and geometry verification.
+
+[Release availability](https://github.com/lgg/desk-impulse/releases/tag/v0.1.10) is determined by the published tag and assets.
+
 # DeskImpulse v0.1.9
 
 - Use one guarded Undo batch for native and browser layout changes, with original and observed state. No-op or unsuccessful requests with no confirmed change retain the previous batch.
