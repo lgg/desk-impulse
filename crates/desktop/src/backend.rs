@@ -15,7 +15,8 @@ pub struct Windows {
 struct BrowserUndo {
     tab: TabId,
     original: bridge::BrowserLayoutSnapshot,
-    applied: bridge::BrowserLayoutSnapshot,
+    applied: Rect,
+    displays: Vec<Display>,
 }
 enum PreparedLayout {
     Native(Window),
@@ -428,6 +429,7 @@ impl Windows {
         let mut verified = Vec::new();
         let mut failed = 0;
         let mut attempted = false;
+        let mut changed = false;
         for (window, cell) in prepared.into_iter().zip(cells) {
             if c.check().is_err() {
                 break;
@@ -470,12 +472,20 @@ impl Windows {
                     );
                     match result {
                         Ok(applied) => {
-                            verified.push(LayoutWindow::Browser(tab.clone()));
-                            browser_undo.push(BrowserUndo {
-                                tab,
-                                original,
-                                applied,
-                            });
+                            if applied.matched {
+                                verified.push(LayoutWindow::Browser(tab.clone()));
+                            } else {
+                                failed += 1;
+                            }
+                            if applied.bounds != original.bounds {
+                                changed = true;
+                                browser_undo.push(BrowserUndo {
+                                    tab,
+                                    original,
+                                    applied: applied.bounds,
+                                    displays: displays.clone(),
+                                });
+                            }
                         }
                         Err(_) => failed += 1,
                     }
@@ -487,7 +497,7 @@ impl Windows {
             self.browser_undo = browser_undo;
         }
         let status = c.check().err().unwrap_or({
-            if verified.is_empty() {
+            if verified.is_empty() && !changed {
                 Status::Failed
             } else if failed > 0 || count < selection.count {
                 Status::Partial
@@ -879,36 +889,42 @@ impl Windows {
                 }
                 self.undo = failed;
                 let mut browser_failed = Vec::new();
-                for entry in self.browser_undo.drain(..) {
-                    let result = (|| -> Result<()> {
+                for mut entry in self.browser_undo.drain(..) {
+                    let result = (|| -> Result<bridge::BrowserLayoutChange> {
                         interrupted(c)?;
-                        let endpoint = bridge::layout_endpoint(&entry.tab, c)?;
-                        let current = bridge::layout_snapshot(&endpoint, &entry.tab, &displays, c)?;
+                        let current_displays = win::displays()?;
                         ensure!(
-                            current.bounds == entry.applied.bounds
-                                && current.display == entry.applied.display
-                                && current.work == entry.applied.work,
-                            "Browser layout changed after application"
+                            same_display_topology(&entry.displays, &current_displays)
+                                && same_display_topology(&displays, &current_displays),
+                            "Browser layout display topology changed"
                         );
+                        let endpoint = bridge::layout_endpoint(&entry.tab, c)?;
                         bridge::layout_set(
                             &endpoint,
                             &entry.tab,
                             bridge::BrowserLayoutMutation {
-                                displays: &displays,
+                                displays: &current_displays,
                                 target: &entry.original.display,
-                                expected: current.bounds,
+                                expected: entry.applied,
                                 cell: None,
                                 restore: Some(&entry.original),
                             },
                             c,
-                        )?;
-                        Ok(())
+                        )
                     })();
-                    if result.is_ok() {
-                        placed += 1;
-                        ok += 1;
-                    } else {
-                        browser_failed.push(entry);
+                    match result {
+                        Ok(change) if change.matched => {
+                            placed += 1;
+                            ok += 1;
+                        }
+                        Ok(change) => {
+                            if change.bounds != entry.applied {
+                                placed += 1;
+                            }
+                            entry.applied = change.bounds;
+                            browser_failed.push(entry);
+                        }
+                        Err(_) => browser_failed.push(entry),
                     }
                 }
                 self.browser_undo = browser_failed;

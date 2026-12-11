@@ -223,7 +223,13 @@ test("workflow layout refuses non-normal window and verifies rejected geometry",
   chrome.windows.get=get;
   const update=chrome.windows.update;
   chrome.windows.update=async(id,p)=>update(id,{...p,width:p.width+10});
-  await assert.rejects(execute({...req,op:"layout_set",layout}),/rejected layout cell/);
+  const partial=await execute({...req,op:"layout_set",layout});
+  assert.equal(partial.matched,false);
+  assert.deepEqual(partial.bounds,{x:0,y:0,w:810,h:600});
+  chrome.windows.update=update;
+  const restored=await execute({...req,op:"layout_set",layout:{displays:[native],target:"monitor",expected:partial.bounds,cell:null,restore:original}});
+  assert.equal(restored.matched,true);
+  assert.deepEqual(restored.bounds,original.bounds);
 });
 
 test("workflow layout refuses topology changes between preflight and mutation",async()=>{
@@ -248,4 +254,22 @@ test("workflow layout maps adjacent mixed-DPI cells without overlap",async()=>{
   const second=await execute({...req,op:"layout_set",layout:{displays,target:"scaled",expected:first.bounds,cell:{x:2881,y:0,w:959,h:1080},restore:null}});
   assert.equal(first.bounds.x+first.bounds.w,second.bounds.x);
   assert.equal(second.bounds.x+second.bounds.w,3200);
+});
+
+test("post-update topology failure retains exact observed geometry for safe retry",async()=>{
+  const {calls}=setup();
+  chrome.system={display:{getInfo:async()=>[display]}};
+  const req={session:null,tab:1,window:3,url:"https://example.com/?x=1#one"};
+  const original=await execute({...req,op:"layout_snapshot",layout:{displays:[native]}});
+  let checks=0;
+  chrome.system.display.getInfo=async()=>++checks<3?[display]:[display,display];
+  const partial=await execute({...req,op:"layout_set",layout:{displays:[native],target:"monitor",expected:original.bounds,cell:{x:200,y:100,w:800,h:600},restore:null}});
+  assert.equal(partial.matched,false);
+  assert.deepEqual(partial.bounds,{x:200,y:100,w:800,h:600});
+  assert.equal(calls.length,1);
+  chrome.system.display.getInfo=async()=>[display];
+  const undo={displays:[native],target:"monitor",expected:partial.bounds,cell:null,restore:original};
+  await chrome.windows.update(3,{left:300});
+  await assert.rejects(execute({...req,op:"layout_set",layout:undo}),/geometry changed/);
+  assert.equal(calls.length,2);
 });

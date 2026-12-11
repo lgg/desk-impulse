@@ -186,10 +186,16 @@ async function layoutOperation(m) {
   if (!sameRect((await normalLayoutWindow(m)).bounds,current)) throw Error("Browser window geometry changed before layout");
   checkDeadline(m);
   await chrome.windows.update(m.window,{left:desired.x,top:desired.y,width:desired.w,height:desired.h});
-  const confirmed=mappedDisplay(p.displays,await chrome.system.display.getInfo(),p.target);
+  let mappingConfirmed=false;
+  try {
+    const confirmed=mappedDisplay(p.displays,await chrome.system.display.getInfo(),p.target);
+    mappingConfirmed=sameRect(confirmed.work,work);
+  } catch (error) {
+    // The update returned; preserve independently observed geometry even if display verification fails.
+    console.warn("DeskImpulse post-layout display verification failed",error.name);
+  }
   const actual=await normalLayoutWindow(m);
-  if (!sameRect(confirmed.work,work)||!sameRect(actual.bounds,desired)) throw Error("Browser rejected layout cell");
-  return {tab:actual.tab,bounds:actual.bounds,display:native.id,work};
+  return {tab:actual.tab,bounds:actual.bounds,matched:mappingConfirmed&&sameRect(actual.bounds,desired)};
 }
 async function execute(m) {
   checkDeadline(m);
