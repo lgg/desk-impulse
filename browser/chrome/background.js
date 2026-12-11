@@ -263,6 +263,7 @@ async function execute(m) {
     if (current.id!==active.id || !current.active || current.windowId!==w.id) throw Error("Active tab changed before replacement");
     checkDeadline(m);
     t=await chrome.tabs.update(active.id,{url:m.url,active:true});
+    if (!t || t.id!==active.id) throw Error("Tab mutation identity changed");
   }
   if (!t || t.windowId!==w.id) throw Error("Tab mutation identity changed");
   return mutationResult(t,m,false,true);

@@ -964,6 +964,7 @@ struct Desktop {
     system_dark: bool,
     quit: bool,
     quit_pending: bool,
+    quit_prompt: bool,
     shown: bool,
     inventory_requested: bool,
     _tray: TrayIcon,
@@ -1049,6 +1050,7 @@ impl Desktop {
             system_dark: client_system_dark,
             quit: false,
             quit_pending: false,
+            quit_prompt: false,
             shown,
             inventory_requested: shown,
             _tray: tray,
@@ -1150,6 +1152,7 @@ impl Desktop {
                     self.saved = s;
                     if self.quit_pending && self.dirty() {
                         self.quit_pending = false;
+                        self.quit_prompt = true;
                         self.status = t("Saved; newer edits are still unsaved");
                     } else {
                         self.status = t("Saved");
@@ -1158,6 +1161,7 @@ impl Desktop {
                 Event::Status(s) => self.status = s,
                 Event::ApplyFailed(s) => {
                     self.pending = None;
+                    self.quit_prompt |= self.quit_pending;
                     self.quit_pending = false;
                     self.status = s;
                 }
@@ -1740,10 +1744,9 @@ impl eframe::App for Desktop {
             } else if e.id == self.pause.id().clone() {
                 self.submit(Job::Pause(!self.paused));
             } else if e.id == self.exit.id().clone() {
-                if self.pending.is_some() && !self.quit_pending {
-                    self.quit_pending = true;
+                if needs_quit_confirmation(self.dirty(), self.pending.is_some()) {
+                    self.quit_prompt = true;
                     self.client.visible.store(true, Ordering::Release);
-                    self.status = t("Saving settings; quit again to exit without waiting");
                 } else {
                     self.quit = true;
                     self.client.stop();
@@ -1862,8 +1865,46 @@ impl eframe::App for Desktop {
                 });
         });
         self.recorder(ctx);
+        if self.quit_prompt {
+            egui::Window::new(t("Confirm exit"))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    if self.pending.is_some() {
+                        ui.label(t("Settings are being saved."));
+                        if ui.button(t("Wait and quit")).clicked() {
+                            self.quit_pending = true;
+                            self.quit_prompt = false;
+                        }
+                    } else {
+                        ui.label(t("Unsaved settings will be lost if discarded."));
+                        if ui.button(t("Save and quit")).clicked() {
+                            self.submit(Job::Apply(Arc::new(self.draft.clone())));
+                            if self.pending.is_some() {
+                                self.quit_pending = true;
+                                self.quit_prompt = false;
+                            }
+                        }
+                        if ui.button(t("Discard and quit")).clicked() {
+                            self.quit = true;
+                            self.client.stop();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                    if ui.button(t("Cancel")).clicked() {
+                        self.quit_pending = false;
+                        self.quit_prompt = false;
+                    }
+                });
+        }
     }
 }
+
+fn needs_quit_confirmation(dirty: bool, pending: bool) -> bool {
+    dirty || pending
+}
+
 pub fn run(client: Client) -> anyhow::Result<()> {
     let initial = client.visible.load(Ordering::Acquire);
     let icon = Arc::new(egui::IconData {
@@ -1931,5 +1972,17 @@ mod ui_load_tests {
             assert!(Arc::ptr_eq(&text, &original));
         }
         assert_eq!(offset, 0);
+    }
+}
+
+#[cfg(test)]
+mod quit_regression {
+    use super::needs_quit_confirmation;
+    #[test]
+    fn only_a_clean_idle_draft_may_exit_without_confirmation() {
+        assert!(!needs_quit_confirmation(false, false));
+        assert!(needs_quit_confirmation(true, false));
+        assert!(needs_quit_confirmation(false, true));
+        assert!(needs_quit_confirmation(true, true));
     }
 }
