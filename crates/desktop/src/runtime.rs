@@ -613,8 +613,14 @@ fn path_identity(path: &Path) -> Result<PathBuf> {
     }
 }
 fn safe_export(destination: &Path, active: &Path) -> Result<()> {
-    let name=destination.file_name().and_then(|n|n.to_str()).ok_or_else(||anyhow!("Export requires a normal filename"))?;
-    ensure!(!name.contains(':')&&!name.ends_with(['.',' ']),"Export requires a normal filename");
+    let name = destination
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("Export requires a normal filename"))?;
+    ensure!(
+        !name.contains(':') && !name.ends_with(['.', ' ']),
+        "Export requires a normal filename"
+    );
     let protected = [
         path_identity(active)?,
         path_identity(&config::backup_path(active))?,
@@ -719,7 +725,9 @@ fn worker(
                 "Settings could not be saved or applied; check values, disk and permissions"
             }
             Job::Import(_) => "Settings import failed; check file format and permissions",
-            Job::Export(_) => "Settings export failed; choose a new file and check disk permissions",
+            Job::Export(_) => {
+                "Settings export failed; choose a new file and check disk permissions"
+            }
             Job::Pause(_) => "Shortcut state could not be changed; check conflicts or restart",
             Job::Register(_) => {
                 "Native host registration failed; check extension ID and permissions"
@@ -750,7 +758,7 @@ fn worker(
                         .read()
                         .map_err(|_| anyhow!("Settings lock unavailable"))?
                         .clone();
-                    config::export_new(&p,&s,win::atomic_publish_new)?;
+                    config::export_new(&p, &s, win::atomic_publish_new)?;
                     let _ = events.send(Event::Status(
                         "Settings exported; file contains private snippets and action parameters"
                             .into(),
@@ -1740,8 +1748,8 @@ mod storage_selection_tests {
         assert!(safe_export(&root.join("settings.txt"), &path).is_err());
         assert!(safe_export(&root.join(".").join("SETTINGS.JSON"), &path).is_err());
         assert!(safe_export(&root.join("external.json"), &path).is_ok());
-        assert!(safe_export(&root.join("settings.json:stream"),&path).is_err());
-        assert!(safe_export(&root.join("settings.json."),&path).is_err());
+        assert!(safe_export(&root.join("settings.json:stream"), &path).is_err());
+        assert!(safe_export(&root.join("settings.json."), &path).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"primary");
         assert_eq!(fs::read(config::backup_path(&path)).unwrap(), b"backup");
         fs::remove_dir_all(root).unwrap();
@@ -1749,20 +1757,41 @@ mod storage_selection_tests {
 }
 
 #[cfg(test)]
-mod export_publication_tests{
+mod export_publication_tests {
     use super::*;
-    #[test]fn concurrent_destination_creation_does_not_get_overwritten(){
-        let root=std::env::temp_dir().join(format!("deskimpulse-export-race-{}",bridge::token().unwrap()));fs::create_dir_all(&root).unwrap();let dest=root.join("export.json");
-        let result=config::export_new(&dest,&Settings::default(),|staged,target|{fs::write(target,b"concurrent writer")?;win::atomic_publish_new(staged,target)});
-        assert!(result.is_err());assert_eq!(fs::read(&dest).unwrap(),b"concurrent writer");assert_eq!(fs::read_dir(&root).unwrap().count(),1);fs::remove_dir_all(root).unwrap();
+    #[test]
+    fn concurrent_destination_creation_does_not_get_overwritten() {
+        let root = std::env::temp_dir().join(format!(
+            "deskimpulse-export-race-{}",
+            bridge::token().unwrap()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let dest = root.join("export.json");
+        let result = config::export_new(&dest, &Settings::default(), |staged, target| {
+            fs::write(target, b"concurrent writer")?;
+            win::atomic_publish_new(staged, target)
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"concurrent writer");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
-    #[test]fn export_uses_non_replacing_windows_publication(){
-        let root=std::env::temp_dir().join(format!("deskimpulse-export-publish-{}",bridge::token().unwrap()));
-        fs::create_dir_all(&root).unwrap();let dest=root.join("export.json");let settings=Settings::default();
-        config::export_new(&dest,&settings,win::atomic_publish_new).unwrap();
-        assert_eq!(config::read(&dest).unwrap(),settings);
-        fs::write(&dest,b"existing unrelated bytes").unwrap();
-        assert!(config::export_new(&dest,&settings,win::atomic_publish_new).is_err());
-        assert_eq!(fs::read(&dest).unwrap(),b"existing unrelated bytes");assert!(!config::backup_path(&dest).exists());assert_eq!(fs::read_dir(&root).unwrap().count(),1);fs::remove_dir_all(root).unwrap();
+    #[test]
+    fn export_uses_non_replacing_windows_publication() {
+        let root = std::env::temp_dir().join(format!(
+            "deskimpulse-export-publish-{}",
+            bridge::token().unwrap()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let dest = root.join("export.json");
+        let settings = Settings::default();
+        config::export_new(&dest, &settings, win::atomic_publish_new).unwrap();
+        assert_eq!(config::read(&dest).unwrap(), settings);
+        fs::write(&dest, b"existing unrelated bytes").unwrap();
+        assert!(config::export_new(&dest, &settings, win::atomic_publish_new).is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"existing unrelated bytes");
+        assert!(!config::backup_path(&dest).exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 }

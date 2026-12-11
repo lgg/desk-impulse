@@ -1094,9 +1094,13 @@ impl Drop for ClipboardOwner {
 fn clipboard_owner() -> Hwnd {
     CLIP_OWNER.load(std::sync::atomic::Ordering::Acquire)
 }
-pub fn atomic_replace(from:&Path,to:&Path)->Result<()> {atomic_move(from,to,1|8)}
-pub fn atomic_publish_new(from:&Path,to:&Path)->Result<()> {atomic_move(from,to,8)}
-fn atomic_move(from:&Path,to:&Path,flags:u32)->Result<()> {
+pub fn atomic_replace(from: &Path, to: &Path) -> Result<()> {
+    atomic_move(from, to, 1 | 8)
+}
+pub fn atomic_publish_new(from: &Path, to: &Path) -> Result<()> {
+    atomic_move(from, to, 8)
+}
+fn atomic_move(from: &Path, to: &Path, flags: u32) -> Result<()> {
     unsafe {
         if MoveFileExW(
             wide(from.as_os_str()).as_ptr(),

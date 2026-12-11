@@ -55,8 +55,12 @@ pub fn load(path: &Path) -> Result<(Settings, bool)> {
     }
 }
 struct Cleanup(PathBuf);
-impl Drop for Cleanup {fn drop(&mut self){let _=fs::remove_file(&self.0);}}
-fn stage_settings(path:&Path,s:&Settings)->Result<(Cleanup,u128)>{
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+fn stage_settings(path: &Path, s: &Settings) -> Result<(Cleanup, u128)> {
     s.validate()?;
 
     if let Some(parent) = path.parent() {
@@ -70,7 +74,7 @@ fn stage_settings(path:&Path,s:&Settings)->Result<(Cleanup,u128)>{
         .write(true)
         .create_new(true)
         .open(&tmp)?;
-    let cleanup=Cleanup(tmp);
+    let cleanup = Cleanup(tmp);
     let written = write_bounded_json(
         std::io::BufWriter::with_capacity(64 * 1024, &mut file),
         s,
@@ -82,14 +86,18 @@ fn stage_settings(path:&Path,s:&Settings)->Result<(Cleanup,u128)>{
     });
     drop(file);
     written?;
-    Ok((cleanup,nonce))
+    Ok((cleanup, nonce))
 }
-pub fn export_new(path:&Path,s:&Settings,publish_new:impl FnOnce(&Path,&Path)->Result<()>)->Result<()> {
-    let (staged,_)=stage_settings(path,s)?;
-    publish_new(&staged.0,path)
+pub fn export_new(
+    path: &Path,
+    s: &Settings,
+    publish_new: impl FnOnce(&Path, &Path) -> Result<()>,
+) -> Result<()> {
+    let (staged, _) = stage_settings(path, s)?;
+    publish_new(&staged.0, path)
 }
-pub fn save(path:&Path,s:&Settings,replace:impl Fn(&Path,&Path)->Result<()>)->Result<()> {
-    let (staged,nonce)=stage_settings(path,s)?;
+pub fn save(path: &Path, s: &Settings, replace: impl Fn(&Path, &Path) -> Result<()>) -> Result<()> {
+    let (staged, nonce) = stage_settings(path, s)?;
     let previous = match read_bytes(path) {
         Ok(bytes) => Some(bytes),
         Err(e) if not_found(&e) => None,
@@ -105,18 +113,16 @@ pub fn save(path:&Path,s:&Settings,replace:impl Fn(&Path,&Path)->Result<()>)->Re
         },
         None => None,
     };
-    let b=backup_path(path);
+    let b = backup_path(path);
     match read_bytes(&b) {
-            Ok(bytes) => match decode(&bytes) {
-                Err(e) if e.is::<UnsupportedSchema>() => return Err(e),
-                _ => {}
-            },
-            Err(e) if not_found(&e) => {}
-            Err(e) => {
-                return Err(e.context("Cannot read recovery backup safely; refusing replacement"))
-            }
+        Ok(bytes) => match decode(&bytes) {
+            Err(e) if e.is::<UnsupportedSchema>() => return Err(e),
+            _ => {}
+        },
+        Err(e) if not_found(&e) => {}
+        Err(e) => return Err(e.context("Cannot read recovery backup safely; refusing replacement")),
     }
-    if let Some(previous)=previous {
+    if let Some(previous) = previous {
         let bt = path.with_extension(format!("bak.{}.{nonce}.tmp", std::process::id()));
         let mut backup = fs::OpenOptions::new()
             .write(true)
@@ -128,7 +134,7 @@ pub fn save(path:&Path,s:&Settings,replace:impl Fn(&Path,&Path)->Result<()>)->Re
         written?;
         replace(&bt, &b)?;
     }
-    replace(&staged.0,path)
+    replace(&staged.0, path)
 }
 
 fn write_bounded_json(writer: impl Write, s: &Settings, limit: u64) -> Result<()> {
@@ -347,16 +353,51 @@ mod size_tests {
 #[cfg(test)]
 mod export_tests {
     use super::*;
-    #[test]fn failed_export_publication_cleans_staging_and_keeps_destination(){
-        let root=std::env::temp_dir().join(format!("deskimpulse-export-test-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        fs::create_dir_all(&root).unwrap();let target=root.join("export.json");fs::write(&target,b"unrelated file").unwrap();
-        let err=export_new(&target,&Settings::default(),|staged,dest|{assert_eq!(read(staged).unwrap(),Settings::default());assert_eq!(dest,target);anyhow::bail!("injected publication failure")});
-        assert!(err.is_err());assert_eq!(fs::read(&target).unwrap(),b"unrelated file");assert_eq!(fs::read_dir(&root).unwrap().count(),1);fs::remove_dir_all(root).unwrap();
+    #[test]
+    fn failed_export_publication_cleans_staging_and_keeps_destination() {
+        let root = std::env::temp_dir().join(format!(
+            "deskimpulse-export-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("export.json");
+        fs::write(&target, b"unrelated file").unwrap();
+        let err = export_new(&target, &Settings::default(), |staged, dest| {
+            assert_eq!(read(staged).unwrap(), Settings::default());
+            assert_eq!(dest, target);
+            anyhow::bail!("injected publication failure")
+        });
+        assert!(err.is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"unrelated file");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
-    #[test]fn future_backup_protects_missing_primary_from_new_save(){
-        let root=std::env::temp_dir().join(format!("deskimpulse-backup-test-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        fs::create_dir_all(&root).unwrap();let target=root.join("settings.json");let future=br#"{"schema":999,"keep":true}"#;fs::write(backup_path(&target),future).unwrap();
-        assert!(save(&target,&Settings::default(),|_,_|panic!("must not publish")).unwrap_err().is::<UnsupportedSchema>());
-        assert!(!target.exists());assert_eq!(fs::read(backup_path(&target)).unwrap(),future);assert_eq!(fs::read_dir(&root).unwrap().count(),1);fs::remove_dir_all(root).unwrap();
+    #[test]
+    fn future_backup_protects_missing_primary_from_new_save() {
+        let root = std::env::temp_dir().join(format!(
+            "deskimpulse-backup-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("settings.json");
+        let future = br#"{"schema":999,"keep":true}"#;
+        fs::write(backup_path(&target), future).unwrap();
+        assert!(save(&target, &Settings::default(), |_, _| panic!(
+            "must not publish"
+        ))
+        .unwrap_err()
+        .is::<UnsupportedSchema>());
+        assert!(!target.exists());
+        assert_eq!(fs::read(backup_path(&target)).unwrap(), future);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 }
