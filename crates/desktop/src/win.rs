@@ -1,0 +1,1202 @@
+//! Small, isolated Win32 ABI surface; HWNDs are never serialized without process identity.
+use anyhow::{anyhow, bail, ensure, Result};
+use desk_impulse_core::{geometry::Rect, *};
+use std::{
+    ffi::c_void,
+    os::windows::ffi::OsStrExt,
+    path::Path,
+    sync::{Mutex, OnceLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+pub type Handle = isize;
+pub type Hwnd = isize;
+type Bool = i32;
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct R {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+impl From<R> for Rect {
+    fn from(r: R) -> Self {
+        Self {
+            x: r.left,
+            y: r.top,
+            w: r.right - r.left,
+            h: r.bottom - r.top,
+        }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Msg {
+    pub hwnd: Hwnd,
+    pub message: u32,
+    pub wparam: usize,
+    pub lparam: isize,
+    pub time: u32,
+    pub pt: Point,
+    pub private: u32,
+}
+#[repr(C)]
+struct MonitorInfo {
+    size: u32,
+    monitor: R,
+    work: R,
+    flags: u32,
+    device: [u16; 32],
+}
+#[repr(C)]
+struct DisplayDevice {
+    size: u32,
+    name: [u16; 32],
+    string: [u16; 128],
+    flags: u32,
+    id: [u16; 128],
+    key: [u16; 128],
+}
+#[repr(C)]
+#[derive(Default)]
+struct FileTime {
+    lo: u32,
+    hi: u32,
+}
+#[repr(C)]
+struct ShellInfo {
+    size: u32,
+    mask: u32,
+    hwnd: Hwnd,
+    verb: *const u16,
+    file: *const u16,
+    parameters: *const u16,
+    directory: *const u16,
+    show: i32,
+    instance: Handle,
+    idlist: *mut c_void,
+    class: *const u16,
+    class_key: Handle,
+    hotkey: u32,
+    icon: Handle,
+    process: Handle,
+}
+#[link(name = "user32")]
+extern "system" {
+    fn EnumWindows(cb: extern "system" fn(Hwnd, isize) -> Bool, data: isize) -> Bool;
+    fn GetWindowTextLengthW(hwnd: Hwnd) -> i32;
+    fn GetWindowTextW(hwnd: Hwnd, text: *mut u16, count: i32) -> i32;
+    fn IsWindow(hwnd: Hwnd) -> Bool;
+    fn IsWindowVisible(hwnd: Hwnd) -> Bool;
+    fn IsIconic(hwnd: Hwnd) -> Bool;
+    fn IsZoomed(hwnd: Hwnd) -> Bool;
+    fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
+    fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
+    fn GetWindowRect(hwnd: Hwnd, rect: *mut R) -> Bool;
+    fn GetShellWindow() -> Hwnd;
+    pub fn GetForegroundWindow() -> Hwnd;
+    fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
+    fn ShowWindowAsync(hwnd: Hwnd, cmd: i32) -> Bool;
+    fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, w: i32, h: i32, flags: u32) -> Bool;
+    fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> Handle;
+    fn MonitorFromPoint(point: Point, flags: u32) -> Handle;
+    fn GetMonitorInfoW(monitor: Handle, info: *mut MonitorInfo) -> Bool;
+    fn EnumDisplayMonitors(
+        dc: Handle,
+        clip: *const R,
+        cb: extern "system" fn(Handle, Handle, *mut R, isize) -> Bool,
+        data: isize,
+    ) -> Bool;
+    fn EnumDisplayDevicesW(
+        device: *const u16,
+        index: u32,
+        out: *mut DisplayDevice,
+        flags: u32,
+    ) -> Bool;
+    fn GetCursorPos(point: *mut Point) -> Bool;
+    fn SetProcessDpiAwarenessContext(context: Handle) -> Bool;
+    pub fn RegisterHotKey(hwnd: Hwnd, id: i32, mods: u32, key: u32) -> Bool;
+    pub fn UnregisterHotKey(hwnd: Hwnd, id: i32) -> Bool;
+    pub fn PeekMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32, remove: u32) -> Bool;
+    pub fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> Bool;
+    pub fn PostThreadMessageW(thread: u32, msg: u32, wparam: usize, lparam: isize) -> Bool;
+    pub fn TranslateMessage(msg: *const Msg) -> Bool;
+    pub fn DispatchMessageW(msg: *const Msg) -> isize;
+    fn SetWinEventHook(
+        min: u32,
+        max: u32,
+        module: Handle,
+        cb: extern "system" fn(Handle, u32, Hwnd, i32, i32, u32, u32),
+        pid: u32,
+        thread: u32,
+        flags: u32,
+    ) -> Handle;
+    fn UnhookWinEvent(hook: Handle) -> Bool;
+    fn OpenClipboard(hwnd: Hwnd) -> Bool;
+    fn CloseClipboard() -> Bool;
+    fn EmptyClipboard() -> Bool;
+    fn SetClipboardData(format: u32, mem: Handle) -> Handle;
+    fn MessageBoxW(hwnd: Hwnd, text: *const u16, title: *const u16, flags: u32) -> i32;
+}
+#[link(name = "kernel32")]
+extern "system" {
+    fn OpenProcess(access: u32, inherit: Bool, pid: u32) -> Handle;
+    fn GetProcessTimes(
+        process: Handle,
+        created: *mut FileTime,
+        exit: *mut FileTime,
+        kernel: *mut FileTime,
+        user: *mut FileTime,
+    ) -> Bool;
+    fn QueryFullProcessImageNameW(
+        process: Handle,
+        flags: u32,
+        name: *mut u16,
+        len: *mut u32,
+    ) -> Bool;
+    pub fn CloseHandle(handle: Handle) -> Bool;
+    pub fn GetCurrentProcessId() -> u32;
+    pub fn GetCurrentThreadId() -> u32;
+    pub fn CreateMutexW(attributes: *const c_void, initial: Bool, name: *const u16) -> Handle;
+    pub fn GetLastError() -> u32;
+    fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> Bool;
+    fn GlobalAlloc(flags: u32, size: usize) -> Handle;
+    fn GlobalLock(mem: Handle) -> *mut c_void;
+    fn GlobalUnlock(mem: Handle) -> Bool;
+    fn GlobalFree(mem: Handle) -> Handle;
+    fn GetProcessId(handle: Handle) -> u32;
+    fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
+    fn GetExitCodeProcess(handle: Handle, code: *mut u32) -> Bool;
+}
+#[link(name = "advapi32")]
+extern "system" {
+    fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> Bool;
+    fn GetTokenInformation(
+        token: Handle,
+        class: u32,
+        out: *mut c_void,
+        len: u32,
+        needed: *mut u32,
+    ) -> Bool;
+}
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteExW(info: *mut ShellInfo) -> Bool;
+}
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmGetWindowAttribute(hwnd: Hwnd, attr: u32, out: *mut c_void, len: u32) -> i32;
+}
+#[link(name = "shcore")]
+extern "system" {
+    fn GetDpiForMonitor(monitor: Handle, kind: i32, x: *mut u32, y: *mut u32) -> i32;
+}
+pub fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain(Some(0)).collect()
+}
+fn string(s: &[u16]) -> String {
+    String::from_utf16_lossy(&s[..s.iter().position(|&x| x == 0).unwrap_or(s.len())])
+}
+fn last() -> anyhow::Error {
+    std::io::Error::last_os_error().into()
+}
+pub fn alert(title: &str, message: &str) {
+    unsafe {
+        MessageBoxW(0, wide(message).as_ptr(), wide(title).as_ptr(), 0x10);
+    }
+}
+pub fn dpi_init() {
+    unsafe {
+        SetProcessDpiAwarenessContext(-4);
+    }
+}
+pub struct Owned(pub Handle);
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+fn process(pid: u32) -> Option<(u64, String, Option<bool>)> {
+    unsafe {
+        let p = Owned(OpenProcess(0x1000, 0, pid));
+        if p.0 == 0 {
+            return None;
+        }
+        let (mut c, mut e, mut k, mut u) = (
+            FileTime::default(),
+            FileTime::default(),
+            FileTime::default(),
+            FileTime::default(),
+        );
+        if GetProcessTimes(p.0, &mut c, &mut e, &mut k, &mut u) == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; 32768];
+        let mut len = buf.len() as u32;
+        let exe = if QueryFullProcessImageNameW(p.0, 0, buf.as_mut_ptr(), &mut len) != 0 {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        };
+        let mut tok = 0;
+        let elevated = if OpenProcessToken(p.0, 8, &mut tok) != 0 {
+            let tok = Owned(tok);
+            let mut val = 0u32;
+            let mut needed = 0;
+            if GetTokenInformation(tok.0, 20, (&mut val as *mut u32).cast(), 4, &mut needed) != 0 {
+                Some(val != 0)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Some(((u64::from(c.hi) << 32) | u64::from(c.lo), exe, elevated))
+    }
+}
+static GENERATIONS: OnceLock<Mutex<std::collections::HashMap<Hwnd, u64>>> = OnceLock::new();
+static GENERATION: OnceLock<std::sync::atomic::AtomicU64> = OnceLock::new();
+fn generation(hwnd: Hwnd) -> u64 {
+    let seq = GENERATION.get_or_init(|| {
+        std::sync::atomic::AtomicU64::new(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64,
+        )
+    });
+    let mut map = GENERATIONS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *map.entry(hwnd)
+        .or_insert_with(|| seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+extern "system" fn lifecycle_event(
+    _: Handle,
+    event: u32,
+    hwnd: Hwnd,
+    object: i32,
+    child: i32,
+    _: u32,
+    _: u32,
+) {
+    if hwnd != 0 && object == 0 && child == 0 && event == 0x8001 {
+        if let Ok(mut m) = GENERATIONS.get_or_init(Default::default).lock() {
+            m.remove(&hwnd);
+        }
+        if let Ok(mut h) = HISTORY.get_or_init(Default::default).lock() {
+            h.retain(|w| w.handle != hwnd as u64);
+        }
+    }
+}
+pub fn identity(hwnd: Hwnd) -> Option<WindowId> {
+    unsafe {
+        if hwnd == 0 || IsWindow(hwnd) == 0 {
+            return None;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let (started, _, _) = process(pid)?;
+        Some(WindowId {
+            handle: hwnd as u64,
+            pid,
+            started,
+            generation: generation(hwnd),
+        })
+    }
+}
+pub fn valid(id: &WindowId) -> bool {
+    identity(id.handle as Hwnd).as_ref() == Some(id)
+}
+fn monitor_info(m: Handle) -> Option<Display> {
+    unsafe {
+        let mut info: MonitorInfo = std::mem::zeroed();
+        info.size = std::mem::size_of::<MonitorInfo>() as u32;
+        if GetMonitorInfoW(m, &mut info) == 0 {
+            return None;
+        }
+        let label = string(&info.device);
+        let mut dev: DisplayDevice = std::mem::zeroed();
+        dev.size = std::mem::size_of::<DisplayDevice>() as u32;
+        let mut ids = Vec::new();
+        for i in 0..16 {
+            dev.size = std::mem::size_of::<DisplayDevice>() as u32;
+            if EnumDisplayDevicesW(info.device.as_ptr(), i, &mut dev, 1) == 0 {
+                break;
+            }
+            let id = string(&dev.id);
+            if dev.flags & 1 != 0 && !id.is_empty() {
+                ids.push(id);
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        let id = if ids.len() == 1 {
+            ids.remove(0)
+        } else {
+            String::new()
+        };
+        let mut x = 96;
+        let mut y = 96;
+        let _ = GetDpiForMonitor(m, 0, &mut x, &mut y);
+        Some(Display {
+            id: if id.is_empty() {
+                format!("session:{label}")
+            } else {
+                id
+            },
+            label,
+            area: info.monitor.into(),
+            work: info.work.into(),
+            dpi: x,
+            primary: info.flags & 1 != 0,
+        })
+    }
+}
+pub fn displays() -> Vec<Display> {
+    extern "system" fn cb(m: Handle, _: Handle, _: *mut R, data: isize) -> Bool {
+        if let Some(d) = monitor_info(m) {
+            unsafe { (&mut *(data as *mut Vec<Display>)).push(d) }
+        }
+        1
+    }
+    let mut list = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            0,
+            std::ptr::null(),
+            cb,
+            (&mut list as *mut Vec<Display>) as isize,
+        );
+    }
+    list
+}
+fn display_of(hwnd: Hwnd) -> Option<Display> {
+    monitor_info(unsafe { MonitorFromWindow(hwnd, 2) })
+}
+#[repr(C)]
+#[derive(Default)]
+struct WindowPlacement {
+    length: u32,
+    flags: u32,
+    show: u32,
+    min: Point,
+    max: Point,
+    normal: R,
+}
+#[repr(C)]
+#[derive(Default)]
+struct MinMaxInfo {
+    reserved: Point,
+    max_size: Point,
+    max_position: Point,
+    min_track: Point,
+    max_track: Point,
+}
+#[link(name = "user32")]
+extern "system" {
+    fn GetWindowPlacement(hwnd: Hwnd, placement: *mut WindowPlacement) -> Bool;
+    fn SendMessageTimeoutW(
+        hwnd: Hwnd,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+        flags: u32,
+        timeout: u32,
+        result: *mut usize,
+    ) -> usize;
+    fn GetSystemMetricsForDpi(index: i32, dpi: u32) -> i32;
+}
+fn normal_bounds(hwnd: Hwnd, display: &Display) -> Option<Rect> {
+    unsafe {
+        if IsIconic(hwnd) == 0 && IsZoomed(hwnd) == 0 {
+            return bounds(hwnd);
+        }
+        let mut p = WindowPlacement {
+            length: std::mem::size_of::<WindowPlacement>() as u32,
+            ..Default::default()
+        };
+        if GetWindowPlacement(hwnd, &mut p) == 0 {
+            return bounds(hwnd);
+        }
+        let mut r: Rect = p.normal.into();
+        r.x += display.work.x - display.area.x;
+        r.y += display.work.y - display.area.y;
+        r.valid().then_some(r)
+    }
+}
+fn bounds(hwnd: Hwnd) -> Option<Rect> {
+    unsafe {
+        let mut rect = R::default();
+        if DwmGetWindowAttribute(
+            hwnd,
+            9,
+            (&mut rect as *mut R).cast(),
+            std::mem::size_of::<R>() as u32,
+        ) < 0
+            && GetWindowRect(hwnd, &mut rect) == 0
+        {
+            return None;
+        }
+        let r: Rect = rect.into();
+        r.valid().then_some(r)
+    }
+}
+fn window(hwnd: Hwnd) -> Option<Window> {
+    unsafe {
+        if hwnd == 0 || hwnd == GetShellWindow() || IsWindowVisible(hwnd) == 0 {
+            return None;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == GetCurrentProcessId() {
+            return None;
+        }
+        let ex = GetWindowLongPtrW(hwnd, -20) as u32;
+        if ex & 0x80 != 0 && ex & 0x40000 == 0 {
+            return None;
+        }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(hwnd, 14, (&mut cloaked as *mut u32).cast(), 4);
+        if cloaked != 0 {
+            return None;
+        }
+        let len = GetWindowTextLengthW(hwnd).clamp(0, 8192);
+        if len == 0 {
+            return None;
+        }
+        let mut text = vec![0u16; (len + 1) as usize];
+        GetWindowTextW(hwnd, text.as_mut_ptr(), len + 1);
+        let title = string(&text);
+        if title.is_empty() {
+            return None;
+        }
+        let (started, executable, elevated) = process(pid)?;
+        let monitor = display_of(hwnd)?;
+        let rect = normal_bounds(hwnd, &monitor)?;
+        let display = monitor.id;
+        Some(Window {
+            id: WindowId {
+                handle: hwnd as u64,
+                pid,
+                started,
+                generation: generation(hwnd),
+            },
+            title,
+            executable,
+            display,
+            rect,
+            elevated,
+            minimized: IsIconic(hwnd) != 0,
+            maximized: IsZoomed(hwnd) != 0,
+            resizable: GetWindowLongPtrW(hwnd, -16) & 0x40000 != 0,
+        })
+    }
+}
+pub fn windows() -> Vec<Window> {
+    extern "system" fn cb(hwnd: Hwnd, data: isize) -> Bool {
+        if let Some(w) = window(hwnd) {
+            unsafe { (&mut *(data as *mut Vec<Window>)).push(w) }
+        }
+        1
+    }
+    let mut list = Vec::new();
+    unsafe {
+        EnumWindows(cb, (&mut list as *mut Vec<Window>) as isize);
+    }
+    list
+}
+static HISTORY: OnceLock<Mutex<Vec<WindowId>>> = OnceLock::new();
+extern "system" fn foreground_event(_: Handle, _: u32, hwnd: Hwnd, _: i32, _: i32, _: u32, _: u32) {
+    if let Some(w) = window(hwnd) {
+        if let Ok(mut h) = HISTORY.get_or_init(Default::default).lock() {
+            h.retain(|i| i != &w.id);
+            h.insert(0, w.id);
+            h.truncate(128);
+        }
+    }
+}
+pub struct Hook(Handle, Handle);
+impl Hook {
+    pub fn install() -> Result<Self> {
+        let h = unsafe { SetWinEventHook(3, 3, 0, foreground_event, 0, 0, 2) };
+        let lifecycle = unsafe { SetWinEventHook(0x8001, 0x8001, 0, lifecycle_event, 0, 0, 2) };
+        if h == 0 || lifecycle == 0 {
+            unsafe {
+                if h != 0 {
+                    UnhookWinEvent(h);
+                }
+                if lifecycle != 0 {
+                    UnhookWinEvent(lifecycle);
+                }
+            }
+            bail!("Window event hooks unavailable")
+        }
+        Ok(Self(h, lifecycle))
+    }
+}
+impl Drop for Hook {
+    fn drop(&mut self) {
+        unsafe {
+            UnhookWinEvent(self.0);
+            UnhookWinEvent(self.1);
+        }
+    }
+}
+pub fn recent() -> Vec<Window> {
+    let windows = windows();
+    let history = HISTORY
+        .get_or_init(Default::default)
+        .lock()
+        .map(|x| x.clone())
+        .unwrap_or_default();
+    history
+        .iter()
+        .filter_map(|id| windows.iter().find(|w| &w.id == id).cloned())
+        .collect()
+}
+pub fn snapshot(source: &str) -> InvocationContext {
+    unsafe {
+        let mut p = Point::default();
+        GetCursorPos(&mut p);
+        let fg = GetForegroundWindow();
+        InvocationContext {
+            timestamp_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+            cursor: [p.x, p.y],
+            foreground: identity(fg),
+            cursor_display: monitor_info(MonitorFromPoint(p, 2)),
+            foreground_display: display_of(fg),
+            source: source.into(),
+        }
+    }
+}
+pub fn focus(id: &WindowId, toggle: bool) -> Result<()> {
+    ensure!(valid(id), "Window is missing or changed");
+    let h = id.handle as Hwnd;
+    unsafe {
+        if toggle && GetForegroundWindow() == h {
+            ShowWindowAsync(h, 6);
+            for _ in 0..15 {
+                if IsIconic(h) != 0 {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            bail!("Window did not minimize")
+        }
+        if IsIconic(h) != 0 {
+            ShowWindowAsync(h, 9);
+            for _ in 0..15 {
+                if IsIconic(h) == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            ensure!(IsIconic(h) == 0, "Window did not restore");
+        }
+        if SetForegroundWindow(h) == 0 && GetForegroundWindow() != h {
+            bail!("Windows refused foreground activation")
+        }
+    }
+    Ok(())
+}
+pub fn place(id: &WindowId, r: Rect) -> Result<()> {
+    ensure!(
+        valid(id) && r.valid(),
+        "Window is missing or invalid geometry"
+    );
+    let h = id.handle as Hwnd;
+    unsafe {
+        if IsIconic(h) != 0 || IsZoomed(h) != 0 {
+            ShowWindowAsync(h, 9);
+            for _ in 0..15 {
+                if IsIconic(h) == 0 && IsZoomed(h) == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            ensure!(
+                IsIconic(h) == 0 && IsZoomed(h) == 0,
+                "Window did not restore"
+            );
+        }
+        let mut outer = R::default();
+        if GetWindowRect(h, &mut outer) == 0 {
+            return Err(last());
+        }
+        let visible = bounds(h).unwrap_or_else(|| outer.into());
+        let left = visible.x - outer.left;
+        let top = visible.y - outer.top;
+        let right = outer.right - visible.x - visible.w;
+        let bottom = outer.bottom - visible.y - visible.h;
+        let resize = GetWindowLongPtrW(h, -16) & 0x40000 != 0;
+        if !resize && (visible.w > r.w || visible.h > r.h) {
+            bail!("Non-resizable window cannot fit target")
+        }
+        if resize {
+            let dpi = display_of(h).map(|d| d.dpi).unwrap_or(96);
+            let mut m = MinMaxInfo::default();
+            m.min_track.x = GetSystemMetricsForDpi(34, dpi);
+            m.min_track.y = GetSystemMetricsForDpi(35, dpi);
+            let mut result = 0usize;
+            let _ = SendMessageTimeoutW(
+                h,
+                0x24,
+                0,
+                (&mut m as *mut MinMaxInfo) as isize,
+                0x2,
+                100,
+                &mut result,
+            );
+            ensure!(
+                r.w + left + right >= m.min_track.x && r.h + top + bottom >= m.min_track.y,
+                "Window minimum size exceeds target"
+            );
+        }
+        let flags = 0x4 | 0x10 | 0x200 | if resize { 0 } else { 1 };
+        if SetWindowPos(
+            h,
+            0,
+            r.x - left,
+            r.y - top,
+            r.w + left + right,
+            r.h + top + bottom,
+            flags,
+        ) == 0
+        {
+            return Err(last());
+        }
+        let actual = bounds(h).ok_or_else(|| anyhow!("Cannot verify window bounds"))?;
+        ensure!(
+            (actual.x - r.x).abs() <= 4
+                && (actual.y - r.y).abs() <= 4
+                && (!resize || ((actual.w - r.w).abs() <= 4 && (actual.h - r.h).abs() <= 4)),
+            "Window rejected requested bounds"
+        );
+    }
+    Ok(())
+}
+pub fn restore_state(w: &Window) -> Result<()> {
+    ensure!(valid(&w.id), "Window closed");
+    let h = w.id.handle as Hwnd;
+    unsafe {
+        if w.minimized {
+            ShowWindowAsync(h, 7);
+        } else if w.maximized {
+            ShowWindowAsync(h, 3);
+        } else {
+            return Ok(());
+        }
+        for _ in 0..15 {
+            if (w.minimized && IsIconic(h) != 0) || (w.maximized && IsZoomed(h) != 0) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    bail!("Window state was not restored")
+}
+pub fn clipboard(text: &str, control: &desk_impulse_core::engine::Control<'_>) -> Result<()> {
+    ensure!(!text.contains('\0'), "Clipboard text contains NUL");
+    let utf: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let mem = GlobalAlloc(2, utf.len() * 2);
+        if mem == 0 {
+            return Err(last());
+        }
+        let ptr = GlobalLock(mem);
+        if ptr.is_null() {
+            GlobalFree(mem);
+            return Err(last());
+        }
+        std::ptr::copy_nonoverlapping(utf.as_ptr(), ptr.cast::<u16>(), utf.len());
+        GlobalUnlock(mem);
+        // A private message-only window owns the clipboard without taking focus.
+        let owner = clipboard_owner();
+        if owner == 0 {
+            GlobalFree(mem);
+            bail!("Clipboard owner unavailable")
+        }
+        let mut opened = false;
+        for _ in 0..20 {
+            if control.check().is_err() {
+                break;
+            }
+            if OpenClipboard(owner) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !opened {
+            GlobalFree(mem);
+            bail!("Clipboard is busy or action cancelled")
+        }
+        let ok = EmptyClipboard() != 0 && SetClipboardData(13, mem) != 0;
+        CloseClipboard();
+        if !ok {
+            GlobalFree(mem);
+            bail!("Windows rejected clipboard text")
+        }
+    }
+    Ok(())
+}
+#[link(name = "user32")]
+extern "system" {
+    fn CreateWindowExW(
+        ex: u32,
+        class: *const u16,
+        name: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: Hwnd,
+        menu: Handle,
+        instance: Handle,
+        param: *const c_void,
+    ) -> Hwnd;
+}
+thread_local! {static CLIP_OWNER:Hwnd=unsafe{CreateWindowExW(0,wide("STATIC").as_ptr(),wide("DeskImpulse Clipboard").as_ptr(),0,0,0,0,0,-3,0,0,std::ptr::null())};}
+fn clipboard_owner() -> Hwnd {
+    CLIP_OWNER.with(|h| *h)
+}
+pub fn atomic_replace(from: &Path, to: &Path) -> Result<()> {
+    unsafe {
+        if MoveFileExW(
+            wide(from.as_os_str()).as_ptr(),
+            wide(to.as_os_str()).as_ptr(),
+            1 | 8,
+        ) == 0
+        {
+            return Err(last());
+        }
+    }
+    Ok(())
+}
+pub fn quote_arg(s: &str) -> String {
+    if !s.is_empty() && !s.contains([' ', '\t', '"']) {
+        return s.into();
+    }
+    let mut out = String::from("\"");
+    let mut slashes = 0;
+    for c in s.chars() {
+        if c == '\\' {
+            slashes += 1;
+            continue;
+        }
+        if c == '"' {
+            out.push_str(&"\\".repeat(slashes * 2 + 1));
+        } else {
+            out.push_str(&"\\".repeat(slashes));
+        }
+        slashes = 0;
+        out.push(c);
+    }
+    out.push_str(&"\\".repeat(slashes * 2));
+    out.push('"');
+    out
+}
+pub fn shell(file: &str, args: &[String], cwd: &str, elevated: bool) -> Result<Option<Owned>> {
+    let (f, p, d, v) = (
+        wide(file),
+        wide(
+            args.iter()
+                .map(|s| quote_arg(s))
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        wide(cwd),
+        wide(if elevated { "runas" } else { "open" }),
+    );
+    unsafe {
+        let mut s: ShellInfo = std::mem::zeroed();
+        s.size = std::mem::size_of::<ShellInfo>() as u32;
+        s.mask = 0x40 | 0x100 | 0x400;
+        s.verb = v.as_ptr();
+        s.file = f.as_ptr();
+        s.parameters = if args.is_empty() {
+            std::ptr::null()
+        } else {
+            p.as_ptr()
+        };
+        s.directory = if cwd.is_empty() {
+            std::ptr::null()
+        } else {
+            d.as_ptr()
+        };
+        s.show = 1;
+        if ShellExecuteExW(&mut s) == 0 {
+            return Err(last());
+        }
+        Ok((s.process != 0).then(|| Owned(s.process)))
+    }
+}
+pub fn pid(p: &Owned) -> u32 {
+    unsafe { GetProcessId(p.0) }
+}
+pub fn exit_code(p: &Owned) -> Result<Option<i32>> {
+    unsafe {
+        match WaitForSingleObject(p.0, 0) {
+            0 => {
+                let mut n = 0;
+                if GetExitCodeProcess(p.0, &mut n) == 0 {
+                    return Err(last());
+                }
+                Ok(Some(n as i32))
+            }
+            258 => Ok(None),
+            _ => Err(last()),
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn quoting() {
+        assert_eq!(quote_arg("abc"), "abc");
+        assert_eq!(quote_arg(""), "\"\"");
+        assert_eq!(quote_arg("a b"), "\"a b\"");
+        assert_eq!(quote_arg("a b\\"), "\"a b\\\\\"");
+    }
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetAsyncKeyState(key: i32) -> i16;
+    fn DestroyWindow(hwnd: Hwnd) -> Bool;
+    fn SendMessageW(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> isize;
+}
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateFontW(
+        height: i32,
+        width: i32,
+        escapement: i32,
+        orientation: i32,
+        weight: i32,
+        italic: u32,
+        underline: u32,
+        strike: u32,
+        charset: u32,
+        out: u32,
+        clip: u32,
+        quality: u32,
+        pitch: u32,
+        face: *const u16,
+    ) -> Handle;
+    fn DeleteObject(object: Handle) -> Bool;
+}
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegGetValueW(
+        key: Handle,
+        sub: *const u16,
+        value: *const u16,
+        flags: u32,
+        kind: *mut u32,
+        data: *mut c_void,
+        size: *mut u32,
+    ) -> i32;
+}
+pub static RECORDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn held(key: u32) -> bool {
+    unsafe { GetAsyncKeyState(key as i32) < 0 }
+}
+fn record_keys() -> impl Iterator<Item = u32> {
+    (0x30..=0x39)
+        .chain(0x41..=0x5a)
+        .chain(0x70..=0x87)
+        .chain(0x21..=0x28)
+        .chain([0x20, 0x2d, 0x2e])
+}
+fn modifiers() -> u32 {
+    u32::from(held(0x12))
+        | u32::from(held(0x11)) * 2
+        | u32::from(held(0x10)) * 4
+        | u32::from(held(0x5b) || held(0x5c)) * 8
+}
+pub fn any_record_key() -> bool {
+    modifiers() != 0 || record_keys().any(held) || escape_pressed()
+}
+pub fn escape_pressed() -> bool {
+    held(0x1b)
+}
+pub fn record_key() -> Option<Hotkey> {
+    let mods = modifiers();
+    if mods == 0 {
+        return None;
+    }
+    let key = record_keys().find(|&k| held(k))?;
+    Some(Hotkey {
+        modifiers: mods,
+        key,
+    })
+}
+pub fn system_dark() -> bool {
+    let mut value = 1u32;
+    let mut size = 4u32;
+    let rc = unsafe {
+        RegGetValueW(
+            0x80000001u32 as i32 as isize,
+            wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize").as_ptr(),
+            wide("AppsUseLightTheme").as_ptr(),
+            0x10,
+            std::ptr::null_mut(),
+            (&mut value as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    rc == 0 && value == 0
+}
+pub fn identify_displays() -> Result<()> {
+    let displays = displays();
+    ensure!(!displays.is_empty(), "No displays available");
+    let mut overlays = Vec::new();
+    let font = unsafe {
+        CreateFontW(
+            -64,
+            0,
+            0,
+            0,
+            700,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            wide("Segoe UI").as_ptr(),
+        )
+    };
+    for (i, d) in displays.iter().enumerate() {
+        let text = wide(format!("{}", i + 1));
+        let x = d.work.x + (d.work.w - 180) / 2;
+        let y = d.work.y + (d.work.h - 110) / 2;
+        let h = unsafe {
+            CreateWindowExW(
+                0x08000000 | 0x8 | 0x80,
+                wide("STATIC").as_ptr(),
+                text.as_ptr(),
+                0x80000000 | 0x10000000 | 1 | 0x200,
+                x,
+                y,
+                180,
+                110,
+                0,
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        if h != 0 {
+            unsafe {
+                SendMessageW(h, 0x30, font as usize, 1);
+                SetWindowPos(h, -1, x, y, 180, 110, 0x10 | 0x40);
+            };
+            overlays.push(h);
+        }
+    }
+    let end = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < end {
+        let mut msg = Msg::default();
+        unsafe {
+            while PeekMessageW(&mut msg, 0, 0, 0, 1) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let count = overlays.len();
+    for h in overlays {
+        unsafe {
+            DestroyWindow(h);
+        }
+    }
+    if font != 0 {
+        unsafe {
+            DeleteObject(font);
+        }
+    }
+    ensure!(count == displays.len(), "Some display overlays failed");
+    Ok(())
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn AttachConsole(process: u32) -> Bool;
+}
+pub fn attach_console() {
+    unsafe {
+        AttachConsole(u32::MAX);
+    }
+}
+
+pub fn matches_browser_geometry(w: &Window, browser: Rect) -> bool {
+    if !browser.valid() {
+        return false;
+    }
+    let Some(d) = display_of(w.id.handle as Hwnd) else {
+        return false;
+    };
+    // Chromium reports screen DIPs; allow physical coordinates or monitor-relative DIP conversion,
+    // but only with a unique, foreground, process-verified candidate.
+    let scale = f64::from(d.dpi) / 96.0;
+    let scaled = Rect {
+        x: d.area.x + ((f64::from(browser.x - d.area.x)) * scale).round() as i32,
+        y: d.area.y + ((f64::from(browser.y - d.area.y)) * scale).round() as i32,
+        w: (f64::from(browser.w) * scale).round() as i32,
+        h: (f64::from(browser.h) * scale).round() as i32,
+    };
+    let close = |r: Rect| {
+        (i64::from(r.x) - i64::from(w.rect.x)).abs() <= 18
+            && (i64::from(r.y) - i64::from(w.rect.y)).abs() <= 18
+            && (i64::from(r.w) - i64::from(w.rect.w)).abs() <= 36
+            && (i64::from(r.h) - i64::from(w.rect.h)).abs() <= 36
+    };
+    close(browser) || close(scaled)
+}
+
+#[repr(C)]
+struct BitmapInfoHeader {
+    size: u32,
+    width: i32,
+    height: i32,
+    planes: u16,
+    bit_count: u16,
+    compression: u32,
+    size_image: u32,
+    x_pels: i32,
+    y_pels: i32,
+    clr_used: u32,
+    clr_important: u32,
+}
+#[repr(C)]
+struct BitmapInfo {
+    header: BitmapInfoHeader,
+    color: u32,
+}
+#[link(name = "shell32")]
+extern "system" {
+    fn ExtractIconExW(
+        path: *const u16,
+        index: i32,
+        large: *mut Handle,
+        small: *mut Handle,
+        count: u32,
+    ) -> u32;
+}
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateCompatibleDC(dc: Handle) -> Handle;
+    fn DeleteDC(dc: Handle) -> Bool;
+    fn CreateDIBSection(
+        dc: Handle,
+        info: *const BitmapInfo,
+        usage: u32,
+        bits: *mut *mut c_void,
+        section: Handle,
+        offset: u32,
+    ) -> Handle;
+    fn SelectObject(dc: Handle, object: Handle) -> Handle;
+}
+#[link(name = "user32")]
+extern "system" {
+    fn DrawIconEx(
+        dc: Handle,
+        x: i32,
+        y: i32,
+        icon: Handle,
+        w: i32,
+        h: i32,
+        step: u32,
+        brush: Handle,
+        flags: u32,
+    ) -> Bool;
+    fn DestroyIcon(icon: Handle) -> Bool;
+}
+pub fn window_icon(executable: &str) -> Option<Vec<u8>> {
+    if executable.is_empty() {
+        return None;
+    }
+    unsafe {
+        let mut icon = 0;
+        ExtractIconExW(
+            wide(executable).as_ptr(),
+            0,
+            std::ptr::null_mut(),
+            &mut icon,
+            1,
+        );
+        if icon == 0 {
+            return None;
+        }
+        let dc = CreateCompatibleDC(0);
+        if dc == 0 {
+            DestroyIcon(icon);
+            return None;
+        }
+        let info = BitmapInfo {
+            header: BitmapInfoHeader {
+                size: 40,
+                width: 24,
+                height: -24,
+                planes: 1,
+                bit_count: 32,
+                compression: 0,
+                size_image: 0,
+                x_pels: 0,
+                y_pels: 0,
+                clr_used: 0,
+                clr_important: 0,
+            },
+            color: 0,
+        };
+        let mut bits = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(dc, &info, 0, &mut bits, 0, 0);
+        let result = if bitmap != 0 && !bits.is_null() {
+            let old = SelectObject(dc, bitmap);
+            std::ptr::write_bytes(bits.cast::<u8>(), 0, 24 * 24 * 4);
+            let result = if DrawIconEx(dc, 0, 0, icon, 24, 24, 0, 0, 3) != 0 {
+                let mut rgba = std::slice::from_raw_parts(bits.cast::<u8>(), 24 * 24 * 4).to_vec();
+                let has_alpha = rgba.chunks_exact(4).any(|p| p[3] != 0);
+                for p in rgba.chunks_exact_mut(4) {
+                    p.swap(0, 2);
+                    if !has_alpha && p[..3].iter().any(|x| *x != 0) {
+                        p[3] = 255;
+                    }
+                }
+                Some(rgba)
+            } else {
+                None
+            };
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            result
+        } else {
+            None
+        };
+        DeleteDC(dc);
+        DestroyIcon(icon);
+        result
+    }
+}

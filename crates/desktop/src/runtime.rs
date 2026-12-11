@@ -1,0 +1,629 @@
+use crate::{backend::Windows, bridge, ui, win};
+use anyhow::{anyhow, ensure, Result};
+use desk_impulse_core::{
+    config,
+    engine::{self, Control},
+    *,
+};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender, SyncSender},
+        Arc, RwLock,
+    },
+    time::{Duration, Instant},
+};
+pub enum Job {
+    Apply(Settings),
+    Run(String, InvocationContext, Option<Sender<Outcome>>),
+    Scan,
+    Identify,
+    Tabs,
+    Pause(bool),
+    Import(PathBuf),
+    Export(PathBuf),
+    Register(String),
+    Unregister,
+}
+pub enum Event {
+    Show,
+    Applied(Settings),
+    Status(String),
+    Outcome(String, Outcome),
+    Inventory(
+        Vec<Window>,
+        Vec<Display>,
+        std::collections::BTreeMap<String, Vec<u8>>,
+    ),
+    Tabs(Vec<TabId>),
+    Paused(bool),
+}
+pub struct Client {
+    pub jobs: SyncSender<Job>,
+    pub events: Receiver<Event>,
+    pub cancel: Arc<AtomicBool>,
+    pub path: PathBuf,
+    pub initial: Settings,
+    pub visible: Arc<AtomicBool>,
+    pub paused: bool,
+}
+impl Client {
+    pub fn submit(&self, job: Job) -> bool {
+        self.jobs.try_send(job).is_ok()
+    }
+}
+const UPDATE: u32 = 0x8001;
+const HOTKEY: u32 = 0x0312;
+enum HotCommand {
+    Set(Vec<TriggerSpec>, Sender<Result<()>>),
+    Quit,
+}
+#[derive(Clone)]
+struct HotService {
+    tx: Sender<HotCommand>,
+    thread: u32,
+}
+impl HotService {
+    fn set(&self, triggers: Vec<TriggerSpec>) -> Result<()> {
+        let (tx, rx) = mpsc::channel();
+        self.tx.send(HotCommand::Set(triggers, tx))?;
+        ensure!(
+            unsafe { win::PostThreadMessageW(self.thread, UPDATE, 0, 0) } != 0,
+            "Hotkey service is unavailable"
+        );
+        rx.recv_timeout(Duration::from_secs(3))?
+    }
+}
+impl Drop for HotService {
+    fn drop(&mut self) {
+        let _ = self.tx.send(HotCommand::Quit);
+        unsafe {
+            win::PostThreadMessageW(self.thread, UPDATE, 0, 0);
+        }
+    }
+}
+struct Registration {
+    id: i32,
+    action: String,
+}
+fn replace_hotkeys(
+    old: &mut HashMap<Hotkey, Registration>,
+    triggers: Vec<TriggerSpec>,
+    next: &mut i32,
+) -> Result<()> {
+    let wanted: HashMap<_, _> = triggers
+        .into_iter()
+        .filter(|t| t.enabled)
+        .filter_map(|t| match t.kind {
+            TriggerKind::Hotkey(h) => Some((h, t.action)),
+            _ => None,
+        })
+        .collect();
+    let mut added = Vec::new();
+    for h in wanted.keys().filter(|h| !old.contains_key(*h)) {
+        let id = *next;
+        *next = if *next >= 0xbfff { 1 } else { *next + 1 };
+        if unsafe { win::RegisterHotKey(0, id, h.modifiers | 0x4000, h.key) } == 0 {
+            for (_, id) in added {
+                unsafe {
+                    win::UnregisterHotKey(0, id);
+                }
+            }
+            return Err(anyhow!(
+                "Shortcut {} is reserved or already in use; previous bindings retained",
+                h.label()
+            ));
+        }
+        added.push((h.clone(), id));
+    }
+    old.retain(|h, r| {
+        if wanted.contains_key(h) {
+            true
+        } else {
+            unsafe {
+                win::UnregisterHotKey(0, r.id);
+            }
+            false
+        }
+    });
+    for (h, id) in added {
+        old.insert(
+            h.clone(),
+            Registration {
+                id,
+                action: wanted[&h].clone(),
+            },
+        );
+    }
+    for (h, r) in old.iter_mut() {
+        r.action = wanted[h].clone();
+    }
+    Ok(())
+}
+fn start_hotkeys(jobs: SyncSender<Job>, events: Sender<Event>) -> Result<HotService> {
+    let (tx, rx) = mpsc::channel();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut msg = win::Msg::default();
+        unsafe {
+            win::PeekMessageW(&mut msg, 0, 0, 0, 0);
+        }
+        let hook = win::Hook::install();
+        if hook.is_err() {
+            let _ = events.send(Event::Status("Foreground history hook unavailable".into()));
+        }
+        let _ = ready_tx.send(unsafe { win::GetCurrentThreadId() });
+        let mut active = HashMap::<Hotkey, Registration>::new();
+        let mut next = 1;
+        'messages: loop {
+            if unsafe { win::GetMessageW(&mut msg, 0, 0, 0) } <= 0 {
+                break;
+            }
+            match msg.message {
+                UPDATE => {
+                    while let Ok(cmd) = rx.try_recv() {
+                        match cmd {
+                            HotCommand::Set(triggers, reply) => {
+                                let _ =
+                                    reply.send(replace_hotkeys(&mut active, triggers, &mut next));
+                            }
+                            HotCommand::Quit => break 'messages,
+                        }
+                    }
+                }
+                HOTKEY => {
+                    if let Some(r) = active.values().find(|r| {
+                        r.id == msg.wparam as i32 && !win::RECORDING.load(Ordering::Acquire)
+                    }) {
+                        let ctx = win::snapshot("hotkey");
+                        if jobs
+                            .try_send(Job::Run(r.action.clone(), ctx, None))
+                            .is_err()
+                        {
+                            let _ = events.send(Event::Status("Action queue is full".into()));
+                        }
+                    }
+                }
+                _ => unsafe {
+                    win::TranslateMessage(&msg);
+                    win::DispatchMessageW(&msg);
+                },
+            }
+        }
+        for r in active.values() {
+            unsafe {
+                win::UnregisterHotKey(0, r.id);
+            }
+        }
+        drop(hook);
+    });
+    let thread = ready_rx.recv_timeout(Duration::from_secs(3))?;
+    Ok(HotService { tx, thread })
+}
+fn config_path() -> Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let portable = exe
+        .parent()
+        .ok_or_else(|| anyhow!("Executable directory missing"))?
+        .join("DeskImpulse-data");
+    let probe = portable.join(format!(".write-test-{}", std::process::id()));
+    if fs::create_dir_all(&portable).is_ok()
+        && fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .is_ok()
+    {
+        let _ = fs::remove_file(probe);
+        return Ok(portable.join("settings.json"));
+    }
+    Ok(bridge::user_dir()?.join("settings.json"))
+}
+fn startup(enable: bool) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new("reg.exe");
+    cmd.creation_flags(0x08000000);
+    if enable {
+        let exe = std::env::current_exe()?;
+        let quoted = format!("\"{}\" --tray", exe.display());
+        cmd.args([
+            "add",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "DeskImpulse",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &quoted,
+            "/f",
+        ]);
+    } else {
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        if !std::process::Command::new("reg.exe")
+            .creation_flags(0x08000000)
+            .args(["query", key, "/v", "DeskImpulse"])
+            .output()?
+            .status
+            .success()
+        {
+            return Ok(());
+        }
+        cmd.args(["delete", key, "/v", "DeskImpulse", "/f"]);
+    }
+    ensure!(
+        cmd.output()?.status.success(),
+        "Could not update Windows startup setting"
+    );
+    Ok(())
+}
+fn apply(
+    candidate: Settings,
+    settings: &Arc<RwLock<Settings>>,
+    hot: &HotService,
+    paused: bool,
+    path: &Path,
+) -> Result<()> {
+    candidate.validate()?;
+    let previous = settings
+        .read()
+        .map_err(|_| anyhow!("Settings lock unavailable"))?
+        .clone();
+    if !paused {
+        hot.set(candidate.triggers.clone())?;
+    }
+    if candidate.autostart != previous.autostart {
+        if let Err(e) = startup(candidate.autostart) {
+            if !paused {
+                let _ = hot.set(previous.triggers.clone());
+            }
+            return Err(e);
+        }
+    }
+    if let Err(e) = config::save(path, &candidate, win::atomic_replace) {
+        if !paused {
+            let _ = hot.set(previous.triggers.clone());
+        }
+        if candidate.autostart != previous.autostart {
+            let _ = startup(previous.autostart);
+        }
+        return Err(e);
+    }
+    *settings
+        .write()
+        .map_err(|_| anyhow!("Settings lock unavailable"))? = candidate;
+    Ok(())
+}
+fn worker(
+    rx: Receiver<Job>,
+    events: Sender<Event>,
+    settings: Arc<RwLock<Settings>>,
+    hot: HotService,
+    cancel: Arc<AtomicBool>,
+    path: PathBuf,
+    mut paused: bool,
+) {
+    let mut platform = Windows::default();
+    while let Ok(job) = rx.recv() {
+        let result: Result<()> = (|| {
+            match job {
+                Job::Apply(s) => {
+                    apply(s.clone(), &settings, &hot, paused, &path)?;
+                    let _ = events.send(Event::Applied(s));
+                }
+                Job::Import(p) => {
+                    let s = config::read(&p)?;
+                    apply(s.clone(), &settings, &hot, paused, &path)?;
+                    let _ = events.send(Event::Applied(s));
+                }
+                Job::Export(p) => {
+                    let s = settings
+                        .read()
+                        .map_err(|_| anyhow!("Settings lock unavailable"))?
+                        .clone();
+                    config::save(&p, &s, win::atomic_replace)?;
+                    let _ = events.send(Event::Status(
+                        "Settings exported; file contains private snippets and action parameters"
+                            .into(),
+                    ));
+                }
+                Job::Pause(v) => {
+                    let triggers = if v {
+                        vec![]
+                    } else {
+                        settings
+                            .read()
+                            .map_err(|_| anyhow!("Settings lock unavailable"))?
+                            .triggers
+                            .clone()
+                    };
+                    hot.set(triggers)?;
+                    paused = v;
+                    let _ = events.send(Event::Paused(v));
+                }
+                Job::Scan => {
+                    let windows = win::windows();
+                    let mut icons = std::collections::BTreeMap::new();
+                    for w in &windows {
+                        if !icons.contains_key(&w.executable) {
+                            if let Some(icon) = win::window_icon(&w.executable) {
+                                icons.insert(w.executable.clone(), icon);
+                            }
+                        }
+                    }
+                    let _ = events.send(Event::Inventory(windows, win::displays(), icons));
+                }
+                Job::Identify => {
+                    win::identify_displays()?;
+                    let _ = events.send(Event::Status("Displays identified".into()));
+                }
+                Job::Tabs => {
+                    let c = Control {
+                        cancelled: &cancel,
+                        deadline: Instant::now() + Duration::from_secs(15),
+                    };
+                    cancel.store(false, Ordering::Release);
+                    let tabs = bridge::tabs(&c)?;
+                    let _ = events.send(Event::Tabs(tabs));
+                }
+                Job::Register(id) => {
+                    bridge::register(&id)?;
+                    let _ = events.send(Event::Status(
+                        "Native host registered. Reload the Chrome extension.".into(),
+                    ));
+                }
+                Job::Unregister => {
+                    bridge::unregister()?;
+                    let _ = events.send(Event::Status("Native host unregistered".into()));
+                }
+                Job::Run(id, ctx, response) => {
+                    cancel.store(false, Ordering::Release);
+                    let s = settings
+                        .read()
+                        .map_err(|_| anyhow!("Settings lock unavailable"))?
+                        .clone();
+                    let out = engine::run(&mut platform, &s, &id, &ctx, &cancel);
+                    if let Some(tx) = response {
+                        let _ = tx.send(out.clone());
+                    }
+                    // Keep diagnostics free of raw OS/bridge errors that may contain paths or URLs.
+                    let safe = if matches!(out.status, Status::Success | Status::Partial) {
+                        out.message.clone()
+                    } else if [
+                        "Window is missing",
+                        "Window closed",
+                        "Windows refused",
+                        "Window minimum",
+                        "Target display",
+                        "Display identity",
+                        "Clipboard is busy",
+                        "Chrome bridge disconnected",
+                        "Requested Chrome profile",
+                        "Exact browser tab",
+                        "No matching application",
+                        "No unambiguous",
+                        "Multiple new windows",
+                        "Workflow output",
+                        "Required workflow",
+                        "No eligible",
+                        "Action missing",
+                        "No layout",
+                        "Durable window",
+                    ]
+                    .iter()
+                    .any(|p| out.message.starts_with(p))
+                    {
+                        out.message.clone()
+                    } else {
+                        format!("{:?}: action did not complete", out.status)
+                    };
+                    let _ = events.send(Event::Outcome(
+                        id,
+                        Outcome {
+                            status: out.status.clone(),
+                            message: safe,
+                            output: None,
+                        },
+                    ));
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            let _ = events.send(Event::Status(e.to_string()));
+        }
+    }
+}
+fn endpoint_path() -> Result<PathBuf> {
+    Ok(bridge::user_dir()?.join("instance.json"))
+}
+fn local_server(
+    jobs: SyncSender<Job>,
+    settings: Arc<RwLock<Settings>>,
+    visible: Arc<AtomicBool>,
+    events: Sender<Event>,
+) -> Result<PathBuf> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let endpoint = bridge::Endpoint {
+        port: listener.local_addr()?.port(),
+        token: bridge::token()?,
+        profile: "desktop".into(),
+    };
+    let path = endpoint_path()?;
+    fs::write(&path, serde_json::to_vec(&endpoint)?)?;
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let Ok(mut socket) = socket else { continue };
+            let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = socket.set_write_timeout(Some(Duration::from_secs(2)));
+            let mut line = String::new();
+            if BufReader::new(&mut socket)
+                .take(65536)
+                .read_line(&mut line)
+                .is_err()
+            {
+                continue;
+            }
+            let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if req["token"].as_str() != Some(endpoint.token.as_str()) {
+                continue;
+            }
+            let body = &req["body"];
+            let result: Result<Value> = (|| match body["op"].as_str() {
+                Some("show") => {
+                    visible.store(true, Ordering::Release);
+                    let _ = events.send(Event::Show);
+                    Ok(json!(true))
+                }
+                Some("list") => {
+                    let s = settings
+                        .read()
+                        .map_err(|_| anyhow!("Settings unavailable"))?;
+                    Ok(json!(s
+                        .actions
+                        .iter()
+                        .map(|a| json!({"id":a.id,"name":a.name}))
+                        .collect::<Vec<_>>()))
+                }
+                Some("run") => {
+                    let id = body["id"]
+                        .as_str()
+                        .ok_or_else(|| anyhow!("Action ID required"))?
+                        .to_owned();
+                    let (tx, rx) = mpsc::channel();
+                    jobs.try_send(Job::Run(id, win::snapshot("cli"), Some(tx)))
+                        .map_err(|_| anyhow!("Action queue is full"))?;
+                    let result = rx.recv_timeout(Duration::from_secs(300))?;
+                    Ok(
+                        json!({"status":result.status,"message":if result.status==Status::Success{"Action completed"}else{"Action did not fully complete"}}),
+                    )
+                }
+                _ => Err(anyhow!("Unsupported command")),
+            })();
+            let reply = match result {
+                Ok(v) => json!({"token":endpoint.token,"ok":true,"result":v}),
+                Err(e) => json!({"token":endpoint.token,"ok":false,"error":e.to_string()}),
+            };
+            let _ = serde_json::to_writer(&mut socket, &reply);
+            let _ = socket.write_all(b"\n");
+        }
+    });
+    Ok(path)
+}
+use std::io::Read;
+fn remote(body: Value) -> Result<Value> {
+    let path = endpoint_path()?;
+    let e: bridge::Endpoint = serde_json::from_slice(&fs::read(path)?)?;
+    bridge::send(&e, body, Duration::from_secs(305))
+}
+pub fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--version") {
+        println!("DeskImpulse {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if args.first().is_some_and(|a| a == "--self-test") {
+        let s = Settings::default();
+        s.validate()?;
+        let bytes = serde_json::to_vec(&s)?;
+        config::decode(&bytes)?;
+        ensure!(
+            std::mem::size_of::<usize>() == 8,
+            "Portable x64 target required"
+        );
+        println!("Self-test passed: schema and x64");
+        return Ok(());
+    }
+    if let Some(origin) = args
+        .first()
+        .filter(|a| a.starts_with("chrome-extension://"))
+    {
+        return bridge::native_host(origin);
+    }
+    if args.first().is_some_and(|s| s == "--list" || s == "--run") {
+        let body = if args[0] == "--list" {
+            json!({"op":"list"})
+        } else {
+            json!({"op":"run","id":args.get(1).ok_or_else(||anyhow!("Usage: --run ACTION_ID"))?})
+        };
+        let result = remote(body)?;
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        if result.get("status").is_some() && result["status"] != "Success" {
+            std::process::exit(2)
+        }
+        return Ok(());
+    }
+    win::dpi_init();
+    let mutex = win::Owned(unsafe {
+        win::CreateMutexW(
+            std::ptr::null(),
+            0,
+            win::wide("Local\\DeskImpulse-v1").as_ptr(),
+        )
+    });
+    let error = unsafe { win::GetLastError() };
+    ensure!(mutex.0 != 0, "Single-instance mutex unavailable");
+    if error == 183 {
+        remote(json!({"op":"show"}))?;
+        return Ok(());
+    }
+    let path = config_path()?;
+    let (initial, recovered) = config::load(&path)?;
+    let settings = Arc::new(RwLock::new(initial.clone()));
+    let (cancel, visible) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(!args.iter().any(|a| a == "--tray"))),
+    );
+    let (job_tx, job_rx) = mpsc::sync_channel(16);
+    let (event_tx, event_rx) = mpsc::channel();
+    let hot = start_hotkeys(job_tx.clone(), event_tx.clone())?;
+    let paused = match hot.set(initial.triggers.clone()) {
+        Ok(()) => false,
+        Err(e) => {
+            let _ = event_tx.send(Event::Status(e.to_string()));
+            true
+        }
+    };
+    if recovered {
+        let _ = event_tx.send(Event::Status("Recovered settings from backup".into()));
+    }
+    let endpoint = local_server(
+        job_tx.clone(),
+        settings.clone(),
+        visible.clone(),
+        event_tx.clone(),
+    )?;
+    let worker_path = path.clone();
+    let worker_cancel = cancel.clone();
+    std::thread::spawn(move || {
+        worker(
+            job_rx,
+            event_tx,
+            settings,
+            hot,
+            worker_cancel,
+            worker_path,
+            paused,
+        )
+    });
+    let client = Client {
+        jobs: job_tx,
+        events: event_rx,
+        cancel,
+        path,
+        initial,
+        visible,
+        paused,
+    };
+    let result = ui::run(client);
+    let _ = fs::remove_file(endpoint);
+    drop(mutex);
+    result
+}

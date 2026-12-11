@@ -1,0 +1,163 @@
+name: Windows x64 Portable
+on:
+  pull_request:
+    branches: [master]
+    types: [opened, synchronize, reopened, closed]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a previously tested artifact for the current master tree
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: desk-impulse-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check-build:
+    if: github.event_name == 'pull_request' && github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feature/v0.1.0-mvp'
+    runs-on: windows-2022
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          fetch-depth: 0
+      - name: Install Rust toolchain components
+        shell: pwsh
+        run: |
+          rustup update stable
+          rustup default stable-x86_64-pc-windows-msvc
+          rustup component add rustfmt clippy
+          rustup target add x86_64-pc-windows-msvc
+      - name: Generate initial lockfile and normalize source
+        shell: pwsh
+        run: |
+          if (!(Test-Path Cargo.lock)) {
+            cargo generate-lockfile
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          cargo fmt --all
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git add Cargo.lock crates
+          git diff --cached --quiet
+          if ($LASTEXITCODE -eq 1) {
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "Pin dependency lockfile and normalize Rust formatting"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git push origin HEAD:refs/heads/feature/v0.1.0-mvp
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } elseif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Validate source and execute tests
+        shell: pwsh
+        run: |
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --workspace --all-targets --locked -- -D clippy::correctness
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --workspace --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --check browser/chrome/background.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --exit-code
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build Windows x64 executable
+        shell: pwsh
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Resolve-Path target/x86_64-pc-windows-msvc/release/desk-impulse.exe
+          $p = Start-Process -FilePath $exe -ArgumentList '--self-test' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Executable self-test failed: $($p.ExitCode)" }
+      - name: Package portable release and dependency notices
+        shell: pwsh
+        run: |
+          $package = 'dist/DeskImpulse'
+          New-Item -ItemType Directory -Force $package, "$package/licenses" | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/desk-impulse.exe "$package/DeskImpulse.exe"
+          Copy-Item README.md,CHANGELOG.md "$package/"
+          Copy-Item docs/USER-GUIDE.md,docs/WINDOWS-QA.md "$package/"
+          Copy-Item browser "$package/browser" -Recurse
+          Copy-Item assets "$package/assets" -Recurse
+          $metadata = cargo metadata --locked --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $notice = @('DeskImpulse dependency notices', 'Generated from the locked Cargo dependency graph.', '')
+          foreach ($dep in $metadata.packages | Sort-Object name, version) {
+            if (!$dep.source) { continue }
+            $notice += "$($dep.name) $($dep.version) | $($dep.license) | $($dep.repository)"
+            $folder = Split-Path $dep.manifest_path
+            Get-ChildItem $folder -File | Where-Object { $_.Name -match '^(LICENSE|LICENCE|COPYING|NOTICE|COPYRIGHT)([._-].*)?$' } | ForEach-Object {
+              Copy-Item $_.FullName "$package/licenses/$($dep.name)-$($dep.version)-$($_.Name)"
+            }
+          }
+          $notice | Set-Content "$package/THIRD_PARTY_NOTICES.txt" -Encoding utf8
+          $archive = 'dist/DeskImpulse-v0.1.0-windows-x64-portable.zip'
+          Compress-Archive -Path "$package/*" -DestinationPath $archive -CompressionLevel Optimal
+          $digest = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$digest  $(Split-Path $archive -Leaf)" | Set-Content "$archive.sha256" -Encoding ascii
+          git rev-parse HEAD | Set-Content dist/tested-commit.txt -Encoding ascii
+          git rev-parse 'HEAD^{tree}' | Set-Content dist/tested-tree.txt -Encoding ascii
+          Expand-Archive $archive dist/verify
+          if (!(Test-Path dist/verify/DeskImpulse.exe) -or !(Test-Path dist/verify/browser/chrome/manifest.json)) { throw 'Portable ZIP is missing required files' }
+          $test = Start-Process -FilePath (Resolve-Path dist/verify/DeskImpulse.exe) -ArgumentList '--self-test' -Wait -PassThru
+          if ($test.ExitCode -ne 0) { throw 'Packaged executable self-test failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desk-impulse-windows-x64
+          path: |
+            dist/*.zip
+            dist/*.sha256
+            dist/tested-commit.txt
+            dist/tested-tree.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    if: (github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feature/v0.1.0-mvp') || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/master')
+    runs-on: windows-2022
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+          fetch-depth: 0
+      - name: Retrieve tested artifact matching the merged tree
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $sha = (git rev-parse HEAD).Trim()
+          $tree = (git rev-parse 'HEAD^{tree}').Trim()
+          git merge-base --is-ancestor $sha origin/master
+          if ($LASTEXITCODE -ne 0) { throw 'Release target is not in master' }
+          $runs = gh run list --workflow windows.yml --branch feature/v0.1.0-mvp --limit 30 --json databaseId,conclusion,event | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $matched = $false
+          foreach ($run in $runs | Where-Object { $_.conclusion -eq 'success' -and $_.event -eq 'pull_request' }) {
+            Remove-Item dist -Recurse -Force -ErrorAction SilentlyContinue
+            gh run download $run.databaseId --name desk-impulse-windows-x64 --dir dist
+            if ($LASTEXITCODE -ne 0) { continue }
+            if ((Get-Content dist/tested-tree.txt -Raw).Trim() -eq $tree) { $matched = $true; break }
+          }
+          if (!$matched) { throw 'No passing artifact matches the merged source tree; no release was published' }
+          $archive = Get-Item dist/DeskImpulse-v0.1.0-windows-x64-portable.zip
+          $checksum = Get-Item "$($archive.FullName).sha256"
+          $expected = ((Get-Content $checksum -Raw).Trim() -split '\s+')[0]
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Artifact checksum mismatch' }
+          gh release view v0.1.0 --json tagName 2>$null
+          if ($LASTEXITCODE -eq 0) { throw 'v0.1.0 already exists; refusing to overwrite it' }
+          $tag = git ls-remote --tags origin refs/tags/v0.1.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($tag -and (($tag -split '\s+')[0] -ne $sha)) { throw 'Existing v0.1.0 tag points to another commit' }
+          gh release create v0.1.0 $archive.FullName $checksum.FullName --target $sha --title 'DeskImpulse v0.1.0' --notes-file CHANGELOG.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gh release view v0.1.0 --json tagName,isDraft,assets,url
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

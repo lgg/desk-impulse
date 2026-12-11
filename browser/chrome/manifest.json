@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "DeskImpulse Bridge",
+  "version": "0.1.0",
+  "description": "Local browser actions for DeskImpulse",
+  "permissions": [
+    "tabs",
+    "nativeMessaging",
+    "storage"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  }
+}

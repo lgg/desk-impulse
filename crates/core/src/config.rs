@@ -1,0 +1,90 @@
+use crate::Settings;
+use anyhow::{ensure, Context, Result};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
+pub const MAX_CONFIG: u64 = 32 * 1024 * 1024;
+pub fn read(path: &Path) -> Result<Settings> {
+    ensure!(
+        fs::metadata(path)?.len() <= MAX_CONFIG,
+        "Settings file too large"
+    );
+    let bytes = fs::read(path)?;
+    decode(&bytes)
+}
+pub fn backup_path(path: &Path) -> PathBuf {
+    path.with_extension("json.bak")
+}
+pub fn load(path: &Path) -> Result<(Settings, bool)> {
+    if !path.exists() && !backup_path(path).exists() {
+        return Ok((Settings::default(), false));
+    }
+    match read(path) {
+        Ok(s) => Ok((s, false)),
+        Err(_) => read(&backup_path(path))
+            .map(|s| (s, true))
+            .context("Settings and recovery backup are unreadable"),
+    }
+}
+pub fn save(path: &Path, s: &Settings, replace: impl Fn(&Path, &Path) -> Result<()>) -> Result<()> {
+    s.validate()?;
+    let bytes = serde_json::to_vec_pretty(s)?;
+    ensure!(bytes.len() as u64 <= MAX_CONFIG, "Settings too large");
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    if read(path).is_ok() {
+        let b = backup_path(path);
+        let bt = path.with_extension("bak.tmp");
+        fs::copy(path, &bt)?;
+        fs::File::open(&bt)?.sync_all()?;
+        replace(&bt, &b)?;
+    }
+    replace(&tmp, path)
+}
+
+pub fn decode(bytes: &[u8]) -> Result<Settings> {
+    ensure!(bytes.len() as u64 <= MAX_CONFIG, "Settings file too large");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(bytes).context("Invalid settings JSON")?;
+    let version = value
+        .get("schema")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| anyhow::anyhow!("Settings schema required"))?;
+    if version == 0 {
+        let obj = value
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("Expected settings object"))?;
+        let defaults = serde_json::to_value(Settings::default())?;
+        for (k, v) in defaults.as_object().unwrap() {
+            if k != "schema" {
+                obj.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        obj.insert("schema".into(), serde_json::json!(crate::SCHEMA));
+    } else {
+        ensure!(
+            version == u64::from(crate::SCHEMA),
+            "Unsupported settings schema"
+        );
+    }
+    let s: Settings = serde_json::from_value(value).context("Invalid settings fields")?;
+    s.validate()?;
+    Ok(s)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn migrate_and_reject_future() {
+        assert_eq!(decode(br#"{"schema":0}"#).unwrap().schema, crate::SCHEMA);
+        assert!(decode(br#"{"schema":999}"#).is_err());
+    }
+}

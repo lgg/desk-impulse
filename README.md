@@ -6,7 +6,7 @@
   <p><a href="ROADMAP.md">Roadmap</a> · <a href="docs/SCOPE.md">MVP scope</a> · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="https://github.com/lgg/desk-impulse/issues/18">Development tracker</a></p>
   <table>
     <tr><th>Windows 10 / 11</th><th>macOS</th><th>Ubuntu</th></tr>
-    <tr><td>x64 Portable · In development</td><td>Planned</td><td>Planned</td></tr>
+    <tr><td>x64 Portable · v0.1.0 target</td><td>Planned</td><td>Planned</td></tr>
   </table>
 </div>
 
@@ -14,9 +14,9 @@
 
 ## Overview
 
-DeskImpulse is a standalone local desktop automation utility designed to turn a single global shortcut into a complete action, without opening a launcher. The first release is focused on Windows; the core and UI are designed for future platform adapters.
+DeskImpulse is a standalone local desktop automation utility designed to turn a single global shortcut into a complete action, without opening a launcher. The first release is focused on Windows; the portable Rust core and UI are separated from the native adapter.
 
-## Planned for v0.1.0
+## v0.1.0 scope
 
 | Area | Target behavior |
 | --- | --- |
@@ -30,16 +30,16 @@ DeskImpulse is a standalone local desktop automation utility designed to turn a 
 | Workflows | Execute ordered actions with conditions, timeouts and explicit outcomes. |
 | Experience | System/light/dark appearance, local settings, tray operation and English UI with locale resources. |
 
-See the [complete scope](docs/SCOPE.md) and [roadmap](ROADMAP.md) for precise acceptance requirements.
+See the [user guide](docs/USER-GUIDE.md), [complete scope](docs/SCOPE.md), [roadmap](ROADMAP.md) and [QA checklist](docs/WINDOWS-QA.md) for behavior, limitations and acceptance evidence.
 
 ## Download
 
-The first Windows x64 portable build will be published on [GitHub Releases](https://github.com/lgg/desk-impulse/releases) when the MVP is complete. No release is available yet. macOS and Ubuntu builds are not part of v0.1.0.
+[GitHub Releases](https://github.com/lgg/desk-impulse/releases) is the authoritative source for the Windows x64 portable ZIP and SHA256. If no v0.1.0 assets are listed, the release is pending. Extract the entire archive and run DeskImpulse.exe. No installer or Flow Launcher dependency.
 
 ## Development
 
-The project is in planning/implementation setup. [Issue #18](https://github.com/lgg/desk-impulse/issues/18) is the authoritative MVP tracker. The first release uses GitHub-hosted Windows CI only. No Flow Launcher dependency.
+Rust workspace; Windows-specific code under crates/desktop, platform-independent models and rules under crates/core. The [UI ADR](docs/ADR-001-ui.md) records the toolkit choice. Run cargo fmt, cargo clippy, cargo test, and the locked Windows release build after Cargo.lock is available. The final workflow uses GitHub-hosted Windows x64 only and publishes an already tested artifact after merge. [Issue #18](https://github.com/lgg/desk-impulse/issues/18) is the authoritative MVP tracker. Review actual run evidence and interactive test limitations before marking scope complete.
 
 ## Privacy
 
-The intended design is local-first: no accounts, telemetry, clipboard history or keylogging. Browser integration is optional for basic URL opening. Elevated actions must respect Windows permissions and explicit user consent.
+Local-first: no accounts, telemetry, clipboard history or keylogging. Snippet content is written only on explicit action; exports can contain private text and action parameters. Browser integration is optional for basic URL opening. Elevated actions respect Windows permissions and explicit UAC consent.

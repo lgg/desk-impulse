@@ -1,0 +1,15 @@
+[package]
+name = "desk-impulse"
+version.workspace = true
+edition.workspace = true
+[dependencies]
+desk-impulse-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
+tray-icon = { version = "0.19", default-features = false }
+[build-dependencies]
+resvg = "0.44"
+winres = "0.1"
