@@ -51,3 +51,5 @@ Fourth post-release audit: preserve newer-schema settings and older backup on do
 Fifth post-release audit: test portable directory becoming read-only, existing local data after permission changes, export path and backup collisions, future-schema backup preservation and duplicate browser profile IDs. No silent storage switching or ambiguous explicit profile selection.
 
 Sixth post-release audit: exercise export to an existing unrelated file (including a concurrent destination creation), confirm no backup or staging file remains; reject duplicate and incomplete pinned Chrome identity before focus mutation.
+
+Seventh post-release audit: stress repeated HWND creation/destruction and cache rollover; ensure old session pins cannot select a newly observed window. Verify queued invocation expiration after slow context resolution, CLI invalid ID handling, and actual v0.1.3 version alignment. Test on a physical Windows machine before claiming real resource or responsiveness guarantees.

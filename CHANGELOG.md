@@ -1,4 +1,12 @@
-# DeskImpulse v0.1.2
+# DeskImpulse v0.1.3
+
+Final candidate after the accumulated unpublished v0.1.2 audits.
+
+- Bound native window observation identities and invalidate old observations on creation/destruction; reject expired UI invocations after resolving context.
+- Keep clipboard startup diagnostics private and reject invalid CLI action IDs.
+- Verify the executable, workspace, companion and release package version agree.
+
+## Accumulated v0.1.2 candidate changes (not separately released)
 
 Post-release comment and reliability audit.
 

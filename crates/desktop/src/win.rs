@@ -272,6 +272,16 @@ fn process(pid: u32) -> Option<(u64, String, Option<bool>)> {
 }
 static GENERATIONS: OnceLock<Mutex<std::collections::HashMap<Hwnd, u64>>> = OnceLock::new();
 static GENERATION: OnceLock<std::sync::atomic::AtomicU64> = OnceLock::new();
+const MAX_GENERATIONS:usize=16384;
+fn generation_entry(map:&mut std::collections::HashMap<Hwnd,u64>,hwnd:Hwnd,seq:&std::sync::atomic::AtomicU64,limit:usize)->u64{
+    if let Some(value)=map.get(&hwnd){return *value;}
+    if map.len()>=limit{
+        // Forget old observations rather than reuse an identity after missed lifecycle notifications.
+        map.clear();
+    }
+    let value=seq.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+    map.insert(hwnd,value);value
+}
 fn generation(hwnd: Hwnd) -> u64 {
     let seq = GENERATION.get_or_init(|| {
         std::sync::atomic::AtomicU64::new(
@@ -285,8 +295,7 @@ fn generation(hwnd: Hwnd) -> u64 {
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    *map.entry(hwnd)
-        .or_insert_with(|| seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    generation_entry(&mut map,hwnd,seq,MAX_GENERATIONS)
 }
 static WINDOW_CHANGES: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
 static WATCH_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -380,7 +389,7 @@ extern "system" fn lifecycle_event(
     if hwnd == 0 || object != 0 || child != 0 {
         return;
     }
-    if event == 0x8001 {
+    if matches!(event,0x8000|0x8001) {
         if let Ok(mut m) = GENERATIONS.get_or_init(Default::default).lock() {
             m.remove(&hwnd);
         }
@@ -1673,10 +1682,9 @@ pub fn capture_ui_invocation() -> UiInvocation {
     capture_invocation("ui")
 }
 pub fn capture_invocation(source: &str) -> UiInvocation {
-    let mut point = Point::default();
-    unsafe {
-        GetCursorPos(&mut point);
-    }
+    let captured=std::time::Instant::now();
+    let mut point=Point::default();
+    let cursor_available=unsafe{GetCursorPos(&mut point)!=0};
     let hwnd = unsafe { GetForegroundWindow() };
     let mut pid = 0;
     unsafe {
@@ -1694,29 +1702,32 @@ pub fn capture_invocation(source: &str) -> UiInvocation {
     };
     UiInvocation {
         cursor: [point.x, point.y],
-        cursor_monitor: unsafe { MonitorFromPoint(point, 2) },
+        cursor_monitor: if cursor_available{unsafe{MonitorFromPoint(point,2)}}else{0},
         foreground,
         timestamp_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64,
         source: source.into(),
-        captured: std::time::Instant::now(),
+        captured,
     }
 }
-pub fn resolve_ui_invocation(seed: UiInvocation) -> InvocationContext {
+pub fn resolve_ui_invocation(seed: UiInvocation) -> Option<InvocationContext> {
+    if seed.expired(){return None;}
     let foreground = seed.foreground.filter(valid);
     let foreground_display = foreground
         .as_ref()
         .and_then(|id| display_of(id.handle as Hwnd));
-    InvocationContext {
+    let cursor_display=if seed.cursor_monitor==0{None}else{monitor_info(seed.cursor_monitor)};
+    if seed.expired(){return None;}
+    Some(InvocationContext {
         cursor: seed.cursor,
-        cursor_display: monitor_info(seed.cursor_monitor),
+        cursor_display,
         foreground,
         foreground_display,
         timestamp_ms: seed.timestamp_ms,
         source: seed.source,
-    }
+    })
 }
 #[link(name = "advapi32")]
 extern "system" {
@@ -2060,5 +2071,21 @@ mod clipboard_effect_tests {
             clipboard_result(true, true).unwrap(),
             ClipboardEffect::Copied
         );
+    }
+}
+
+#[cfg(test)]
+mod generation_bound_tests {
+    use super::*;
+    #[test]fn generation_cache_is_bounded_and_eviction_cannot_revalidate_old_identity(){
+        let mut map=std::collections::HashMap::new();let sequence=std::sync::atomic::AtomicU64::new(1);
+        let old=generation_entry(&mut map,1,&sequence,2);
+        assert_eq!(generation_entry(&mut map,1,&sequence,2),old);
+        generation_entry(&mut map,2,&sequence,2);generation_entry(&mut map,3,&sequence,2);
+        assert!(map.len()<=2);assert_ne!(generation_entry(&mut map,1,&sequence,2),old);
+    }
+    #[test]fn stale_invocation_is_rejected_even_during_context_resolution(){
+        let seed=UiInvocation{cursor:[0,0],cursor_monitor:0,foreground:None,timestamp_ms:0,source:"ui".into(),captured:std::time::Instant::now()-Duration::from_secs(6)};
+        assert!(resolve_ui_invocation(seed).is_none());
     }
 }
