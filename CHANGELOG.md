@@ -1,3 +1,38 @@
+# DeskImpulse v0.1.4
+
+Unpublished targeted reliability candidate; supersedes v0.1.3.
+
+- Reject incomplete Chrome inventory before choosing even a found matching tab.
+- Recheck active tab identity immediately before native browser window focus and reject substituted active tab identities.
+- Preserve fresh/restored normal browser geometry and verify the final returned bounds.
+- Add targeted browser and loopback regression tests; allow explicit final CI on the audit branch without intermediate automatic builds.
+
+# DeskImpulse v0.1.3
+
+Final candidate after the accumulated unpublished v0.1.2 audits.
+
+- Bound native window observation identities and invalidate old observations on creation/destruction; reject expired UI invocations after resolving context.
+- Keep clipboard startup diagnostics private and reject invalid CLI action IDs.
+- Verify the executable, workspace, companion and release package version agree.
+
+## Accumulated v0.1.2 candidate changes (not separately released)
+
+Post-release comment and reliability audit.
+
+- Publish exports without replacing existing files or rotating backups; reject incomplete or duplicate pinned browser tab identities.
+
+- Preserve existing configuration location and recovery data, protect live files from export collisions, and reject ambiguous explicit browser profile selection.
+
+- Check OS hotkey removal and rollback; block dispatch after incomplete rollback.
+- Revalidate native window state, avoid geometry overflow, synchronize GDI drawing before reading pixels.
+- Reject incomplete browser inventory before fallback, stale/expired requests and mismatched native replies.
+- Bound icon cache and endpoint discovery; redact control errors and report intentionally skipped workflows explicitly.
+- Add production-path negative regressions for hotkeys, IPC, browser placement and replacement.
+- Synchronize effective shortcut availability, use observed focus effects, consolidate native host authorization, and refuse unsafe settings overwrite when the previous file is unreadable.
+- Protect newer configuration schemas from downgrade writes, reject subsequent browser mutations after disconnect, and correctly report partial Undo.
+
+---
+
 # DeskImpulse v0.1.1
 
 Code audit, responsiveness and reliability update.

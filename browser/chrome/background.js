@@ -8,6 +8,7 @@ let readyAt = 0;
 let connecting = false;
 let busy = false;
 const MAX_RETRIES = 5;
+const connectionGuard=Symbol("connectionGuard");
 
 async function identity() {
   const saved = await chrome.storage.local.get("profile");
@@ -28,12 +29,13 @@ function activeBounds(w) {
 async function asResult(t, created_window = false) {
   if (!t) throw Error("Browser tab not identifiable");
   const w = await chrome.windows.get(t.windowId);
-  if (!t.active || !w.focused) throw Error("Browser did not activate requested tab and window");
-  return {...asTab(t), created_window, focused: !!w.focused, window_bounds: activeBounds(w)};
+  const latest=await chrome.tabs.get(t.id);
+  if (latest.id!==t.id || latest.windowId!==t.windowId || (latest.pendingUrl||latest.url)!==(t.pendingUrl||t.url) || !latest.active || !w.focused) throw Error("Browser did not activate requested tab and window");
+  return {...asTab(latest), created_window, focused: !!w.focused, window_bounds: activeBounds(w)};
 }
 function checkDeadline(m) {
-  if (m.expires_at_ms !== undefined &&
-      (!Number.isSafeInteger(m.expires_at_ms) || Date.now() >= m.expires_at_ms)) {
+  if (m[connectionGuard] && !m[connectionGuard]()) throw Error("Browser connection closed");
+  if (!Number.isSafeInteger(m.expires_at_ms) || Date.now() >= m.expires_at_ms) {
     throw Error("Browser request expired");
   }
 }
@@ -41,15 +43,21 @@ function allowed(url) {
   const u = new URL(url);
   return ["http:","https:"].includes(u.protocol) && !u.username && !u.password;
 }
-async function focusWindow(id, m) {
+async function focusWindow(id, m, expectedTab) {
   const w = await chrome.windows.get(id);
+  const latest=await chrome.tabs.get(expectedTab.id);
+  if (latest.id!==expectedTab.id || latest.windowId!==id || !latest.active ||
+      (latest.pendingUrl||latest.url)!==(expectedTab.pendingUrl||expectedTab.url)) {
+    throw Error("Browser tab changed before window focus");
+  }
   checkDeadline(m);
+  if (w.focused && w.state!=="minimized") return;
   await chrome.windows.update(id, w.state === "minimized" ? {state:"normal",focused:true} : {focused:true});
 }
 async function exactTab(m) {
   if (m.session !== session) throw Error("Browser session changed");
   const t = await chrome.tabs.get(m.tab);
-  if (t.windowId !== m.window || (t.pendingUrl || t.url) !== m.url) throw Error("Tab changed or closed");
+  if (t.id !== m.tab || t.windowId !== m.window || (t.pendingUrl || t.url) !== m.url) throw Error("Tab changed or closed");
   return t;
 }
 function unique(items, error) {
@@ -101,22 +109,29 @@ async function place(m) {
   const t=await exactTab(m);
   const w=await chrome.windows.get(t.windowId);
   if (!t.active || !w.focused || w.type && w.type!=="normal") throw Error("Browser window no longer active");
-  const displays=await chrome.system.display.getInfo();
-  const bounds=placementBounds(m.placement,displays,activeBounds(w));
-  checkDeadline(m);
-  const latest=await exactTab(m);
-  if (!latest.active) throw Error("Browser tab no longer active");
-  if (w.state!=="normal") {
+  let displays=await chrome.system.display.getInfo();
+  let latestWindow=await chrome.windows.get(m.window);
+  let latest=await exactTab(m);
+  if (!latest.active || !latestWindow.focused || latestWindow.type && latestWindow.type!=="normal") throw Error("Browser tab no longer active");
+  let bounds=placementBounds(m.placement,displays,activeBounds(latestWindow));
+  if (latestWindow.state!=="normal") {
     checkDeadline(m);
     await chrome.windows.update(m.window,{state:"normal"});
+    displays=await chrome.system.display.getInfo();
+    latestWindow=await chrome.windows.get(m.window);
+    latest=await exactTab(m);
+    if (!latest.active || !latestWindow.focused || latestWindow.state!=="normal" || latestWindow.type && latestWindow.type!=="normal") throw Error("Browser window changed during restore");
+    bounds=placementBounds(m.placement,displays,activeBounds(latestWindow));
   }
   checkDeadline(m);
   await chrome.windows.update(m.window,bounds);
-  const actual=await chrome.windows.get(m.window);
-  if (!Object.entries(bounds).every(([key,value])=>Number.isFinite(actual[key])&&Math.abs(actual[key]-value)<=1)) {
+  const result=await asResult(await exactTab(m));
+  const actual=result.window_bounds;
+  if (![["left","x"],["top","y"],["width","w"],["height","h"]].every(([key,field])=>Math.abs(actual[field]-bounds[key])<=1)) {
     throw Error("Browser rejected requested bounds");
   }
-  return asResult(await exactTab(m));
+  checkDeadline(m);
+  return result;
 }
 async function execute(m) {
   checkDeadline(m);
@@ -128,7 +143,9 @@ async function execute(m) {
     const t=await exactTab(m);
     checkDeadline(m);
     await chrome.tabs.update(t.id,{active:true});
-    await focusWindow(t.windowId,m);
+    const activated=await exactTab(m);
+    if (!activated.active) throw Error("Browser did not activate requested tab");
+    await focusWindow(t.windowId,m,activated);
     return asResult(await exactTab(m));
   }
   if (m.op === "new_window") {
@@ -156,10 +173,12 @@ async function execute(m) {
     t=await chrome.tabs.create({windowId:w.id,url:m.url,active:true});
   } else {
     const active=unique(await chrome.tabs.query({windowId:w.id,active:true}),"No unique active tab");
+    const current=await chrome.tabs.get(active.id);
+    if (current.id!==active.id || !current.active || current.windowId!==w.id) throw Error("Active tab changed before replacement");
     checkDeadline(m);
     t=await chrome.tabs.update(active.id,{url:m.url,active:true});
   }
-  await focusWindow(w.id,m);
+  await focusWindow(w.id,m,t);
   return asResult(await chrome.tabs.get(t.id));
 }
 function scheduleReconnect() {
@@ -175,10 +194,11 @@ function reconnectNow() {
   retryDelay=1000;
   void connect();
 }
-async function dispatch(m) {
+async function dispatch(m,isCurrent=()=>true) {
   if (busy) throw Error("Previous browser operation is still running");
   busy=true;
-  try {return await execute(m);}
+  const request={...m,[connectionGuard]:isCurrent};
+  try {const result=await execute(request);checkDeadline(request);return result;}
   finally {busy=false;}
 }
 function disconnect(p) {
@@ -205,7 +225,7 @@ async function connect() {
       if (m.op==="ready") {readyAt=Date.now();return;}
       if (typeof m.request!=="string") return;
       let reply;
-      try {reply={request:m.request,ok:true,result:await dispatch(m)};}
+      try {reply={request:m.request,ok:true,result:await dispatch(m,()=>port===p)};}
       catch (error) {reply={request:m.request,ok:false,error:String(error.message||"Browser operation failed").slice(0,200)};}
       if (port!==p) return;
       try {p.postMessage(reply);}

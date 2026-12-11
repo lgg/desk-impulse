@@ -297,11 +297,15 @@ pub enum DiagnosticCode {
     BrowserPlacementUnverified,
     WindowFailed,
     ClipboardFailed,
+    ClipboardCleared,
     LaunchFailed,
     BrowserFailed,
     CommandFailed,
     LayoutFailed,
     WorkflowFailed,
+    WorkflowSkipped,
+    WindowPlacementUnverified,
+    LaunchFocusUnverified,
 }
 impl DiagnosticCode {
     fn public_message(self) -> &'static str {
@@ -314,6 +318,7 @@ impl DiagnosticCode {
                 "Window operation failed; check the selected window and permissions"
             }
             Self::ClipboardFailed => "Clipboard operation failed; check availability",
+            Self::ClipboardCleared => "Clipboard was cleared, but Windows refused the new text",
             Self::LaunchFailed => {
                 "Application launch or focus failed; check executable and permissions"
             }
@@ -323,6 +328,13 @@ impl DiagnosticCode {
             Self::CommandFailed => "Command failed; check executable and permissions",
             Self::LayoutFailed => "Layout operation failed or was incomplete",
             Self::WorkflowFailed => "Workflow did not complete successfully",
+            Self::WorkflowSkipped => "Workflow skipped; no step conditions matched",
+            Self::WindowPlacementUnverified => {
+                "Window selected or launched; placement could not be verified"
+            }
+            Self::LaunchFocusUnverified => {
+                "Application launched; foreground activation could not be verified"
+            }
         }
     }
 }
@@ -355,6 +367,9 @@ impl Outcome {
             Status::Cancelled => "Action cancelled; side effects may have occurred".into(),
             Status::Timeout => "Action timed out; side effects may have occurred".into(),
             Status::Unsupported => "Action unsupported".into(),
+            Status::Success if self.diagnostic == Some(DiagnosticCode::WorkflowSkipped) => {
+                DiagnosticCode::WorkflowSkipped.public_message().into()
+            }
             Status::Success => "Action completed".into(),
             Status::Partial | Status::Failed => match (&self.output, self.diagnostic) {
                 (Some(Output::ExitCode(code)), _) => format!("Process exit code: {code}"),

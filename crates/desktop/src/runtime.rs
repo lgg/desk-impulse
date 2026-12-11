@@ -76,8 +76,8 @@ struct EventState {
 #[derive(Clone, Default)]
 pub struct EventBus(Arc<Mutex<EventState>>);
 impl EventBus {
-    // All non-history events are latest-value state notifications. Never accumulate
-    // unbounded copies of inventories/settings while the UI is hidden or busy.
+    // Coalesce state notifications by variant; bound pending outcomes by MAX_OUTCOMES.
+    // This bounds queued event count, not the size of an individual inventory.
     pub fn send(&self, event: Event) -> std::result::Result<(), ()> {
         let (wake, removed) = {
             let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -192,26 +192,45 @@ const UPDATE: u32 = 0x8001;
 const HOTKEY: u32 = 0x0312;
 enum HotCommand {
     Set(Vec<TriggerSpec>, Sender<Result<()>>, Instant),
-    Quit,
 }
 struct HotService {
-    tx: Sender<HotCommand>,
+    tx: SyncSender<HotCommand>,
     thread: u32,
     blocked: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
 }
 impl HotService {
     fn set(&self, triggers: Vec<TriggerSpec>) -> Result<()> {
+        ensure!(
+            self.alive.load(Ordering::Acquire),
+            "Hotkey message thread exited"
+        );
         let (tx, rx) = mpsc::channel();
         let deadline = Instant::now() + Duration::from_secs(3);
-        self.tx.send(HotCommand::Set(triggers, tx, deadline))?;
+        if self
+            .tx
+            .try_send(HotCommand::Set(triggers, tx, deadline))
+            .is_err()
+        {
+            self.blocked.store(true, Ordering::Release);
+            bail!("Hotkey service is busy or unavailable; shortcuts blocked");
+        }
         if unsafe { win::PostThreadMessageW(self.thread, UPDATE, 0, 0) } == 0 {
             self.blocked.store(true, Ordering::Release);
             bail!("Hotkey service is unavailable; shortcuts blocked");
         }
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(result) => {
+                if Instant::now() >= deadline {
+                    self.blocked.store(true, Ordering::Release);
+                    bail!("Hotkey registration deadline expired; shortcuts blocked");
+                }
                 if result.is_ok() {
                     self.blocked.store(false, Ordering::Release);
+                    if !self.alive.load(Ordering::Acquire) {
+                        self.blocked.store(true, Ordering::Release);
+                        bail!("Hotkey message thread exited");
+                    }
                 }
                 result
             }
@@ -224,20 +243,100 @@ impl HotService {
 }
 impl Drop for HotService {
     fn drop(&mut self) {
-        let _ = self.tx.send(HotCommand::Quit);
-        unsafe {
-            win::PostThreadMessageW(self.thread, UPDATE, 0, 0);
+        self.blocked.store(true, Ordering::Release);
+        if self.alive.load(Ordering::Acquire) {
+            unsafe {
+                win::PostThreadMessageW(self.thread, 0x12, 0, 0);
+            }
         }
     }
 }
+struct HotLoopGuard {
+    alive: Arc<AtomicBool>,
+    blocked: Arc<AtomicBool>,
+    events: EventBus,
+}
+impl Drop for HotLoopGuard {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        self.blocked.store(true, Ordering::Release);
+        let _ = self.events.send(Event::Paused(true));
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Registration {
     id: i32,
     action: String,
+}
+trait HotkeyApi {
+    fn register(&mut self, hotkey: &Hotkey, id: i32) -> bool;
+    fn unregister(&mut self, id: i32) -> bool;
+}
+struct NativeHotkeys;
+impl HotkeyApi for NativeHotkeys {
+    fn register(&mut self, h: &Hotkey, id: i32) -> bool {
+        unsafe { win::RegisterHotKey(0, id, h.modifiers | 0x4000, h.key) != 0 }
+    }
+    fn unregister(&mut self, id: i32) -> bool {
+        unsafe { win::UnregisterHotKey(0, id) != 0 }
+    }
+}
+#[derive(Debug)]
+enum HotkeyFailure {
+    Conflict(Hotkey),
+    Removal,
+    Rollback,
+    StartupRollback,
+}
+impl std::fmt::Display for HotkeyFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self{
+            Self::Conflict(h)=>write!(f,"Shortcut {} is reserved or already in use; previous bindings retained",h.label()),
+            Self::Removal=>write!(f,"Windows refused shortcut removal; previous bindings retained"),
+            Self::Rollback=>write!(f,"Hotkey rollback failed; shortcuts disabled until successful re-registration or restart"),
+            Self::StartupRollback=>write!(f,"Settings write failed and Windows autostart rollback failed; review startup settings"),
+        }
+    }
+}
+impl std::error::Error for HotkeyFailure {}
+fn rollback_hotkeys(
+    active: &mut HashMap<Hotkey, Registration>,
+    before: &HashMap<Hotkey, Registration>,
+    api: &mut impl HotkeyApi,
+) -> bool {
+    let extras: Vec<_> = active
+        .keys()
+        .filter(|h| !before.contains_key(*h))
+        .cloned()
+        .collect();
+    let mut restored = true;
+    for h in extras {
+        if api.unregister(active[&h].id) {
+            active.remove(&h);
+        } else {
+            restored = false;
+        }
+    }
+    for (h, r) in before {
+        if let std::collections::hash_map::Entry::Vacant(slot) = active.entry(h.clone()) {
+            if api.register(h, r.id) {
+                slot.insert(r.clone());
+            } else {
+                restored = false;
+            }
+        }
+    }
+    if restored {
+        *active = before.clone();
+    }
+    restored
 }
 fn replace_hotkeys(
     old: &mut HashMap<Hotkey, Registration>,
     triggers: Vec<TriggerSpec>,
     next: &mut i32,
+    blocked: &AtomicBool,
+    api: &mut impl HotkeyApi,
 ) -> Result<()> {
     let wanted: HashMap<_, _> = triggers
         .into_iter()
@@ -247,62 +346,85 @@ fn replace_hotkeys(
             _ => None,
         })
         .collect();
-    let mut added: Vec<(Hotkey, i32)> = Vec::new();
-    for h in wanted.keys().filter(|h| !old.contains_key(*h)) {
-        while old.values().any(|r| r.id == *next) || added.iter().any(|(_, id)| *id == *next) {
+    ensure!(
+        old.len() + wanted.len() <= 0xbfff,
+        "Hotkey registration capacity exceeded"
+    );
+    let before = old.clone();
+    let result = (|| -> Result<()> {
+        for (h, action) in &wanted {
+            if old.contains_key(h) {
+                continue;
+            }
+            while old.values().any(|r| r.id == *next) {
+                *next = if *next >= 0xbfff { 1 } else { *next + 1 };
+            }
+            let id = *next;
             *next = if *next >= 0xbfff { 1 } else { *next + 1 };
-        }
-        let id = *next;
-        *next = if *next >= 0xbfff { 1 } else { *next + 1 };
-        if unsafe { win::RegisterHotKey(0, id, h.modifiers | 0x4000, h.key) } == 0 {
-            for (_, id) in added {
-                unsafe {
-                    win::UnregisterHotKey(0, id);
-                }
+            if !api.register(h, id) {
+                return Err(HotkeyFailure::Conflict(h.clone()).into());
             }
-            return Err(anyhow!(
-                "Shortcut {} is reserved or already in use; previous bindings retained",
-                h.label()
-            ));
+            old.insert(
+                h.clone(),
+                Registration {
+                    id,
+                    action: action.clone(),
+                },
+            );
         }
-        added.push((h.clone(), id));
-    }
-    old.retain(|h, r| {
-        if wanted.contains_key(h) {
-            true
-        } else {
-            unsafe {
-                win::UnregisterHotKey(0, r.id);
+        let removed: Vec<_> = old
+            .keys()
+            .filter(|h| !wanted.contains_key(*h))
+            .cloned()
+            .collect();
+        for h in removed {
+            if !api.unregister(old[&h].id) {
+                return Err(HotkeyFailure::Removal.into());
             }
-            false
+            old.remove(&h);
         }
-    });
-    for (h, id) in added {
-        old.insert(
-            h.clone(),
-            Registration {
-                id,
-                action: wanted[&h].clone(),
-            },
-        );
-    }
-    for (h, r) in old.iter_mut() {
-        r.action = wanted[h].clone();
+        for (h, r) in old.iter_mut() {
+            r.action = wanted[h].clone();
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        if !rollback_hotkeys(old, &before, api) {
+            blocked.store(true, Ordering::Release);
+            return Err(HotkeyFailure::Rollback.into());
+        }
+        return Err(e);
     }
     Ok(())
+}
+fn safe_control_error(error: &anyhow::Error, fallback: &str) -> String {
+    error
+        .downcast_ref::<HotkeyFailure>()
+        .map_or_else(|| fallback.to_owned(), ToString::to_string)
+}
+fn message_is_newer(message: u32, cutoff: u64, now: u64) -> bool {
+    let age = u64::from((now as u32).wrapping_sub(message));
+    age <= 5000 && now.checked_sub(age).is_some_and(|posted| posted > cutoff)
 }
 fn start_hotkeys(
     jobs: SyncSender<QueuedAction>,
     events: EventBus,
     revision: Arc<AtomicU64>,
 ) -> Result<HotService> {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(1);
     let (ready_tx, ready_rx) = mpsc::channel();
     let blocked = Arc::new(AtomicBool::new(true));
     let thread_blocked = blocked.clone();
+    let alive = Arc::new(AtomicBool::new(true));
+    let thread_alive = alive.clone();
     std::thread::Builder::new()
         .name("hotkey-message-loop".into())
         .spawn(move || {
+            let _guard = HotLoopGuard {
+                alive: thread_alive,
+                blocked: thread_blocked.clone(),
+                events: events.clone(),
+            };
             let mut msg = win::Msg::default();
             unsafe {
                 win::PeekMessageW(&mut msg, 0, 0, 0, 0);
@@ -316,16 +438,25 @@ fn start_hotkeys(
             };
             let _clipboard_owner = match win::ClipboardOwner::create() {
                 Ok(owner) => Some(owner),
-                Err(e) => {
-                    let _ = events.send(Event::Status(format!("Clipboard owner unavailable: {e}")));
+                Err(_) => {
+                    let _ = events.send(Event::Status(
+                        "Clipboard owner unavailable; snippet copying is disabled".into(),
+                    ));
                     None
                 }
             };
             win::seed_foreground();
-            let _ = ready_tx.send(Ok(unsafe { win::GetCurrentThreadId() }));
+            if ready_tx
+                .send(Ok(unsafe { win::GetCurrentThreadId() }))
+                .is_err()
+            {
+                return;
+            }
             let mut active = HashMap::<Hotkey, Registration>::new();
             let mut next = 1;
-            'messages: loop {
+            let mut api = NativeHotkeys;
+            let mut registered_after = unsafe { win::GetTickCount64() };
+            loop {
                 let received = unsafe { win::GetMessageW(&mut msg, 0, 0, 0) };
                 if received <= 0 {
                     if received < 0 {
@@ -339,28 +470,29 @@ fn start_hotkeys(
                 }
                 match msg.message {
                     UPDATE => {
-                        while let Ok(cmd) = rx.try_recv() {
-                            match cmd {
-                                HotCommand::Set(triggers, reply, deadline) => {
-                                    if Instant::now() >= deadline {
-                                        let _ = reply.send(Err(anyhow!(
-                                            "Expired hotkey registration request"
-                                        )));
-                                        continue;
-                                    }
-                                    let _ = reply.send(replace_hotkeys(
-                                        &mut active,
-                                        triggers,
-                                        &mut next,
-                                    ));
-                                }
-                                HotCommand::Quit => break 'messages,
+                        while let Ok(HotCommand::Set(triggers, reply, deadline)) = rx.try_recv() {
+                            if Instant::now() >= deadline {
+                                let _ =
+                                    reply.send(Err(anyhow!("Expired hotkey registration request")));
+                                continue;
                             }
+                            let result = replace_hotkeys(
+                                &mut active,
+                                triggers,
+                                &mut next,
+                                &thread_blocked,
+                                &mut api,
+                            );
+                            registered_after = unsafe { win::GetTickCount64() };
+                            let _ = reply.send(result);
                         }
                     }
                     HOTKEY => {
                         if let Some(r) = active.values().find(|r| {
                             r.id == msg.wparam as i32
+                                && message_is_newer(msg.time, registered_after, unsafe {
+                                    win::GetTickCount64()
+                                })
                                 && !thread_blocked.load(Ordering::Acquire)
                                 && !win::RECORDING.load(Ordering::Acquire)
                         }) {
@@ -384,9 +516,12 @@ fn start_hotkeys(
                     },
                 }
             }
+            thread_blocked.store(true, Ordering::Release);
             for r in active.values() {
-                unsafe {
-                    win::UnregisterHotKey(0, r.id);
+                if !api.unregister(r.id) {
+                    let _ = events.send(Event::Status(
+                        "Shortcut cleanup incomplete; message thread is exiting".into(),
+                    ));
                 }
             }
             drop(hook);
@@ -398,7 +533,41 @@ fn start_hotkeys(
         tx,
         thread,
         blocked,
+        alive,
     })
+}
+fn existing_config(path: &Path) -> Result<bool> {
+    for file in [path.to_path_buf(), config::backup_path(path)] {
+        match fs::symlink_metadata(&file) {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(false)
+}
+fn choose_config(portable: &Path, local: impl FnOnce() -> Result<PathBuf>) -> Result<PathBuf> {
+    let path = portable.join("settings.json");
+    // Existing portable data remains authoritative even if the directory becomes read-only.
+    if existing_config(&path)? {
+        return Ok(path);
+    }
+    if fs::create_dir_all(portable).is_err() {
+        return local();
+    }
+    let probe = portable.join(format!(".write-test-{}", bridge::token()?));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
+            fs::remove_file(probe)?;
+            Ok(path)
+        }
+        Err(_) => local(),
+    }
 }
 fn config_path() -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
@@ -406,18 +575,67 @@ fn config_path() -> Result<PathBuf> {
         .parent()
         .ok_or_else(|| anyhow!("Executable directory missing"))?
         .join("DeskImpulse-data");
-    let probe = portable.join(format!(".write-test-{}", std::process::id()));
-    if fs::create_dir_all(&portable).is_ok()
-        && fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&probe)
-            .is_ok()
-    {
-        let _ = fs::remove_file(probe);
+    if existing_config(&portable.join("settings.json"))? {
         return Ok(portable.join("settings.json"));
     }
-    Ok(bridge::user_dir()?.join("settings.json"))
+    let local = bridge::user_dir()?.join("settings.json");
+    choose_config_with_local(&portable, local)
+}
+fn choose_config_with_local(portable: &Path, local: PathBuf) -> Result<PathBuf> {
+    if existing_config(&portable.join("settings.json"))? {
+        return Ok(portable.join("settings.json"));
+    }
+    if existing_config(&local)? {
+        return Ok(local);
+    }
+    choose_config(portable, || Ok(local))
+}
+fn path_identity(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut current = absolute.as_path();
+    let mut suffix = Vec::new();
+    loop {
+        match fs::canonicalize(current) {
+            Ok(mut actual) => {
+                for name in suffix.into_iter().rev() {
+                    actual.push(name);
+                }
+                return Ok(actual);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let name = current
+            .file_name()
+            .ok_or_else(|| anyhow!("Path has no filename"))?;
+        suffix.push(name);
+        current = current
+            .parent()
+            .ok_or_else(|| anyhow!("Path has no parent"))?;
+    }
+}
+fn safe_export(destination: &Path, active: &Path) -> Result<()> {
+    let name = destination
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("Export requires a normal filename"))?;
+    ensure!(
+        !name.contains(':') && !name.ends_with(['.', ' ']),
+        "Export requires a normal filename"
+    );
+    let protected = [
+        path_identity(active)?,
+        path_identity(&config::backup_path(active))?,
+    ];
+    for candidate in [destination.to_path_buf(), config::backup_path(destination)] {
+        let candidate = path_identity(&candidate)?;
+        ensure!(
+            !protected.iter().any(|p| p.to_string_lossy().to_lowercase()
+                == candidate.to_string_lossy().to_lowercase()),
+            "Export must not overwrite live settings or recovery backup"
+        );
+    }
+    Ok(())
 }
 fn startup(enable: bool) -> Result<()> {
     let key = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -449,10 +667,9 @@ fn apply(
     }
     if candidate.autostart != previous.autostart {
         if let Err(e) = startup(candidate.autostart) {
-            if rebind {
-                hot.set(previous.triggers.clone()).map_err(|rollback| {
-                    anyhow!("Startup update failed: {e}; hotkey rollback failed: {rollback}")
-                })?;
+            if rebind && hot.set(previous.triggers.clone()).is_err() {
+                hot.blocked.store(true, Ordering::Release);
+                return Err(HotkeyFailure::Rollback.into());
             }
             return Err(e);
         }
@@ -468,12 +685,12 @@ fn apply(
         } else {
             Ok(())
         };
-        if hot_result.is_err() || startup_result.is_err() {
-            bail!(
-                "Settings write failed: {e}; rollback incomplete (hotkeys: {}, startup: {})",
-                hot_result.is_ok(),
-                startup_result.is_ok()
-            );
+        if hot_result.is_err() {
+            hot.blocked.store(true, Ordering::Release);
+            return Err(HotkeyFailure::Rollback.into());
+        }
+        if startup_result.is_err() {
+            return Err(HotkeyFailure::StartupRollback.into());
         }
         return Err(e);
     }
@@ -486,6 +703,9 @@ fn apply(
     drop(old);
     Ok(())
 }
+fn hotkeys_unavailable(paused: &AtomicBool, blocked: &AtomicBool) -> bool {
+    paused.load(Ordering::Acquire) || blocked.load(Ordering::Acquire)
+}
 fn worker(
     rx: Receiver<Job>,
     events: EventBus,
@@ -496,11 +716,27 @@ fn worker(
     lifecycle: (Arc<AtomicU64>, Arc<AtomicBool>),
 ) {
     let (revision, shutdown) = lifecycle;
+    let mut reported_paused = hotkeys_unavailable(&paused_state, &hot.blocked);
     while let Ok(job) = rx.recv() {
         if shutdown.load(Ordering::Acquire) {
             break;
         }
         let settings_job = matches!(&job, Job::Apply(_) | Job::Import(_));
+        let failure = match &job {
+            Job::Apply(_) => {
+                "Settings could not be saved or applied; check values, disk and permissions"
+            }
+            Job::Import(_) => "Settings import failed; check file format and permissions",
+            Job::Export(_) => {
+                "Settings export failed; choose a new file and check disk permissions"
+            }
+            Job::Pause(_) => "Shortcut state could not be changed; check conflicts or restart",
+            Job::Register(_) => {
+                "Native host registration failed; check extension ID and permissions"
+            }
+            Job::Unregister => "Native host removal failed; check permissions",
+            _ => "Control operation failed",
+        };
         let paused = paused_state.load(Ordering::Acquire);
         let _change = if settings_job || matches!(&job, Job::Pause(_)) {
             Some(SettingsChange::begin(&revision))
@@ -519,11 +755,12 @@ fn worker(
                     let _ = events.send(Event::Applied(s));
                 }
                 Job::Export(p) => {
+                    safe_export(&p, &path)?;
                     let s = settings
                         .read()
                         .map_err(|_| anyhow!("Settings lock unavailable"))?
                         .clone();
-                    config::save(&p, &s, win::atomic_replace)?;
+                    config::export_new(&p, &s, win::atomic_publish_new)?;
                     let _ = events.send(Event::Status(
                         "Settings exported; file contains private snippets and action parameters"
                             .into(),
@@ -541,7 +778,6 @@ fn worker(
                     };
                     hot.set(triggers)?;
                     paused_state.store(v, Ordering::Release);
-                    let _ = events.send(Event::Paused(v));
                 }
                 Job::Scan | Job::Identify | Job::Tabs => {
                     bail!("Inventory request routed to settings queue")
@@ -560,11 +796,16 @@ fn worker(
             }
             Ok(())
         })();
+        let effective_paused = hotkeys_unavailable(&paused_state, &hot.blocked);
+        if reported_paused != effective_paused {
+            reported_paused = effective_paused;
+            let _ = events.send(Event::Paused(effective_paused));
+        }
         if let Err(e) = result {
             let _ = events.send(if settings_job {
-                Event::ApplyFailed(e.to_string())
+                Event::ApplyFailed(safe_control_error(&e, failure))
             } else {
-                Event::Status(e.to_string())
+                Event::Status(safe_control_error(&e, failure))
             });
         }
     }
@@ -589,6 +830,14 @@ fn inventory_worker(
             break;
         }
         let bit = inventory_bit(&job);
+        let failure = match &job {
+            Job::Scan => "Window inventory failed",
+            Job::Identify => "Display identification failed",
+            Job::Tabs => {
+                "Browser inventory unavailable or incomplete; check the extension and profiles"
+            }
+            _ => "Inventory request failed",
+        };
         let result: Result<()> = (|| {
             match job {
                 Job::Scan => {
@@ -598,8 +847,10 @@ fn inventory_worker(
                         .map(|w| w.executable.as_str())
                         .filter(|s| !s.is_empty())
                         .collect();
+                    let executables: std::collections::BTreeSet<_> =
+                        executables.into_iter().take(256).collect();
                     icon_cache.retain(|exe, _| executables.contains(exe.as_str()));
-                    for exe in executables.into_iter().take(256) {
+                    for exe in executables {
                         if shutdown.load(Ordering::Acquire) {
                             break;
                         }
@@ -631,8 +882,8 @@ fn inventory_worker(
             Ok(())
         })();
         pending.fetch_and(!bit, Ordering::AcqRel);
-        if let Err(e) = result {
-            let _ = events.send(Event::Status(e.to_string()));
+        if result.is_err() {
+            let _ = events.send(Event::Status(failure.into()));
         }
     }
 }
@@ -652,10 +903,11 @@ fn action_worker(
     events: EventBus,
     settings: Arc<RwLock<Arc<Settings>>>,
     cancel: Arc<AtomicBool>,
-    paused_state: Arc<AtomicBool>,
+    shortcut_state: (Arc<AtomicBool>, Arc<AtomicBool>),
     revision: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
 ) {
+    let (paused_state, blocked) = shortcut_state;
     let mut platform = Windows::default();
     while let Ok(queued) = rx.recv() {
         if shutdown.load(Ordering::Acquire) {
@@ -669,7 +921,16 @@ fn action_worker(
                     continue_run_rejected(None, &events, &id, "Queued shortcut expired");
                     continue;
                 }
-                Job::Run(id, win::resolve_ui_invocation(seed), None)
+                let Some(ctx) = win::resolve_ui_invocation(seed) else {
+                    continue_run_rejected(
+                        None,
+                        &events,
+                        &id,
+                        "Queued invocation expired during context resolution",
+                    );
+                    continue;
+                };
+                Job::Run(id, ctx, None)
             }
             other => other,
         };
@@ -678,7 +939,7 @@ fn action_worker(
             match job {
                 Job::RunUi(..) => bail!("UI invocation was not normalized"),
                 Job::Run(id, ctx, response) => {
-                    let paused = paused_state.load(Ordering::Acquire);
+                    let paused = hotkeys_unavailable(&paused_state, &blocked);
                     if (ctx.source == "cli" && win::invocation_expired(&ctx))
                         || (paused && ctx.source == "hotkey")
                     {
@@ -725,11 +986,20 @@ fn action_worker(
                         );
                         return Ok(());
                     }
-                    let out = engine::run(&mut platform, &s, &id, &ctx, &cancel);
-                    if let Some(tx) = response {
-                        let _ = tx.send(out.redacted());
+                    if ctx.source == "hotkey" && hotkeys_unavailable(&paused_state, &blocked) {
+                        continue_run_rejected(
+                            response,
+                            &events,
+                            &id,
+                            "Shortcut paused or registration unavailable",
+                        );
+                        return Ok(());
                     }
-                    let _ = events.send(Event::Outcome(id, out.redacted()));
+                    let out = engine::run(&mut platform, &s, &id, &ctx, &cancel).redacted();
+                    if let Some(tx) = response {
+                        let _ = tx.send(out.clone());
+                    }
+                    let _ = events.send(Event::Outcome(id, out));
                 }
                 _ => bail!("Settings job routed to invocation queue"),
             }
@@ -755,7 +1025,7 @@ fn local_server(
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let endpoint = bridge::Endpoint::new(listener.local_addr()?.port(), "desktop".into())?;
     let path = endpoint_path()?;
-    fs::write(&path, serde_json::to_vec(&endpoint)?)?;
+    bridge::publish_endpoint(&path, &endpoint)?;
     let port = endpoint.port;
     std::thread::Builder::new()
         .name("ipc-listener".into())
@@ -837,8 +1107,9 @@ fn local_server(
                                 let _run_slot = ClientSlot(runs);
                                 let id = body["id"]
                                     .as_str()
-                                    .ok_or_else(|| anyhow!("Action ID required"))?
-                                    .to_owned();
+                                    .ok_or_else(|| anyhow!("Action ID required"))?;
+                                ensure!(!id.is_empty() && id.len() <= 128, "Invalid action ID");
+                                let id = id.to_owned();
                                 let (tx, rx) = mpsc::channel();
                                 jobs.try_send(QueuedAction {
                                     job: Job::Run(id, win::snapshot_external("cli"), Some(tx)),
@@ -950,12 +1221,14 @@ pub fn main() -> Result<()> {
     let event_rx = event_tx.clone();
     let system_dark = win::system_dark();
     let theme_events = event_tx.clone();
+    let theme_stop = win::ThemeStop::new()?;
+    let theme_handle = theme_stop.handle();
     std::thread::Builder::new()
         .name("theme-notification".into())
         .spawn(move || {
-            if let Err(e) =
-                win::watch_system_theme(|dark| theme_events.send(Event::SystemTheme(dark)).is_ok())
-            {
+            if let Err(e) = win::watch_system_theme(theme_handle, |dark| {
+                theme_events.send(Event::SystemTheme(dark)).is_ok()
+            }) {
                 let _ = theme_events.send(Event::Status(format!(
                     "System theme notification unavailable: {e}"
                 )));
@@ -965,7 +1238,10 @@ pub fn main() -> Result<()> {
     let paused = match hot.set(initial.triggers.clone()) {
         Ok(()) => false,
         Err(e) => {
-            let _ = event_tx.send(Event::Status(e.to_string()));
+            let _ = event_tx.send(Event::Status(safe_control_error(
+                &e,
+                "Initial shortcut registration failed; shortcuts paused",
+            )));
             true
         }
     };
@@ -973,6 +1249,7 @@ pub fn main() -> Result<()> {
         let _ = event_tx.send(Event::Status("Recovered settings from backup".into()));
     }
     let paused_state = Arc::new(AtomicBool::new(paused));
+    let hot_blocked = hot.blocked.clone();
     let (endpoint, ipc_port) = local_server(
         action_tx.clone(),
         revision.clone(),
@@ -1025,7 +1302,7 @@ pub fn main() -> Result<()> {
                 event_tx,
                 settings,
                 action_cancel,
-                paused_state,
+                (paused_state, hot_blocked),
                 action_revision,
                 action_shutdown,
             )
@@ -1051,6 +1328,7 @@ pub fn main() -> Result<()> {
     shutdown.store(true, Ordering::Release);
     shutdown_cancel.store(true, Ordering::Release);
     shutdown_events.close();
+    drop(theme_stop);
     let _ = std::net::TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], ipc_port)),
         Duration::from_millis(100),
@@ -1243,5 +1521,289 @@ mod concurrent_stress_tests {
         assert_eq!(outcomes, MAX_OUTCOMES);
         assert_eq!(statuses, 1);
         assert!(completion);
+    }
+}
+
+#[cfg(test)]
+mod hotkey_transaction_tests {
+    use super::*;
+    #[derive(Default)]
+    struct MockApi {
+        registered: HashMap<i32, Hotkey>,
+        fail_register: Option<Hotkey>,
+        fail_remove: Option<i32>,
+        fail_all_removes: bool,
+    }
+    impl HotkeyApi for MockApi {
+        fn register(&mut self, h: &Hotkey, id: i32) -> bool {
+            if self.fail_register.as_ref() == Some(h)
+                || self.registered.contains_key(&id)
+                || self.registered.values().any(|v| v == h)
+            {
+                return false;
+            }
+            self.registered.insert(id, h.clone());
+            true
+        }
+        fn unregister(&mut self, id: i32) -> bool {
+            if self.fail_all_removes || self.fail_remove == Some(id) {
+                return false;
+            }
+            self.registered.remove(&id).is_some()
+        }
+    }
+    fn trigger(key: u32) -> TriggerSpec {
+        TriggerSpec {
+            id: key.to_string(),
+            enabled: true,
+            kind: TriggerKind::Hotkey(Hotkey { modifiers: 2, key }),
+            action: key.to_string(),
+        }
+    }
+    #[test]
+    fn os_hotkey_message_cutoff_handles_tick_wrap() {
+        assert!(!message_is_newer(100, 100, 102));
+        assert!(!message_is_newer(99, 100, 102));
+        assert!(message_is_newer(101, 100, 102));
+        let wrap = u64::from(u32::MAX) + 1;
+        assert!(message_is_newer(2, wrap - 2, wrap + 3));
+        assert!(!message_is_newer(u32::MAX - 1, wrap + 2, wrap + 3));
+        assert!(message_is_newer(2, 100, wrap + 3));
+        assert!(!message_is_newer(1, 0, 10000));
+    }
+    #[test]
+    fn registration_conflict_leaves_previous_bindings_unchanged() {
+        let mut api = MockApi::default();
+        let mut active = HashMap::new();
+        let blocked = AtomicBool::new(false);
+        let mut next = 1;
+        replace_hotkeys(
+            &mut active,
+            vec![trigger(65)],
+            &mut next,
+            &blocked,
+            &mut api,
+        )
+        .unwrap();
+        let original = active.clone();
+        api.fail_register = Some(Hotkey {
+            modifiers: 2,
+            key: 66,
+        });
+        assert!(replace_hotkeys(
+            &mut active,
+            vec![trigger(66)],
+            &mut next,
+            &blocked,
+            &mut api
+        )
+        .is_err());
+        assert_eq!(active, original);
+        assert_eq!(api.registered.len(), 1);
+        assert!(!blocked.load(Ordering::Acquire));
+    }
+    #[test]
+    fn failed_removal_restores_previous_registration_and_reports_failure() {
+        let mut api = MockApi::default();
+        let mut active = HashMap::new();
+        let blocked = AtomicBool::new(false);
+        let mut next = 1;
+        replace_hotkeys(
+            &mut active,
+            vec![trigger(65)],
+            &mut next,
+            &blocked,
+            &mut api,
+        )
+        .unwrap();
+        let original = active.clone();
+        let id = active.values().next().unwrap().id;
+        api.fail_remove = Some(id);
+        assert!(replace_hotkeys(
+            &mut active,
+            vec![trigger(66)],
+            &mut next,
+            &blocked,
+            &mut api
+        )
+        .is_err());
+        assert_eq!(active, original);
+        assert_eq!(api.registered.len(), 1);
+        assert!(!blocked.load(Ordering::Acquire));
+    }
+    #[test]
+    fn failed_rollback_blocks_dispatch_and_preserves_actual_registration_tracking() {
+        let mut api = MockApi::default();
+        let mut active = HashMap::new();
+        let blocked = AtomicBool::new(false);
+        let mut next = 1;
+        replace_hotkeys(
+            &mut active,
+            vec![trigger(65)],
+            &mut next,
+            &blocked,
+            &mut api,
+        )
+        .unwrap();
+        api.fail_all_removes = true;
+        let error = replace_hotkeys(
+            &mut active,
+            vec![trigger(66)],
+            &mut next,
+            &blocked,
+            &mut api,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<HotkeyFailure>(),
+            Some(HotkeyFailure::Rollback)
+        ));
+        assert!(blocked.load(Ordering::Acquire));
+        assert_eq!(active.len(), 2);
+        assert_eq!(api.registered.len(), 2);
+        api.fail_all_removes = false;
+        replace_hotkeys(
+            &mut active,
+            vec![trigger(65)],
+            &mut next,
+            &blocked,
+            &mut api,
+        )
+        .unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(api.registered.len(), 1);
+    }
+    #[test]
+    fn public_control_error_never_returns_raw_path_or_url() {
+        let error = anyhow!("C:\\private\\secret.json https://private.test/token");
+        assert_eq!(
+            safe_control_error(&error, "Settings failed"),
+            "Settings failed"
+        );
+    }
+}
+
+#[cfg(test)]
+mod availability_tests {
+    use super::*;
+    #[test]
+    fn message_loop_exit_revokes_availability_and_notifies_ui() {
+        let alive = Arc::new(AtomicBool::new(true));
+        let blocked = Arc::new(AtomicBool::new(false));
+        let events = EventBus::default();
+        drop(HotLoopGuard {
+            alive: alive.clone(),
+            blocked: blocked.clone(),
+            events: events.clone(),
+        });
+        assert!(!alive.load(Ordering::Acquire));
+        assert!(blocked.load(Ordering::Acquire));
+        assert!(matches!(events.try_recv(), Ok(Event::Paused(true))));
+    }
+    #[test]
+    fn registration_failure_is_effective_pause_even_if_user_did_not_pause() {
+        let paused = AtomicBool::new(false);
+        let blocked = AtomicBool::new(false);
+        assert!(!hotkeys_unavailable(&paused, &blocked));
+        blocked.store(true, Ordering::Release);
+        assert!(hotkeys_unavailable(&paused, &blocked));
+        blocked.store(false, Ordering::Release);
+        paused.store(true, Ordering::Release);
+        assert!(hotkeys_unavailable(&paused, &blocked));
+        paused.store(false, Ordering::Release);
+        assert!(!hotkeys_unavailable(&paused, &blocked));
+    }
+}
+
+#[cfg(test)]
+mod storage_selection_tests {
+    use super::*;
+    #[test]
+    fn existing_portable_backup_is_authoritative_without_write_probe() {
+        let root =
+            std::env::temp_dir().join(format!("deskimpulse-storage-{}", bridge::token().unwrap()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.json");
+        fs::write(config::backup_path(&path), b"backup").unwrap();
+        assert_eq!(
+            choose_config(&root, || panic!("must not silently switch storage")).unwrap(),
+            path
+        );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn existing_local_data_is_not_abandoned_when_portable_becomes_writable() {
+        let root =
+            std::env::temp_dir().join(format!("deskimpulse-local-{}", bridge::token().unwrap()));
+        fs::create_dir_all(&root).unwrap();
+        let portable = root.join("portable");
+        let local = root.join("local.json");
+        fs::write(&local, b"local").unwrap();
+        assert_eq!(
+            choose_config_with_local(&portable, local.clone()).unwrap(),
+            local
+        );
+        assert!(!portable.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn export_cannot_overwrite_live_primary_backup_or_colliding_backup_name() {
+        let root =
+            std::env::temp_dir().join(format!("deskimpulse-export-{}", bridge::token().unwrap()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.json");
+        fs::write(&path, b"primary").unwrap();
+        fs::write(config::backup_path(&path), b"backup").unwrap();
+        assert!(safe_export(&path, &path).is_err());
+        assert!(safe_export(&config::backup_path(&path), &path).is_err());
+        assert!(safe_export(&root.join("settings.txt"), &path).is_err());
+        assert!(safe_export(&root.join(".").join("SETTINGS.JSON"), &path).is_err());
+        assert!(safe_export(&root.join("external.json"), &path).is_ok());
+        assert!(safe_export(&root.join("settings.json:stream"), &path).is_err());
+        assert!(safe_export(&root.join("settings.json."), &path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"primary");
+        assert_eq!(fs::read(config::backup_path(&path)).unwrap(), b"backup");
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod export_publication_tests {
+    use super::*;
+    #[test]
+    fn concurrent_destination_creation_does_not_get_overwritten() {
+        let root = std::env::temp_dir().join(format!(
+            "deskimpulse-export-race-{}",
+            bridge::token().unwrap()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let dest = root.join("export.json");
+        let result = config::export_new(&dest, &Settings::default(), |staged, target| {
+            fs::write(target, b"concurrent writer")?;
+            win::atomic_publish_new(staged, target)
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"concurrent writer");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn export_uses_non_replacing_windows_publication() {
+        let root = std::env::temp_dir().join(format!(
+            "deskimpulse-export-publish-{}",
+            bridge::token().unwrap()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let dest = root.join("export.json");
+        let settings = Settings::default();
+        config::export_new(&dest, &settings, win::atomic_publish_new).unwrap();
+        assert_eq!(config::read(&dest).unwrap(), settings);
+        fs::write(&dest, b"existing unrelated bytes").unwrap();
+        assert!(config::export_new(&dest, &settings, win::atomic_publish_new).is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"existing unrelated bytes");
+        assert!(!config::backup_path(&dest).exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 }

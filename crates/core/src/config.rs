@@ -6,6 +6,18 @@ use std::{
     path::{Path, PathBuf},
 };
 pub const MAX_CONFIG: u64 = 32 * 1024 * 1024;
+#[derive(Debug)]
+struct UnsupportedSchema(u64);
+impl std::fmt::Display for UnsupportedSchema {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Unsupported settings schema {}; use a compatible DeskImpulse version",
+            self.0
+        )
+    }
+}
+impl std::error::Error for UnsupportedSchema {}
 fn read_bytes(path: &Path) -> Result<Vec<u8>> {
     use std::io::Read;
     let file = fs::File::open(path)?;
@@ -25,18 +37,30 @@ pub fn read(path: &Path) -> Result<Settings> {
 pub fn backup_path(path: &Path) -> PathBuf {
     path.with_extension("json.bak")
 }
+fn not_found(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
 pub fn load(path: &Path) -> Result<(Settings, bool)> {
-    if !path.exists() && !backup_path(path).exists() {
-        return Ok((Settings::default(), false));
-    }
     match read(path) {
         Ok(s) => Ok((s, false)),
-        Err(_) => read(&backup_path(path))
-            .map(|s| (s, true))
-            .context("Settings and recovery backup are unreadable"),
+        Err(primary) if primary.is::<UnsupportedSchema>() => Err(primary),
+        Err(primary) => match read(&backup_path(path)) {
+            Ok(s) => Ok((s, true)),
+            Err(backup) if not_found(&primary) && not_found(&backup) => {
+                Ok((Settings::default(), false))
+            }
+            Err(backup) => Err(backup.context("Settings and recovery backup are unreadable")),
+        },
     }
 }
-pub fn save(path: &Path, s: &Settings, replace: impl Fn(&Path, &Path) -> Result<()>) -> Result<()> {
+struct Cleanup(PathBuf);
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+fn stage_settings(path: &Path, s: &Settings) -> Result<(Cleanup, u128)> {
     s.validate()?;
 
     if let Some(parent) = path.parent() {
@@ -50,13 +74,7 @@ pub fn save(path: &Path, s: &Settings, replace: impl Fn(&Path, &Path) -> Result<
         .write(true)
         .create_new(true)
         .open(&tmp)?;
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(tmp.clone());
+    let cleanup = Cleanup(tmp);
     let written = write_bounded_json(
         std::io::BufWriter::with_capacity(64 * 1024, &mut file),
         s,
@@ -68,20 +86,55 @@ pub fn save(path: &Path, s: &Settings, replace: impl Fn(&Path, &Path) -> Result<
     });
     drop(file);
     written?;
-    if let Some(previous) = read_bytes(path).ok().filter(|bytes| decode(bytes).is_ok()) {
-        let b = backup_path(path);
+    Ok((cleanup, nonce))
+}
+pub fn export_new(
+    path: &Path,
+    s: &Settings,
+    publish_new: impl FnOnce(&Path, &Path) -> Result<()>,
+) -> Result<()> {
+    let (staged, _) = stage_settings(path, s)?;
+    publish_new(&staged.0, path)
+}
+pub fn save(path: &Path, s: &Settings, replace: impl Fn(&Path, &Path) -> Result<()>) -> Result<()> {
+    let (staged, nonce) = stage_settings(path, s)?;
+    let previous = match read_bytes(path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if not_found(&e) => None,
+        Err(e) => {
+            return Err(e.context("Cannot read previous settings safely; refusing replacement"))
+        }
+    };
+    let previous = match previous {
+        Some(bytes) => match decode(&bytes) {
+            Ok(_) => Some(bytes),
+            Err(e) if e.is::<UnsupportedSchema>() => return Err(e),
+            Err(_) => None,
+        },
+        None => None,
+    };
+    let b = backup_path(path);
+    match read_bytes(&b) {
+        Ok(bytes) => match decode(&bytes) {
+            Err(e) if e.is::<UnsupportedSchema>() => return Err(e),
+            _ => {}
+        },
+        Err(e) if not_found(&e) => {}
+        Err(e) => return Err(e.context("Cannot read recovery backup safely; refusing replacement")),
+    }
+    if let Some(previous) = previous {
         let bt = path.with_extension(format!("bak.{}.{nonce}.tmp", std::process::id()));
-        let _backup_cleanup = Cleanup(bt.clone());
         let mut backup = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&bt)?;
+        let _backup_cleanup = Cleanup(bt.clone());
         let written = backup.write_all(&previous).and_then(|_| backup.sync_all());
         drop(backup);
         written?;
         replace(&bt, &b)?;
     }
-    replace(&tmp, path)
+    replace(&staged.0, path)
 }
 
 fn write_bounded_json(writer: impl Write, s: &Settings, limit: u64) -> Result<()> {
@@ -133,10 +186,9 @@ pub fn decode(bytes: &[u8]) -> Result<Settings> {
         }
         obj.insert("schema".into(), serde_json::json!(crate::SCHEMA));
     } else {
-        ensure!(
-            version == u64::from(crate::SCHEMA),
-            "Unsupported settings schema"
-        );
+        if version != u64::from(crate::SCHEMA) {
+            return Err(UnsupportedSchema(version).into());
+        }
     }
     let s: Settings = serde_json::from_value(value).context("Invalid settings fields")?;
     s.validate()?;
@@ -181,9 +233,105 @@ mod recovery_tests {
         save(&path, &b, replace).unwrap();
         assert_eq!(load(&path).unwrap().0, b);
         assert!(save(&path, &a, |_, _| anyhow::bail!("injected write failure")).is_err());
+        assert_eq!(read(&backup_path(&path)).unwrap(), a);
+        assert!(save(&path, &a, |from, to| {
+            if to == path {
+                anyhow::bail!("injected final replacement failure")
+            }
+            replace(from, to)
+        })
+        .is_err());
+        assert_eq!(read(&path).unwrap(), b);
+        assert_eq!(read(&backup_path(&path)).unwrap(), b);
+        save(&path, &a, replace).unwrap();
+        save(&path, &b, replace).unwrap();
         assert_eq!(load(&path).unwrap().0, b);
         fs::write(&path, b"broken").unwrap();
         assert_eq!(load(&path).unwrap(), (a, true));
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn incompatible_primary_is_neither_recovered_from_old_backup_nor_overwritten() {
+        let root = std::env::temp_dir().join(format!(
+            "deskimpulse-future-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.json");
+        let future = br#"{"schema":999,"future_data":"must survive"}"#;
+        fs::write(&path, future).unwrap();
+        let backup = serde_json::to_vec(&Settings::default()).unwrap();
+        fs::write(backup_path(&path), &backup).unwrap();
+        assert!(load(&path).unwrap_err().is::<UnsupportedSchema>());
+        let calls = std::cell::Cell::new(0);
+        assert!(save(&path, &Settings::default(), |_, _| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+        .unwrap_err()
+        .is::<UnsupportedSchema>());
+        assert_eq!(calls.get(), 0);
+        assert_eq!(fs::read(&path).unwrap(), future);
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), backup);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn incompatible_backup_is_preserved_when_primary_is_compatible() {
+        let root = std::env::temp_dir().join(format!(
+            "deskimpulse-future-backup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.json");
+        let primary = serde_json::to_vec(&Settings::default()).unwrap();
+        let future = br#"{"schema":999,"future_data":"preserve"}"#;
+        fs::write(&path, &primary).unwrap();
+        fs::write(backup_path(&path), future).unwrap();
+        let calls = std::cell::Cell::new(0);
+        assert!(save(&path, &Settings::default(), |_, _| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+        .unwrap_err()
+        .is::<UnsupportedSchema>());
+        assert_eq!(calls.get(), 0);
+        assert_eq!(fs::read(&path).unwrap(), primary);
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), future);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn unreadable_primary_does_not_attempt_replacement() {
+        let root = std::env::temp_dir().join(format!(
+            "deskimpulse-invalid-primary-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = root.join("settings.json");
+        assert_eq!(load(&path).unwrap(), (Settings::default(), false));
+        fs::create_dir_all(&path).unwrap();
+        let calls = std::cell::Cell::new(0);
+        assert!(save(&path, &Settings::default(), |_, _| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+        .is_err());
+        assert_eq!(calls.get(), 0);
+        assert!(path.is_dir());
+        assert!(load(&path).is_err());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         fs::remove_dir_all(root).unwrap();
     }
 }
@@ -199,5 +347,57 @@ mod size_tests {
         let mut full = Vec::new();
         write_bounded_json(&mut full, &Settings::default(), MAX_CONFIG).unwrap();
         assert_eq!(decode(&full).unwrap(), Settings::default());
+    }
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+    #[test]
+    fn failed_export_publication_cleans_staging_and_keeps_destination() {
+        let root = std::env::temp_dir().join(format!(
+            "deskimpulse-export-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("export.json");
+        fs::write(&target, b"unrelated file").unwrap();
+        let err = export_new(&target, &Settings::default(), |staged, dest| {
+            assert_eq!(read(staged).unwrap(), Settings::default());
+            assert_eq!(dest, target);
+            anyhow::bail!("injected publication failure")
+        });
+        assert!(err.is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"unrelated file");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn future_backup_protects_missing_primary_from_new_save() {
+        let root = std::env::temp_dir().join(format!(
+            "deskimpulse-backup-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("settings.json");
+        let future = br#"{"schema":999,"keep":true}"#;
+        fs::write(backup_path(&target), future).unwrap();
+        assert!(save(&target, &Settings::default(), |_, _| panic!(
+            "must not publish"
+        ))
+        .unwrap_err()
+        .is::<UnsupportedSchema>());
+        assert!(!target.exists());
+        assert_eq!(fs::read(backup_path(&target)).unwrap(), future);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 }

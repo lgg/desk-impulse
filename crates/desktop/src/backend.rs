@@ -108,6 +108,41 @@ fn matches(w: &Window, exe: &str, elevated: bool) -> bool {
             || (!wanted.contains('.') && candidate == format!("{wanted}.exe"))
             || (wanted == "wt.exe" && candidate == "windowsterminal.exe"))
 }
+fn layout_status(confirmed: usize, failures: usize) -> Status {
+    if failures == 0 {
+        Status::Success
+    } else if confirmed > 0 {
+        Status::Partial
+    } else {
+        Status::Failed
+    }
+}
+fn clipboard_outcome(effect: win::ClipboardEffect) -> Outcome {
+    match effect {
+        win::ClipboardEffect::Copied => Outcome::success("Snippet copied"),
+        win::ClipboardEffect::ClearedButCopyFailed => {
+            Outcome::new(Status::Partial, "Clipboard cleared; copy failed")
+                .with_diagnostic(DiagnosticCode::ClipboardCleared)
+        }
+    }
+}
+fn existing_placement(
+    placement: Option<&Placement>,
+    effect: win::FocusEffect,
+) -> Option<&Placement> {
+    placement.filter(|p| p.move_existing && effect == win::FocusEffect::Activated)
+}
+fn window_placement_partial(w: &Window) -> Outcome {
+    let mut out = Outcome::new(
+        Status::Partial,
+        "Window selected or launched; placement not verified",
+    )
+    .with_diagnostic(DiagnosticCode::WindowPlacementUnverified);
+    if win::valid(&w.id) {
+        out = out.with_output(Output::Window(w.id.clone()));
+    }
+    out
+}
 fn move_near(w: &Window, p: &Placement, ctx: &InvocationContext, c: &Control<'_>) -> Result<()> {
     let d = target(&p.display, ctx, Some(w))?;
     let size = p.size.unwrap_or([w.rect.w, w.rect.h]);
@@ -207,7 +242,7 @@ impl Windows {
         }
         let mut undo = Vec::new();
         let mut verified = Vec::new();
-        let (mut ok, mut fail) = (0, 0);
+        let (mut ok, mut fail, mut placed) = (0, 0, 0);
         for (w, r) in &moves {
             if let Err(status) = c.check() {
                 if !undo.is_empty() {
@@ -220,6 +255,7 @@ impl Windows {
                 .with_output(Output::Windows(verified));
             }
             if win::place(&w.id, *r, c).is_ok() {
+                placed += 1;
                 undo.push(w.clone());
                 if preserve && win::restore_state(w, c).is_err() {
                     fail += 1;
@@ -238,13 +274,7 @@ impl Windows {
             self.undo = undo;
         }
         Outcome::new(
-            if fail == 0 {
-                Status::Success
-            } else if ok > 0 {
-                Status::Partial
-            } else {
-                Status::Failed
-            },
+            layout_status(placed, fail),
             format!("{ok} moved, {fail} failed"),
         )
         .with_output(Output::Windows(verified))
@@ -266,8 +296,7 @@ impl Windows {
                     .find(|s| &s.id == snippet)
                     .ok_or_else(|| anyhow!("Snippet missing"))?
                     .text;
-                win::clipboard(text, c)?;
-                Ok(Outcome::success("Snippet copied"))
+                Ok(clipboard_outcome(win::clipboard(text, c)?))
             }
             Action::Focus {
                 window,
@@ -275,11 +304,11 @@ impl Windows {
                 placement,
             } => {
                 let w = selected(window, ctx, o)?;
-                let minimizing = *toggle && win::is_foreground(&w.id);
-                win::focus(&w.id, *toggle, c)?;
-                if let Some(p) = placement {
-                    if p.move_existing && !minimizing {
-                        move_near(&w, p, ctx, c)?;
+                let effect = win::focus(&w.id, *toggle, c)?;
+                if let Some(p) = existing_placement(placement.as_ref(), effect) {
+                    if move_near(&w, p, ctx, c).is_err() {
+                        interrupted(c)?;
+                        return Ok(window_placement_partial(&w));
                     }
                 }
                 Ok(Outcome::success("Window action completed").with_output(Output::Window(w.id)))
@@ -300,11 +329,11 @@ impl Windows {
                         .chain(before.iter())
                         .find(|w| matches(w, executable, *elevated));
                     if let Some(w) = found {
-                        let minimizing = *mode == LaunchMode::Toggle && win::is_foreground(&w.id);
-                        win::focus(&w.id, *mode == LaunchMode::Toggle, c)?;
-                        if let Some(p) = placement {
-                            if p.move_existing && !minimizing {
-                                move_near(w, p, ctx, c)?;
+                        let effect = win::focus(&w.id, *mode == LaunchMode::Toggle, c)?;
+                        if let Some(p) = existing_placement(placement.as_ref(), effect) {
+                            if move_near(w, p, ctx, c).is_err() {
+                                interrupted(c)?;
+                                return Ok(window_placement_partial(w));
                             }
                         }
                         return Ok(Outcome::success("Existing window selected")
@@ -335,9 +364,23 @@ impl Windows {
                     }
                 };
                 if let Some(p) = placement {
-                    move_near(&w, p, ctx, c)?;
+                    if move_near(&w, p, ctx, c).is_err() {
+                        interrupted(c)?;
+                        return Ok(window_placement_partial(&w));
+                    }
                 }
-                win::focus(&w.id, false, c)?;
+                if win::focus(&w.id, false, c).is_err() {
+                    interrupted(c)?;
+                    let mut out = Outcome::new(
+                        Status::Partial,
+                        "Application launched but focus not verified",
+                    )
+                    .with_diagnostic(DiagnosticCode::LaunchFocusUnverified);
+                    if win::valid(&w.id) {
+                        out = out.with_output(Output::Window(w.id));
+                    }
+                    return Ok(out);
+                }
                 Ok(Outcome::success("New application window verified")
                     .with_output(Output::Window(w.id)))
             }
@@ -622,27 +665,25 @@ impl Windows {
             }
             Action::Undo => {
                 ensure!(!self.undo.is_empty(), "No layout operation to undo");
-                let (mut ok, mut failed) = (0, Vec::new());
+                let (mut ok, mut placed, mut failed) = (0, 0, Vec::new());
                 for w in self.undo.drain(..) {
                     if c.check().is_err()
                         || named(&w.display).is_err()
                         || win::place(&w.id, w.rect, c).is_err()
-                        || win::restore_state(&w, c).is_err()
                     {
-                        failed.push(w)
+                        failed.push(w);
+                        continue;
+                    }
+                    placed += 1;
+                    if win::restore_state(&w, c).is_err() {
+                        failed.push(w);
                     } else {
                         ok += 1;
                     }
                 }
                 self.undo = failed;
                 Ok(Outcome::new(
-                    if self.undo.is_empty() {
-                        Status::Success
-                    } else if ok > 0 {
-                        Status::Partial
-                    } else {
-                        Status::Failed
-                    },
+                    layout_status(placed, self.undo.len()),
                     format!("{ok} restored; {} remaining", self.undo.len()),
                 ))
             }
@@ -711,5 +752,57 @@ impl Platform for Windows {
             outcome.diagnostic = Some(code);
         }
         outcome
+    }
+}
+
+#[cfg(test)]
+mod focus_effect_tests {
+    use super::*;
+    #[test]
+    fn verified_minimize_never_selects_existing_window_placement() {
+        let mut p = Placement {
+            display: DisplayTarget::Cursor,
+            size: Some([800, 600]),
+            center: true,
+            move_existing: true,
+        };
+        assert!(existing_placement(Some(&p), win::FocusEffect::Minimized).is_none());
+        assert_eq!(
+            existing_placement(Some(&p), win::FocusEffect::Activated),
+            Some(&p)
+        );
+        p.move_existing = false;
+        assert!(existing_placement(Some(&p), win::FocusEffect::Activated).is_none());
+        assert!(existing_placement(None, win::FocusEffect::Activated).is_none());
+    }
+}
+
+#[cfg(test)]
+mod clipboard_outcome_tests {
+    use super::*;
+    #[test]
+    fn confirmed_clipboard_clear_has_typed_public_partial_outcome() {
+        let outcome = clipboard_outcome(win::ClipboardEffect::ClearedButCopyFailed).redacted();
+        assert_eq!(outcome.status, Status::Partial);
+        assert_eq!(outcome.diagnostic, Some(DiagnosticCode::ClipboardCleared));
+        assert_eq!(
+            outcome.message,
+            "Clipboard was cleared, but Windows refused the new text"
+        );
+        assert_eq!(
+            clipboard_outcome(win::ClipboardEffect::Copied).status,
+            Status::Success
+        );
+    }
+}
+
+#[cfg(test)]
+mod layout_status_tests {
+    use super::*;
+    #[test]
+    fn verified_geometry_with_failed_state_restore_is_partial() {
+        assert_eq!(layout_status(1, 1), Status::Partial);
+        assert_eq!(layout_status(0, 1), Status::Failed);
+        assert_eq!(layout_status(1, 0), Status::Success);
     }
 }

@@ -70,6 +70,22 @@ impl Endpoint {
             && crate::win::process_started(self.pid) == Some(self.started)
     }
 }
+pub fn publish_endpoint(path: &std::path::Path, endpoint: &Endpoint) -> Result<()> {
+    let temp = path.with_extension(format!("{}.tmp", token()?));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    let written = file
+        .write_all(&serde_json::to_vec(endpoint)?)
+        .and_then(|_| file.sync_all());
+    drop(file);
+    let result = written
+        .map_err(anyhow::Error::from)
+        .and_then(|_| crate::win::atomic_replace(&temp, path));
+    let cleanup = remove_if_present(&temp);
+    result.and(cleanup)
+}
 pub fn read_endpoint(path: &std::path::Path) -> Result<Endpoint> {
     let file = fs::File::open(path)?;
     let meta = file.metadata()?;
@@ -86,18 +102,28 @@ pub fn read_endpoint(path: &std::path::Path) -> Result<Endpoint> {
 }
 fn endpoints() -> Result<Vec<Endpoint>> {
     let mut list = Vec::new();
-    for ent in fs::read_dir(dir()?)?.flatten() {
-        if list.len() >= 128 {
-            break;
-        }
+    for (index, entry) in fs::read_dir(dir()?)?.enumerate() {
+        ensure!(
+            index < 1024,
+            "Too many browser endpoint descriptors; inventory incomplete"
+        );
+        let ent = entry?;
         if ent.path().extension().and_then(|x| x.to_str()) != Some("json") {
             continue;
         }
         if let Ok(e) = read_endpoint(&ent.path()) {
+            ensure!(list.len() < 128, "Too many live browser endpoints");
             list.push(e);
         }
     }
     list.sort_by(|a, b| (&a.profile, a.port).cmp(&(&b.profile, b.port)));
+    list.dedup_by(|a, b| {
+        a.port == b.port
+            && a.pid == b.pid
+            && a.started == b.started
+            && a.token == b.token
+            && a.profile == b.profile
+    });
     Ok(list)
 }
 pub fn send(e: &Endpoint, body: Value, timeout: Duration) -> Result<Value> {
@@ -146,6 +172,7 @@ fn send_control(e: &Endpoint, mut body: Value, c: &Control<'_>) -> Result<Value>
         .saturating_duration_since(Instant::now())
         .min(Duration::from_secs(12));
     ensure!(!remaining.is_zero(), "Bridge deadline expired");
+    ensure!(e.live(), "Browser endpoint is stale or invalid");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis() as u64;
@@ -154,31 +181,47 @@ fn send_control(e: &Endpoint, mut body: Value, c: &Control<'_>) -> Result<Value>
     c.check().map_err(|s| anyhow!("{s:?}"))?;
     result
 }
-fn inventory(
-    es: &[Endpoint],
-    profile: Option<&str>,
-    c: &Control<'_>,
-) -> Result<Vec<(Endpoint, Vec<TabId>)>> {
-    let mut found = Vec::new();
+struct Inventory {
+    profiles: Vec<(Endpoint, Vec<TabId>)>,
+    complete: bool,
+}
+fn inventory(es: &[Endpoint], profile: Option<&str>, c: &Control<'_>) -> Result<Inventory> {
+    let mut found = Inventory {
+        profiles: Vec::new(),
+        complete: true,
+    };
+    let mut total = 0usize;
     for e in es.iter().filter(|e| profile.is_none_or(|p| p == e.profile)) {
         c.check().map_err(|s| anyhow!("{s:?}"))?;
-        if let Ok(v) = send_control(e, json!({"op":"list"}), c) {
-            let mut tabs: Vec<TabId> = serde_json::from_value(v)?;
-            tabs.retain(|t| {
-                t.profile == e.profile && safe_id(&t.session) && t.tab >= 0 && t.window >= 0
-            });
-            found.push((e.clone(), tabs));
+        match send_control(e, json!({"op":"list"}), c) {
+            Ok(v) => {
+                let tabs: Vec<TabId> = serde_json::from_value(v)?;
+                ensure!(
+                    tabs.iter().all(|t| t.profile == e.profile
+                        && safe_id(&t.session)
+                        && t.tab >= 0
+                        && t.window >= 0),
+                    "Invalid browser inventory identity"
+                );
+                total = total.saturating_add(tabs.len());
+                ensure!(total <= 4096, "Browser inventory exceeds supported size");
+                found.profiles.push((e.clone(), tabs));
+            }
+            Err(_) => found.complete = false,
         }
     }
     c.check().map_err(|s| anyhow!("{s:?}"))?;
     ensure!(
-        !found.is_empty(),
+        !found.profiles.is_empty(),
         "Chrome bridge disconnected. Load the extension and register its native host."
     );
     Ok(found)
 }
 pub fn tabs(c: &Control<'_>) -> Result<Vec<TabId>> {
-    let mut tabs: Vec<_> = inventory(&endpoints()?, None, c)?
+    let scanned = inventory(&endpoints()?, None, c)?;
+    ensure!(scanned.complete, "Browser inventory is incomplete");
+    let mut tabs: Vec<_> = scanned
+        .profiles
         .into_iter()
         .flat_map(|(_, tabs)| tabs)
         .collect();
@@ -200,10 +243,32 @@ pub fn action(
 ) -> Result<(TabId, Endpoint)> {
     ensure!(valid_web_url(url), "Invalid browser URL");
     let es = endpoints()?;
+    action_from_endpoints(&es, url, profile, mode, fallback, selected, c)
+}
+fn action_from_endpoints(
+    es: &[Endpoint],
+    url: &str,
+    profile: Option<&str>,
+    mode: &BrowserMode,
+    fallback: &BrowserMode,
+    selected: Option<&TabId>,
+    c: &Control<'_>,
+) -> Result<(TabId, Endpoint)> {
+    if let Some(profile) = profile.filter(|_| selected.is_none()) {
+        ensure!(
+            es.iter().filter(|e| e.profile == profile).count() <= 1,
+            "Chrome profile identity is ambiguous"
+        );
+    }
     let mut selected_endpoint = None;
     if selected.is_some() || matches!(mode, BrowserMode::FocusOnly | BrowserMode::FocusOrOpen) {
-        let scanned = inventory(&es, selected.map(|s| s.profile.as_str()).or(profile), c)?;
+        let scanned = inventory(es, selected.map(|s| s.profile.as_str()).or(profile), c)?;
+        ensure!(
+            scanned.complete,
+            "Cannot choose an exact tab; browser inventory is incomplete"
+        );
         let mut candidates: Vec<_> = scanned
+            .profiles
             .iter()
             .flat_map(|(e, tabs)| tabs.iter().map(move |t| (e, t)))
             .filter(|(_, t)| {
@@ -220,6 +285,12 @@ pub fn action(
             (&a.profile, &a.session, a.window, a.tab, ea.port)
                 .cmp(&(&b.profile, &b.session, b.window, b.tab, eb.port))
         });
+        if selected.is_some() {
+            ensure!(
+                candidates.len() <= 1,
+                "Pinned browser tab identity is ambiguous"
+            );
+        }
         if let Some(&(e, t)) = candidates.first() {
             let result: TabId = serde_json::from_value(send_control(
                 e,
@@ -243,11 +314,12 @@ pub fn action(
         );
         selected_endpoint = es.iter().find(|e| {
             scanned
+                .profiles
                 .iter()
                 .any(|(live, _)| live.port == e.port && live.token == e.token)
         });
     }
-    for e in &es {
+    for e in es {
         if selected_endpoint.is_some() {
             break;
         }
@@ -309,6 +381,27 @@ pub fn place(e: &Endpoint, tab: &TabId, p: BrowserPlacement<'_>, c: &Control<'_>
     );
     Ok(result)
 }
+fn request_deadline(body: &Value, now: u64) -> Result<Duration> {
+    let expires = body["expires_at_ms"]
+        .as_u64()
+        .ok_or_else(|| anyhow!("Browser request deadline missing"))?;
+    let remaining = expires
+        .checked_sub(now)
+        .filter(|n| *n > 0 && *n <= 12_000)
+        .ok_or_else(|| anyhow!("Browser request deadline invalid or expired"))?;
+    Ok(Duration::from_millis(remaining))
+}
+fn matching_response(rx: &mpsc::Receiver<Value>, id: &str, deadline: Instant) -> Result<Value> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    ensure!(!remaining.is_zero(), "Browser response timed out");
+    let value = rx.recv_timeout(remaining)?;
+    ensure!(Instant::now() < deadline, "Browser response timed out");
+    ensure!(
+        value["request"] == id && value["ok"].is_boolean(),
+        "Unexpected browser response"
+    );
+    Ok(value)
+}
 fn native_read(r: &mut impl Read) -> Result<Value> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
@@ -318,9 +411,32 @@ fn native_read(r: &mut impl Read) -> Result<Value> {
     r.read_exact(&mut b)?;
     Ok(serde_json::from_slice(&b)?)
 }
+fn bounded_json(value: &Value, limit: usize) -> Result<Vec<u8>> {
+    struct Buffer {
+        bytes: Vec<u8>,
+        limit: usize,
+    }
+    impl Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
+                return Err(io::Error::other("IPC frame too large"));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut buffer = Buffer {
+        bytes: Vec::new(),
+        limit,
+    };
+    serde_json::to_writer(&mut buffer, value)?;
+    Ok(buffer.bytes)
+}
 fn native_write(w: &mut impl Write, v: &Value) -> Result<()> {
-    let b = serde_json::to_vec(v)?;
-    ensure!(b.len() <= MAX, "Native message too large");
+    let b = bounded_json(v, MAX)?;
     w.write_all(&(b.len() as u32).to_le_bytes())?;
     w.write_all(&b)?;
     w.flush()?;
@@ -329,12 +445,48 @@ fn native_write(w: &mut impl Write, v: &Value) -> Result<()> {
 fn valid_extension(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|c| (b'a'..=b'p').contains(&c))
 }
+const NATIVE_KEY: &str = r"Software\Google\Chrome\NativeMessagingHosts\space.deskimpulse.bridge";
+fn manifest_origin(data: &[u8]) -> Result<String> {
+    ensure!(data.len() <= 16 * 1024, "Native host manifest too large");
+    let value: Value = serde_json::from_slice(data)?;
+    ensure!(
+        value["name"] == "space.deskimpulse.bridge" && value["type"] == "stdio",
+        "Invalid native host manifest"
+    );
+    let origins = value["allowed_origins"]
+        .as_array()
+        .ok_or_else(|| anyhow!("Native host origin missing"))?;
+    ensure!(
+        origins.len() == 1,
+        "Native host must have one authorized origin"
+    );
+    let origin = origins[0]
+        .as_str()
+        .ok_or_else(|| anyhow!("Native host origin invalid"))?;
+    let id = origin
+        .strip_prefix("chrome-extension://")
+        .and_then(|s| s.strip_suffix('/'))
+        .filter(|s| valid_extension(s))
+        .ok_or_else(|| anyhow!("Invalid registered extension ID"))?;
+    Ok(id.to_owned())
+}
 fn installed_id() -> Result<String> {
-    let file = fs::File::open(user_dir()?.join("extension-id.txt"))?;
-    let mut s = String::new();
-    file.take(128).read_to_string(&mut s)?;
-    ensure!(valid_extension(s.trim()), "Invalid registered extension ID");
-    Ok(s.trim().into())
+    let file = fs::File::open(user_dir()?.join("native-host.json"))?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() <= 16 * 1024,
+        "Invalid native host manifest"
+    );
+    let mut bytes = Vec::new();
+    file.take(16 * 1024 + 1).read_to_end(&mut bytes)?;
+    manifest_origin(&bytes)
+}
+fn remove_if_present(path: &std::path::Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 pub fn register(id: &str) -> Result<()> {
     ensure!(
@@ -344,29 +496,33 @@ pub fn register(id: &str) -> Result<()> {
     let p = user_dir()?;
     let exe = std::env::current_exe()?;
     let manifest = p.join("native-host.json");
-    fs::write(
-        &manifest,
-        serde_json::to_vec_pretty(
-            &json!({"name":"space.deskimpulse.bridge","description":"DeskImpulse local browser bridge","path":exe,"type":"stdio","allowed_origins":[format!("chrome-extension://{id}/")]}),
-        )?,
+    let bytes = serde_json::to_vec_pretty(
+        &json!({"name":"space.deskimpulse.bridge","description":"DeskImpulse local browser bridge","path":exe,"type":"stdio","allowed_origins":[format!("chrome-extension://{id}/")]}),
     )?;
-    fs::write(p.join("extension-id.txt"), id)?;
-    crate::win::registry_set(
-        r"Software\Google\Chrome\NativeMessagingHosts\space.deskimpulse.bridge",
-        None,
-        manifest.as_os_str(),
-    )?;
-    Ok(())
+    manifest_origin(&bytes)?;
+    let tmp = p.join(format!("native-host-{}.tmp", token()?));
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp)?;
+    let result = (|| -> Result<()> {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        // Revoke the legacy authority before replacing the sole manifest authority.
+        remove_if_present(&p.join("extension-id.txt"))?;
+        crate::win::registry_set(NATIVE_KEY, None, manifest.as_os_str())?;
+        crate::win::atomic_replace(&tmp, &manifest)
+    })();
+    let cleanup = remove_if_present(&tmp);
+    result.and(cleanup)
 }
 pub fn unregister() -> Result<()> {
-    crate::win::registry_delete_key(
-        r"Software\Google\Chrome\NativeMessagingHosts\space.deskimpulse.bridge",
-    )?;
     let p = user_dir()?;
-    for name in ["native-host.json", "extension-id.txt"] {
-        let _ = fs::remove_file(p.join(name));
-    }
-    Ok(())
+    // Remove authorization first; existing hosts check it again before dispatching requests.
+    remove_if_present(&p.join("extension-id.txt"))?;
+    remove_if_present(&p.join("native-host.json"))?;
+    crate::win::registry_delete_key(NATIVE_KEY)
 }
 pub fn native_host(origin: &str) -> Result<()> {
     ensure!(
@@ -384,7 +540,7 @@ pub fn native_host(origin: &str) -> Result<()> {
             let stdin = io::stdin();
             let mut input = stdin.lock();
             while let Ok(v) = native_read(&mut input) {
-                if tx.send(v).is_err() {
+                if tx.try_send(v).is_err() {
                     break;
                 }
             }
@@ -418,7 +574,7 @@ pub fn native_host(origin: &str) -> Result<()> {
     );
     let endpoint = Endpoint::new(listener.local_addr()?.port(), profile.clone())?;
     let path = dir()?.join(format!("{profile}-{}.json", std::process::id()));
-    fs::write(&path, serde_json::to_vec(&endpoint)?)?;
+    publish_endpoint(&path, &endpoint)?;
     struct Cleanup(PathBuf);
     impl Drop for Cleanup {
         fn drop(&mut self) {
@@ -451,21 +607,16 @@ pub fn native_host(origin: &str) -> Result<()> {
     };
     send_native(json!({"op":"ready"}))?;
     loop {
-        if matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
-            break;
+        match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => break,
+            Ok(_) => bail!("Unsolicited browser response"),
         }
         let (mut socket, _) = listener.accept()?;
-        if installed_id().ok().as_deref()
-            != Some(
-                origin
-                    .trim_start_matches("chrome-extension://")
-                    .trim_end_matches('/'),
-            )
-        {
-            break;
-        }
-        if matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
-            break;
+        match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => break,
+            Ok(_) => bail!("Unsolicited browser response"),
         }
         socket.set_read_timeout(Some(Duration::from_secs(2)))?;
         socket.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -478,8 +629,20 @@ pub fn native_host(origin: &str) -> Result<()> {
             Ok(v) => v,
             Err(_) => continue,
         };
+        if disconnected.load(std::sync::atomic::Ordering::Acquire) {
+            break;
+        }
         if req["token"].as_str() != Some(endpoint.token.as_str()) {
             continue;
+        }
+        if installed_id().ok().as_deref()
+            != Some(
+                origin
+                    .trim_start_matches("chrome-extension://")
+                    .trim_end_matches('/'),
+            )
+        {
+            break;
         }
         let body = &req["body"];
         let op = body["op"].as_str().unwrap_or_default();
@@ -497,33 +660,30 @@ pub fn native_host(origin: &str) -> Result<()> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis() as u64;
-        if body["expires_at_ms"]
-            .as_u64()
-            .is_some_and(|deadline| deadline <= now)
-        {
-            let reply =
-                json!({"token":endpoint.token,"ok":false,"error":"Browser request expired"});
-            let _ = write_socket_frame(
-                &mut socket,
-                &reply,
-                Instant::now() + Duration::from_secs(2),
-                None,
-            );
-            continue;
-        }
+        let remaining = match request_deadline(body, now) {
+            Ok(remaining) => remaining,
+            Err(_) => {
+                let reply = json!({"token":endpoint.token,"ok":false,"error":"Browser request deadline invalid or expired"});
+                let _ = write_socket_frame(
+                    &mut socket,
+                    &reply,
+                    Instant::now() + Duration::from_secs(2),
+                    None,
+                );
+                continue;
+            }
+        };
+        let deadline = Instant::now() + remaining.min(Duration::from_secs(10));
         let id = token()?;
         let mut request = body.clone();
         request["request"] = Value::String(id.clone());
         send_native(request)?;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let response = loop {
-            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(v) if v["request"] == id => break v,
-                Ok(_) => continue,
-                Err(_) => {
-                    break json!({"ok":false,"error":"Browser response timed out","timeout":true})
-                }
-            }
+        let (response, failed) = match matching_response(&rx, &id, deadline) {
+            Ok(v) if !disconnected.load(std::sync::atomic::Ordering::Acquire) => (v, false),
+            _ => (
+                json!({"ok":false,"error":"Browser response missing, expired or invalid"}),
+                true,
+            ),
         };
         let reply = json!({"token":endpoint.token,"ok":response["ok"],"result":response["result"],"error":response["error"]});
         let _ = write_socket_frame(
@@ -532,7 +692,7 @@ pub fn native_host(origin: &str) -> Result<()> {
             Instant::now() + Duration::from_secs(2),
             None,
         );
-        if response["timeout"] == true {
+        if failed {
             break;
         }
     }
@@ -605,6 +765,10 @@ pub(crate) fn read_socket_frame(
                 bytes.extend_from_slice(&chunk[..len]);
                 if end.is_some() {
                     ensure!(len == n, "Unexpected bytes after IPC frame");
+                    if let Some(c) = control {
+                        c.check().map_err(|s| anyhow!("{s:?}"))?;
+                    }
+                    ensure!(Instant::now() < deadline, "IPC read deadline expired");
                     return Ok(serde_json::from_slice(&bytes)?);
                 }
             }
@@ -669,9 +833,8 @@ pub(crate) fn write_socket_frame(
     deadline: Instant,
     control: Option<&Control<'_>>,
 ) -> Result<()> {
-    let mut bytes = serde_json::to_vec(value)?;
+    let mut bytes = bounded_json(value, MAX - 1)?;
     bytes.push(b'\n');
-    ensure!(bytes.len() <= MAX, "IPC frame too large");
     let mut offset = 0;
     while offset < bytes.len() {
         if let Some(c) = control {
@@ -740,5 +903,279 @@ mod endpoint_tests {
         endpoint.started = crate::win::process_started(endpoint.pid).unwrap();
         endpoint.token = "!".repeat(64);
         assert!(!endpoint.live());
+    }
+}
+
+#[cfg(test)]
+mod response_contract_tests {
+    use super::*;
+    #[test]
+    fn deadline_is_mandatory_bounded_and_future() {
+        assert!(request_deadline(&json!({}), 100).is_err());
+        assert!(request_deadline(&json!({"expires_at_ms":100}), 100).is_err());
+        assert!(request_deadline(&json!({"expires_at_ms":12101}), 100).is_err());
+        assert_eq!(
+            request_deadline(&json!({"expires_at_ms":200}), 100).unwrap(),
+            Duration::from_millis(100)
+        );
+    }
+    #[test]
+    fn queued_wrong_or_expired_response_cannot_extend_deadline() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(json!({"request":"old","ok":true})).unwrap();
+        assert!(
+            matching_response(&rx, "current", Instant::now() + Duration::from_secs(1)).is_err()
+        );
+        tx.send(json!({"request":"current","ok":true})).unwrap();
+        assert!(matching_response(&rx, "current", Instant::now()).is_err());
+        assert!(matching_response(&rx, "current", Instant::now() + Duration::from_secs(1)).is_ok());
+    }
+    #[test]
+    fn malformed_reply_is_not_a_valid_completion() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(json!({"request":"current","ok":"true"})).unwrap();
+        assert!(
+            matching_response(&rx, "current", Instant::now() + Duration::from_secs(1)).is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod inventory_decision_tests {
+    use super::*;
+    fn profile_server(profile: &str, ok: bool) -> (Endpoint, std::thread::JoinHandle<()>) {
+        profile_server_result(profile, ok, json!([]))
+    }
+    fn profile_server_result(
+        profile: &str,
+        ok: bool,
+        result: Value,
+    ) -> (Endpoint, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint =
+            Endpoint::new(listener.local_addr().unwrap().port(), profile.to_owned()).unwrap();
+        let token = endpoint.token.clone();
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let req = read_socket_frame(
+                &mut socket,
+                Instant::now() + Duration::from_secs(2),
+                None,
+                MAX,
+            )
+            .unwrap();
+            assert_eq!(req["token"], token);
+            assert_eq!(req["body"]["op"], "list");
+            write_socket_frame(
+                &mut socket,
+                &json!({"token":token,"ok":ok,"result":result,"error":"Unavailable"}),
+                Instant::now() + Duration::from_secs(2),
+                None,
+            )
+            .unwrap();
+        });
+        (endpoint, handle)
+    }
+    #[test]
+    fn pinned_tab_rejects_duplicate_exact_identity_across_live_endpoints() {
+        let tab = TabId {
+            profile: "duplicate".into(),
+            session: "session".into(),
+            tab: 1,
+            window: 1,
+            url: "https://example.com/".into(),
+            window_bounds: None,
+            focused: true,
+            created_window: false,
+        };
+        let (a, ta) = profile_server_result("duplicate", true, json!([tab.clone()]));
+        let (b, tb) = profile_server_result("duplicate", true, json!([tab.clone()]));
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let c = Control {
+            cancelled: &cancel,
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+        let result = action_from_endpoints(
+            &[a, b],
+            &tab.url,
+            Some(&tab.profile),
+            &BrowserMode::FocusOnly,
+            &BrowserMode::NewTab,
+            Some(&tab),
+            &c,
+        );
+        assert!(
+            matches!(result,Err(e) if e.to_string().contains("Pinned browser tab identity is ambiguous"))
+        );
+        ta.join().unwrap();
+        tb.join().unwrap();
+    }
+    #[test]
+    fn pinned_tab_rejects_incomplete_identity_discovery() {
+        let tab = TabId {
+            profile: "duplicate".into(),
+            session: "session".into(),
+            tab: 1,
+            window: 1,
+            url: "https://example.com/".into(),
+            window_bounds: None,
+            focused: true,
+            created_window: false,
+        };
+        let (a, ta) = profile_server_result("duplicate", true, json!([tab.clone()]));
+        let (b, tb) = profile_server("duplicate", false);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let c = Control {
+            cancelled: &cancel,
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+        let result = action_from_endpoints(
+            &[a, b],
+            &tab.url,
+            Some(&tab.profile),
+            &BrowserMode::FocusOnly,
+            &BrowserMode::NewTab,
+            Some(&tab),
+            &c,
+        );
+        assert!(matches!(result,Err(e) if e.to_string().contains("inventory is incomplete")));
+        ta.join().unwrap();
+        tb.join().unwrap();
+    }
+    #[test]
+    fn explicit_duplicate_profile_is_rejected_before_network_mutation() {
+        let a = Endpoint::new(1111, "duplicate".into()).unwrap();
+        let b = Endpoint::new(2222, "duplicate".into()).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let c = Control {
+            cancelled: &cancel,
+            deadline: Instant::now() + Duration::from_secs(2),
+        };
+        let result = action_from_endpoints(
+            &[a, b],
+            "https://example.com/",
+            Some("duplicate"),
+            &BrowserMode::NewTab,
+            &BrowserMode::NewTab,
+            None,
+            &c,
+        );
+        assert!(matches!(result,Err(e) if e.to_string().contains("profile identity is ambiguous")));
+    }
+    #[test]
+    fn incomplete_inventory_cannot_focus_a_found_tab() {
+        let tab = TabId {
+            profile: "a".into(),
+            session: "session".into(),
+            tab: 1,
+            window: 1,
+            url: "https://example.com/".into(),
+            window_bounds: None,
+            focused: true,
+            created_window: false,
+        };
+        let (a, ta) = profile_server_result("a", true, json!([tab]));
+        let (b, tb) = profile_server("b", false);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let c = Control {
+            cancelled: &cancel,
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+        let result = action_from_endpoints(
+            &[a, b],
+            "https://example.com/",
+            None,
+            &BrowserMode::FocusOnly,
+            &BrowserMode::NewTab,
+            None,
+            &c,
+        );
+        assert!(matches!(result,Err(e) if e.to_string().contains("inventory is incomplete")));
+        ta.join().unwrap();
+        tb.join().unwrap();
+    }
+    #[test]
+    fn incomplete_inventory_cannot_create_fallback_tab() {
+        let (a, ta) = profile_server("a", true);
+        let (b, tb) = profile_server("b", false);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let c = Control {
+            cancelled: &cancel,
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+        let result = action_from_endpoints(
+            &[a, b],
+            "https://example.com/",
+            None,
+            &BrowserMode::FocusOrOpen,
+            &BrowserMode::NewTab,
+            None,
+            &c,
+        );
+        assert!(matches!(result,Err(e) if e.to_string().contains("inventory is incomplete")));
+        ta.join().unwrap();
+        tb.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod manifest_tests {
+    use super::*;
+    #[test]
+    fn authoritative_manifest_rejects_multiple_or_malformed_origins() {
+        let id = "abcdefghijklmnopabcdefghijklmnop";
+        let valid = json!({"name":"space.deskimpulse.bridge","type":"stdio","allowed_origins":[format!("chrome-extension://{id}/")]});
+        assert_eq!(
+            manifest_origin(&serde_json::to_vec(&valid).unwrap()).unwrap(),
+            id
+        );
+        let mut bad = valid.clone();
+        bad["allowed_origins"] = json!([
+            format!("chrome-extension://{id}/"),
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"
+        ]);
+        assert!(manifest_origin(&serde_json::to_vec(&bad).unwrap()).is_err());
+        bad = valid;
+        bad["allowed_origins"] = json!([format!("chrome-extension://{id}/extra")]);
+        assert!(manifest_origin(&serde_json::to_vec(&bad).unwrap()).is_err());
+        assert!(manifest_origin(&vec![b' '; 16 * 1024 + 1]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod endpoint_publication_tests {
+    use super::*;
+    #[test]
+    fn endpoint_publication_replaces_complete_descriptor_and_leaves_no_temp() {
+        let root = std::env::temp_dir().join(format!("deskimpulse-endpoint-{}", token().unwrap()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("endpoint.json");
+        let a = Endpoint::new(1111, "test".into()).unwrap();
+        let b = Endpoint::new(2222, "test".into()).unwrap();
+        publish_endpoint(&path, &a).unwrap();
+        assert_eq!(read_endpoint(&path).unwrap().port, 1111);
+        publish_endpoint(&path, &b).unwrap();
+        assert_eq!(read_endpoint(&path).unwrap().token, b.token);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod serialization_bound_tests {
+    use super::*;
+    #[test]
+    fn escaped_payloads_obey_actual_serialized_byte_limit() {
+        let value = json!({"text":"\n🦀\""});
+        let expected = serde_json::to_vec(&value).unwrap();
+        assert_eq!(bounded_json(&value, expected.len()).unwrap(), expected);
+        assert!(bounded_json(&value, expected.len() - 1).is_err());
+    }
+    #[test]
+    fn oversized_native_payload_writes_no_partial_header_or_body() {
+        let value = json!("x".repeat(MAX));
+        let mut output = Vec::new();
+        assert!(native_write(&mut output, &value).is_err());
+        assert!(output.is_empty());
     }
 }

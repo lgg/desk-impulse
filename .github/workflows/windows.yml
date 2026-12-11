@@ -1,31 +1,33 @@
 name: Windows x64 Portable
 on:
+  push:
+    branches: [master]
   pull_request:
     branches: [master]
-    types: [opened, synchronize, reopened, closed]
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish a previously tested artifact for the current master tree
+        description: Publish tested master artifact (false validates master or the audit branch)
         type: boolean
         default: false
 permissions:
   contents: read
 concurrency:
   group: desk-impulse-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'closed' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check-build:
-    if: github.event_name == 'pull_request' && github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/v0.1.1-audit'
+    if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/v0.1.2-audit') || (github.event_name == 'workflow_dispatch' && !inputs.publish && (github.ref == 'refs/heads/fix/v0.1.2-audit' || github.ref == 'refs/heads/master'))
     runs-on: windows-2022
     timeout-minutes: 45
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.ref }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
       - name: Install Rust toolchain components
         shell: pwsh
@@ -34,28 +36,21 @@ jobs:
           rustup default stable-x86_64-pc-windows-msvc
           rustup component add rustfmt clippy
           rustup target add x86_64-pc-windows-msvc
-      - name: Verify source revision and normalize Rust formatting
+      - name: Verify immutable source revision
         shell: pwsh
         run: |
-          if ((git rev-parse HEAD).Trim() -ne "${{ github.event.pull_request.head.sha }}") { throw "PR revision changed; refusing stale build" }
+          if ((git rev-parse HEAD).Trim() -ne "${{ github.event.pull_request.head.sha || github.sha }}") { throw "Source revision changed; refusing stale build" }
           if (!(Test-Path Cargo.lock)) { throw "Tracked Cargo.lock required" }
-          cargo fmt --all
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git add Cargo.lock crates
-          git diff --cached --quiet
-          if ($LASTEXITCODE -eq 1) {
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git commit -m "Normalize Rust formatting [skip ci]"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            git push origin HEAD:refs/heads/fix/v0.1.1-audit
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } elseif ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Validate source and execute tests
         shell: pwsh
         run: |
           cargo fmt --all -- --check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $meta = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $versions = @($meta.packages | ForEach-Object { $_.version } | Sort-Object -Unique)
+          $companion = (Get-Content browser/chrome/manifest.json -Raw | ConvertFrom-Json).version
+          if ($versions.Count -ne 1 -or $versions[0] -ne "0.1.4" -or $companion -ne $versions[0]) { throw "Workspace, release and companion versions disagree" }
           $sources = Get-ChildItem crates -Recurse -Filter *.rs
           $violations = $sources | Select-String -Pattern '#\s*\[\s*(allow|expect|ignore)\b|\b(todo|unimplemented)!\s*\('
           if ($violations) { $violations | Write-Output; throw 'Source contains a suppressed lint, skipped test or unfinished implementation' }
@@ -77,6 +72,8 @@ jobs:
           $exe = Resolve-Path target/x86_64-pc-windows-msvc/release/desk-impulse.exe
           $p = Start-Process -FilePath $exe -ArgumentList '--self-test' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Executable self-test failed: $($p.ExitCode)" }
+          $version = Start-Process -FilePath $exe -ArgumentList "--version" -RedirectStandardOutput "$env:RUNNER_TEMP/deskimpulse-version.txt" -Wait -PassThru
+          if ($version.ExitCode -ne 0 -or (Get-Content "$env:RUNNER_TEMP/deskimpulse-version.txt" -Raw).Trim() -ne "DeskImpulse 0.1.4") { throw "Executable version mismatch" }
       - name: Package portable release and dependency notices
         shell: pwsh
         run: |
@@ -99,7 +96,7 @@ jobs:
             }
           }
           $notice | Set-Content "$package/THIRD_PARTY_NOTICES.txt" -Encoding utf8
-          $archive = 'dist/DeskImpulse-v0.1.1-windows-x64-portable.zip'
+          $archive = 'dist/DeskImpulse-v0.1.4-windows-x64-portable.zip'
           Compress-Archive -Path "$package/*" -DestinationPath $archive -CompressionLevel Optimal
           $digest = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           "$digest  $(Split-Path $archive -Leaf)" | Set-Content "$archive.sha256" -Encoding ascii
@@ -121,7 +118,7 @@ jobs:
           retention-days: 30
 
   publish:
-    if: (github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/v0.1.1-audit') || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/master')
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/master')
     runs-on: windows-2022
     timeout-minutes: 10
     permissions:
@@ -130,7 +127,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
       - name: Retrieve tested artifact matching the merged tree
         shell: pwsh
@@ -141,26 +138,30 @@ jobs:
           $tree = (git rev-parse 'HEAD^{tree}').Trim()
           git merge-base --is-ancestor $sha origin/master
           if ($LASTEXITCODE -ne 0) { throw 'Release target is not in master' }
-          $runs = gh run list --workflow windows.yml --branch fix/v0.1.1-audit --limit 30 --json databaseId,conclusion,event | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $runs = @()
+          foreach ($branch in @('fix/v0.1.2-audit', 'master')) {
+            $branchRuns = gh run list --workflow windows.yml --branch $branch --limit 30 --json databaseId,conclusion,event | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $runs += @($branchRuns)
+          }
           $matched = $false
-          foreach ($run in $runs | Where-Object { $_.conclusion -eq 'success' -and $_.event -eq 'pull_request' }) {
+          foreach ($run in $runs | Where-Object { $_.conclusion -eq 'success' -and $_.event -in @('pull_request', 'workflow_dispatch') }) {
             Remove-Item dist -Recurse -Force -ErrorAction SilentlyContinue
             gh run download $run.databaseId --name desk-impulse-windows-x64 --dir dist
             if ($LASTEXITCODE -ne 0) { continue }
             if ((Get-Content dist/tested-tree.txt -Raw).Trim() -eq $tree) { $matched = $true; break }
           }
           if (!$matched) { throw 'No passing artifact matches the merged source tree; no release was published' }
-          $archive = Get-Item dist/DeskImpulse-v0.1.1-windows-x64-portable.zip
+          $archive = Get-Item dist/DeskImpulse-v0.1.4-windows-x64-portable.zip
           $checksum = Get-Item "$($archive.FullName).sha256"
           $expected = ((Get-Content $checksum -Raw).Trim() -split '\s+')[0]
           if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Artifact checksum mismatch' }
-          gh release view v0.1.1 --json tagName 2>$null
-          if ($LASTEXITCODE -eq 0) { throw 'v0.1.1 already exists; refusing to overwrite it' }
-          $tag = git ls-remote --tags origin refs/tags/v0.1.1
+          gh release view v0.1.4 --json tagName 2>$null
+          if ($LASTEXITCODE -eq 0) { throw 'v0.1.4 already exists; refusing to overwrite it' }
+          $tag = git ls-remote --tags origin refs/tags/v0.1.4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($tag -and (($tag -split '\s+')[0] -ne $sha)) { throw 'Existing v0.1.1 tag points to another commit' }
-          gh release create v0.1.1 $archive.FullName $checksum.FullName --target $sha --title 'DeskImpulse v0.1.1' --notes-file CHANGELOG.md
+          if ($tag -and (($tag -split '\s+')[0] -ne $sha)) { throw 'Existing v0.1.4 tag points to another commit' }
+          gh release create v0.1.4 $archive.FullName $checksum.FullName --target $sha --title 'DeskImpulse v0.1.4' --notes-file CHANGELOG.md
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          gh release view v0.1.1 --json tagName,isDraft,assets,url
+          gh release view v0.1.4 --json tagName,isDraft,assets,url
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

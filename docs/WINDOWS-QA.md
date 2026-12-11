@@ -2,7 +2,7 @@
 
 ## Automated checks
 
-The single Windows x64 workflow requires a tracked Cargo.lock, normalizes Rust formatting if needed, then runs fmt, strict Clippy with -D warnings, workspace tests (including native Win32 hotkey and window identity checks), JavaScript syntax and browser operation tests, locked release build and executable self-test. A portable ZIP, SHA256 and tested source tree identifier are produced only after checks pass. Publication reuses the tested artifact and rejects a tree mismatch, avoiding a second compilation.
+The single Windows x64 workflow requires a tracked Cargo.lock, checks immutable source revision and formatting, then runs strict Clippy with -D warnings, workspace tests (including native Win32 hotkey and window identity checks), JavaScript syntax and browser operation tests, locked release build and executable self-test. A portable ZIP, SHA256 and tested source tree identifier are produced only after checks pass. Publication reuses the tested artifact and rejects a tree mismatch, avoiding a second compilation.
 
 This document does not assert that any run has passed. The authoritative evidence is the linked GitHub Actions run and the published artifact.
 
@@ -39,3 +39,21 @@ Fifth pass: test save-in-progress quit, repeated refresh, browser native pipe fa
 Sixth pass: verify large Unicode snippets with page navigation, exact clipboard copy and import/export; test 1,000 actions/snippets, filtering and scrolling. Automated headless egui frames, shared-string and concurrent mailbox tests do not substitute for real native window/GPU measurement.
 
 Comment audit gate: verify that exact browser placement does not touch another window, that ambiguous mapping and stale sessions fail before mutation, and that raw OS/bridge data does not enter action diagnostics. Verify Terminal delegated launch separately; no PID heuristic is permitted. Automated tests cover the production IPC reader, diagnostic redaction, Unicode navigation, expired browser requests and display mapping.
+
+Post-release follow-up: inject hotkey removal and rollback failures, verify dispatch blocks after incomplete rollback, check window identity before and after state changes, confirm GDI icon rendering, and simulate missing browser profile responses. Physical Win32 and mixed-DPI acceptance remains separate.
+
+Second post-release audit: verify UI reports registration blocked after rollback or message-loop failure, including already queued hotkeys; toggle with a concurrent focus change and verify no restore occurs after a successful minimize; verify registration upgrade/unregister and native-host reconnect using the single manifest. Inject backup and final replacement failures. When the foreground event has not yet been observed, the shortcut must fail safely instead of selecting another window.
+
+Third post-release audit: exercise stopping the theme watcher with no theme changes; verify concurrent instance/browser discovery never reads a partially written descriptor; test clipboard clearing followed by write rejection, and config startup with unreadable or corrupt files. Verify workflows with no completed steps report failure rather than partial success.
+
+Fourth post-release audit: preserve newer-schema settings and older backup on downgrade; disconnect the native host during browser discovery and verify no subsequent Chrome mutation; verify actual active tab at completion and retry Undo after state restoration failure.
+
+Fifth post-release audit: test portable directory becoming read-only, existing local data after permission changes, export path and backup collisions, future-schema backup preservation and duplicate browser profile IDs. No silent storage switching or ambiguous explicit profile selection.
+
+Sixth post-release audit: exercise export to an existing unrelated file (including a concurrent destination creation), confirm no backup or staging file remains; reject duplicate and incomplete pinned Chrome identity before focus mutation.
+
+Seventh post-release audit: stress repeated HWND creation/destruction and cache rollover; ensure old session pins cannot select a newly observed window. Verify queued invocation expiration after slow context resolution, CLI invalid ID handling, and actual v0.1.3 version alignment. Test on a physical Windows machine before claiming real resource or responsiveness guarantees.
+
+Targeted reliability pass (v0.1.4): simulate a tab switching during window lookup, substituted tab ID, an incomplete inventory containing a candidate, display-discovery resize, restored normal bounds and rejected final geometry. Tests exercise the actual browser dispatcher and loopback inventory path. The final manual validation may be dispatched on master or the audit branch; publishing still requires the exact tested source tree. No physical Windows acceptance is implied.
+
+For the explicitly requested deferred-CI audit cycle, merge commits may skip CI and remain unpublished. After the last audit, dispatch Windows x64 Portable on master with publish=false; once that exact tree passes, dispatch publish=true to reuse the artifact without rebuilding. Do not treat an untested merged candidate as a release.
