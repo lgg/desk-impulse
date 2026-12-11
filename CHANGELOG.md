@@ -2,6 +2,9 @@
 
 Code audit, responsiveness and reliability update.
 
+- Replace coordinate-based browser HWND guessing with exact Chrome window placement and checked display mapping; use event-driven process-window correlation and typed redacted diagnostics.
+- Test real IPC framing, Unicode page navigation and stale browser requests; enforce comment and FFI quality rules.
+
 - Virtualize long lists, bound visible snippet editing work with UTF-8 pages, share immutable large snippet strings, and reuse per-scan Win32 metadata.
 
 - Share applied configuration snapshots, stream bounded JSON writes, skip unchanged hotkey registration and reuse cached application icons.

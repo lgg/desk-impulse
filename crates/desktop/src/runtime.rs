@@ -326,9 +326,8 @@ fn start_hotkeys(
             let mut active = HashMap::<Hotkey, Registration>::new();
             let mut next = 1;
             'messages: loop {
-                if unsafe { win::GetMessageW(&mut msg, 0, 0, 0) } <= 0 {
-                    break;
-                }
+                let received=unsafe{win::GetMessageW(&mut msg,0,0,0)};
+                if received<=0 {if received<0{thread_blocked.store(true,Ordering::Release);let _=events.send(Event::Paused(true));let _=events.send(Event::Status("Hotkey message loop failed; shortcuts unavailable".into()));}break;}
                 match msg.message {
                     UPDATE => {
                         while let Ok(cmd) = rx.try_recv() {
@@ -719,53 +718,16 @@ fn action_worker(
                     }
                     let out = engine::run(&mut platform, &s, &id, &ctx, &cancel);
                     if let Some(tx) = response {
-                        let _ = tx.send(out.clone());
+                        let _ = tx.send(out.redacted());
                     }
-                    // Keep diagnostics free of raw OS/bridge errors that may contain paths or URLs.
-                    let safe = if matches!(out.status, Status::Success | Status::Partial)
-                        || [
-                            "Window is missing",
-                            "Window closed",
-                            "Windows refused",
-                            "Window minimum",
-                            "Target display",
-                            "Display identity",
-                            "Clipboard is busy",
-                            "Chrome bridge disconnected",
-                            "Requested Chrome profile",
-                            "Exact browser tab",
-                            "No matching application",
-                            "No unambiguous",
-                            "Multiple new windows",
-                            "Workflow output",
-                            "Required workflow",
-                            "No eligible",
-                            "Action missing",
-                            "No layout",
-                            "Durable window",
-                        ]
-                        .iter()
-                        .any(|p| out.message.starts_with(p))
-                    {
-                        out.message.clone()
-                    } else {
-                        format!("{:?}: action did not complete", out.status)
-                    };
-                    let _ = events.send(Event::Outcome(
-                        id,
-                        Outcome {
-                            status: out.status.clone(),
-                            message: safe,
-                            output: None,
-                        },
-                    ));
+                    let _ = events.send(Event::Outcome(id,out.redacted()));
                 }
                 _ => bail!("Settings job routed to invocation queue"),
             }
             Ok(())
         })();
-        if let Err(e) = result {
-            let _ = events.send(Event::Status(e.to_string()));
+        if result.is_err() {
+            let _ = events.send(Event::Status("Action dispatcher failed".into()));
         }
     }
 }
@@ -782,11 +744,7 @@ fn local_server(
     shutdown: Arc<AtomicBool>,
 ) -> Result<(PathBuf, u16)> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    let endpoint = bridge::Endpoint {
-        port: listener.local_addr()?.port(),
-        token: bridge::token()?,
-        profile: "desktop".into(),
-    };
+    let endpoint=bridge::Endpoint::new(listener.local_addr()?.port(),"desktop".into())?;
     let path = endpoint_path()?;
     fs::write(&path, serde_json::to_vec(&endpoint)?)?;
     let port = endpoint.port;
@@ -864,7 +822,7 @@ fn local_server(
                         .map_err(|_| anyhow!("Action queue is full"))?;
                         let result = rx.recv_timeout(Duration::from_secs(310))?;
                         Ok(
-                            json!({"status":result.status,"message":if result.status==Status::Success{"Action completed"}else{"Action did not fully complete"}}),
+                            json!({"status":result.status,"message":result.message}),
                         )
                     }
                     _ => Err(anyhow!("Unsupported command")),
@@ -881,7 +839,7 @@ fn local_server(
 }
 fn remote(body: Value) -> Result<Value> {
     let path = endpoint_path()?;
-    let e: bridge::Endpoint = serde_json::from_slice(&fs::read(path)?)?;
+    let e=bridge::read_endpoint(&path)?;
     let timeout = if body["op"] == "run" {
         Duration::from_secs(315)
     } else {
@@ -1072,7 +1030,7 @@ fn continue_run_rejected(
     response: Option<Sender<Outcome>>,
     events: &EventBus,
     id: &str,
-    reason: &str,
+    reason: &'static str,
 ) {
     let out = Outcome::new(Status::Cancelled, reason);
     if let Some(tx) = response {

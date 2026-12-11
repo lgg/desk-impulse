@@ -13,6 +13,7 @@ function setup(){
   },windows:{
     get:async()=>({...win}),
     update:async(id,options)=>{calls.push(["window",id,options]);win={...win,...options};return {...win}},
+    getAll:async()=>[{...win}],
     getLastFocused:async()=>({...win}),
     create:async({url})=>{win={...win,id:4,focused:true};tab={id:9,windowId:4,url,active:true};return {...win}}
   }};
@@ -55,4 +56,36 @@ test("overlapping operations fail without queuing a delayed mutation",async()=>{
   release([]);
   assert.deepEqual(await first,[]);
   assert.equal(await dispatch({op:"ping"}),true);
+});
+
+const native={id:"monitor",primary:true,dpi:96,area:{x:0,y:0,w:1920,h:1080},work:{x:0,y:0,w:1920,h:1040}};
+const display={isPrimary:true,bounds:{left:0,top:0,width:1920,height:1080},workArea:{left:0,top:0,width:1920,height:1040}};
+test("placement addresses exact browser window and rejects ambiguous display mapping",async()=>{
+  const {calls}=setup();
+  chrome.system={display:{getInfo:async()=>[display]}};
+  await execute({op:"focus",session:null,tab:1,window:3,url:"https://example.com/?x=1#one"});
+  const req={op:"place",session:null,tab:1,window:3,url:"https://example.com/?x=1#one",placement:{displays:[native],target:"monitor",cursor:[900,500],size:[800,600],center:true}};
+  const result=await execute(req);
+  assert.equal(result.window,3);
+  assert.deepEqual(result.window_bounds,{x:500,y:200,w:800,h:600});
+  assert.deepEqual(calls.at(-1),["window",3,{left:500,top:200,width:800,height:600}]);
+  chrome.system.display.getInfo=async()=>[display,display];
+  const count=calls.length;
+  await assert.rejects(execute(req),/not unique/);
+  assert.equal(calls.length,count);
+  await assert.rejects(execute({...req,window:99}),/changed/);
+  assert.equal(calls.length,count);
+});
+test("expired requests and enumeration failures never create or modify a window",async()=>{
+  const {calls}=setup();
+  await assert.rejects(execute({op:"new_tab",url:"https://example.com/",expires_at_ms:0}),/expired/);
+  chrome.windows.getAll=async()=>{throw Error("enumeration failed")};
+  await assert.rejects(execute({op:"new_tab",url:"https://example.com/"}),/enumeration failed/);
+  assert.equal(calls.length,0);
+});
+test("mixed DPI placement requires a unique match and clamps to work area",()=>{
+  const {placementBounds}=require("./background.js");
+  const d={id:"scaled",primary:false,dpi:144,area:{x:1920,y:0,w:1920,h:1080},work:{x:1920,y:0,w:1920,h:1080}};
+  const b={isPrimary:false,bounds:{left:1920,top:0,width:1280,height:720},workArea:{left:1920,top:0,width:1280,height:720}};
+  assert.deepEqual(placementBounds({displays:[d],target:"scaled",cursor:[3800,1000],size:[900,600],center:false},[b],{x:0,y:0,w:800,h:600}),{left:2600,top:320,width:600,height:400});
 });

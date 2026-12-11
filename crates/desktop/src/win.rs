@@ -1,4 +1,4 @@
-//! Small, isolated Win32 ABI surface; HWNDs are never serialized without process identity.
+//! Win32 ABI and native operations. WindowId carries HWND, PID, process birth time and observed generation; identity is revalidated before native mutations.
 use anyhow::{anyhow, bail, ensure, Result};
 use desk_impulse_core::{geometry::Rect, *};
 use std::{
@@ -6,7 +6,7 @@ use std::{
     ffi::c_void,
     os::windows::ffi::OsStrExt,
     path::Path,
-    sync::{Mutex, OnceLock},
+    sync::{Condvar,Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 pub type Handle = isize;
@@ -287,6 +287,19 @@ fn generation(hwnd: Hwnd) -> u64 {
     *map.entry(hwnd)
         .or_insert_with(|| seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
 }
+static WINDOW_CHANGES:OnceLock<(Mutex<u64>,Condvar)>=OnceLock::new();
+static WATCH_PID:std::sync::atomic::AtomicU32=std::sync::atomic::AtomicU32::new(0);
+pub struct WindowWatch;
+impl WindowWatch{pub fn start(pid:u32)->Result<Self>{ensure!(pid!=0&&WATCH_PID.compare_exchange(0,pid,std::sync::atomic::Ordering::AcqRel,std::sync::atomic::Ordering::Acquire).is_ok(),"A window correlation is already active");Ok(Self)}}
+impl Drop for WindowWatch{fn drop(&mut self){WATCH_PID.store(0,std::sync::atomic::Ordering::Release);}}
+fn signal_for_window(hwnd:Hwnd){let wanted=WATCH_PID.load(std::sync::atomic::Ordering::Acquire);if wanted==0{return}let mut pid=0;unsafe{GetWindowThreadProcessId(hwnd,&mut pid);}if pid==wanted{signal_window_change();}}
+fn changes()->&'static (Mutex<u64>,Condvar){WINDOW_CHANGES.get_or_init(Default::default)}
+fn signal_window_change(){let (lock,cv)=changes();let mut n=lock.lock().unwrap_or_else(|e|e.into_inner());*n=n.wrapping_add(1);cv.notify_all();}
+pub fn window_change_epoch()->u64{*changes().0.lock().unwrap_or_else(|e|e.into_inner())}
+pub fn wait_window_change(epoch:u64,deadline:std::time::Instant,process:Option<Handle>,c:&desk_impulse_core::engine::Control<'_>)->Result<bool>{
+    let (lock,cv)=changes();let mut n=lock.lock().unwrap_or_else(|e|e.into_inner());
+    loop{native_check(c)?;if *n!=epoch{return Ok(true)}if let Some(h)=process{match unsafe{WaitForSingleObject(h,0)}{0=>return Ok(false),258=>{},_=>return Err(last())}}let remaining=deadline.saturating_duration_since(std::time::Instant::now());if remaining.is_zero(){return Ok(false)}let (guard,_)=cv.wait_timeout(n,remaining.min(Duration::from_millis(100))).unwrap_or_else(|e|e.into_inner());n=guard;}
+}
 extern "system" fn lifecycle_event(
     _: Handle,
     event: u32,
@@ -296,7 +309,8 @@ extern "system" fn lifecycle_event(
     _: u32,
     _: u32,
 ) {
-    if hwnd != 0 && object == 0 && child == 0 && event == 0x8001 {
+    if hwnd==0||object!=0||child!=0{return;}
+    if event==0x8001 {
         if let Ok(mut m) = GENERATIONS.get_or_init(Default::default).lock() {
             m.remove(&hwnd);
         }
@@ -304,24 +318,17 @@ extern "system" fn lifecycle_event(
             h.retain(|w| w.handle != hwnd as u64);
         }
     }
+    signal_for_window(hwnd);
 }
-fn process_started(pid: u32) -> Option<u64> {
-    unsafe {
-        let p = Owned(OpenProcess(0x1000, 0, pid));
-        if p.0 == 0 {
-            return None;
-        }
-        let (mut c, mut e, mut k, mut u) = (
-            FileTime::default(),
-            FileTime::default(),
-            FileTime::default(),
-            FileTime::default(),
-        );
-        if GetProcessTimes(p.0, &mut c, &mut e, &mut k, &mut u) == 0 {
-            return None;
-        }
-        Some((u64::from(c.hi) << 32) | u64::from(c.lo))
-    }
+pub fn process_started(pid:u32)->Option<u64>{
+    let p=Owned(unsafe{OpenProcess(0x1000,0,pid)});
+    if p.0==0{return None}
+    process_birth(p.0)
+}
+pub fn process_birth(handle:Handle)->Option<u64>{
+    let(mut c,mut e,mut k,mut u)=(FileTime::default(),FileTime::default(),FileTime::default(),FileTime::default());
+    if unsafe{GetProcessTimes(handle,&mut c,&mut e,&mut k,&mut u)}==0{return None}
+    Some((u64::from(c.hi)<<32)|u64::from(c.lo))
 }
 pub fn identity(hwnd: Hwnd) -> Option<WindowId> {
     unsafe {
@@ -555,6 +562,7 @@ pub fn windows() -> Vec<Window> {
         cache: ScanCache,
     }
     extern "system" fn cb(hwnd: Hwnd, data: isize) -> Bool {
+        // SAFETY: EnumWindows calls synchronously with the unique live Scan pointer supplied below.
         let scan = unsafe { &mut *(data as *mut Scan) };
         if let Some(w) = window_cached(hwnd, &mut scan.cache) {
             scan.windows.push(w);
@@ -565,6 +573,7 @@ pub fn windows() -> Vec<Window> {
         windows: Vec::new(),
         cache: ScanCache::default(),
     };
+    // SAFETY: scan outlives the synchronous enumeration; the callback does not retain its pointer.
     unsafe {
         EnumWindows(cb, (&mut scan as *mut Scan) as isize);
     }
@@ -572,6 +581,7 @@ pub fn windows() -> Vec<Window> {
 }
 static HISTORY: OnceLock<Mutex<Vec<WindowId>>> = OnceLock::new();
 extern "system" fn foreground_event(_: Handle, _: u32, hwnd: Hwnd, _: i32, _: i32, _: u32, _: u32) {
+    signal_for_window(hwnd);
     if hwnd == 0 || unsafe { IsWindowVisible(hwnd) == 0 || hwnd == GetShellWindow() } {
         return;
     }
@@ -583,32 +593,20 @@ extern "system" fn foreground_event(_: Handle, _: u32, hwnd: Hwnd, _: i32, _: i3
         }
     }
 }
-pub struct Hook(Handle, Handle);
+pub struct Hook([Handle;3]);
 impl Hook {
     pub fn install() -> Result<Self> {
-        let h = unsafe { SetWinEventHook(3, 3, 0, foreground_event, 0, 0, 2) };
-        let lifecycle = unsafe { SetWinEventHook(0x8001, 0x8001, 0, lifecycle_event, 0, 0, 2) };
-        if h == 0 || lifecycle == 0 {
-            unsafe {
-                if h != 0 {
-                    UnhookWinEvent(h);
-                }
-                if lifecycle != 0 {
-                    UnhookWinEvent(lifecycle);
-                }
-            }
-            bail!("Window event hooks unavailable")
-        }
-        Ok(Self(h, lifecycle))
+        let handles=unsafe{[
+            SetWinEventHook(3,3,0,foreground_event,0,0,2),
+            SetWinEventHook(0x8000,0x8002,0,lifecycle_event,0,0,2),
+            SetWinEventHook(0x800c,0x800c,0,lifecycle_event,0,0,2),
+        ]};
+        if handles.contains(&0){for h in handles.into_iter().filter(|h|*h!=0){unsafe{UnhookWinEvent(h);}}bail!("Window event hooks unavailable")}
+        Ok(Self(handles))
     }
 }
 impl Drop for Hook {
-    fn drop(&mut self) {
-        unsafe {
-            UnhookWinEvent(self.0);
-            UnhookWinEvent(self.1);
-        }
-    }
+    fn drop(&mut self){for h in self.0{unsafe{UnhookWinEvent(h);}}}
 }
 pub fn recent() -> Vec<Window> {
     recent_from(&windows())
@@ -822,9 +820,10 @@ pub fn clipboard(text: &str, control: &desk_impulse_core::engine::Control<'_>) -
             GlobalFree(mem);
             return Err(last());
         }
+        // SAFETY: GlobalLock returned writable storage allocated for exactly utf.len() UTF-16 units; the buffers do not overlap.
         std::ptr::copy_nonoverlapping(utf.as_ptr(), ptr.cast::<u16>(), utf.len());
         GlobalUnlock(mem);
-        // A private message-only window owns the clipboard without taking focus.
+        // The existing Win32 message loop owns a non-visible message-only HWND.
         let owner = clipboard_owner();
         if owner == 0 {
             GlobalFree(mem);
@@ -1207,31 +1206,6 @@ pub fn attach_console() {
     }
 }
 
-pub fn matches_browser_geometry(w: &Window, browser: Rect) -> bool {
-    if !browser.valid() {
-        return false;
-    }
-    let Some(d) = display_of(w.id.handle as Hwnd) else {
-        return false;
-    };
-    // Chromium reports screen DIPs; allow physical coordinates or monitor-relative DIP conversion,
-    // but only with a unique, foreground, process-verified candidate.
-    let scale = f64::from(d.dpi) / 96.0;
-    let scaled = Rect {
-        x: d.area.x + ((f64::from(browser.x - d.area.x)) * scale).round() as i32,
-        y: d.area.y + ((f64::from(browser.y - d.area.y)) * scale).round() as i32,
-        w: (f64::from(browser.w) * scale).round() as i32,
-        h: (f64::from(browser.h) * scale).round() as i32,
-    };
-    let close = |r: Rect| {
-        (i64::from(r.x) - i64::from(w.rect.x)).abs() <= 18
-            && (i64::from(r.y) - i64::from(w.rect.y)).abs() <= 18
-            && (i64::from(r.w) - i64::from(w.rect.w)).abs() <= 36
-            && (i64::from(r.h) - i64::from(w.rect.h)).abs() <= 36
-    };
-    close(browser) || close(scaled)
-}
-
 #[repr(C)]
 struct BitmapInfoHeader {
     size: u32,
@@ -1339,6 +1313,7 @@ pub fn window_icon(executable: &str) -> Option<Vec<u8>> {
             }
             std::ptr::write_bytes(bits.cast::<u8>(), 0, 24 * 24 * 4);
             let result = if DrawIconEx(dc, 0, 0, icon, 24, 24, 0, 0, 3) != 0 {
+                // SAFETY: the live 24x24 32-bit DIB owns this pixel buffer; copy before deleting the bitmap.
                 let mut rgba = std::slice::from_raw_parts(bits.cast::<u8>(), 24 * 24 * 4).to_vec();
                 let has_alpha = rgba.chunks_exact(4).any(|p| p[3] != 0);
                 for p in rgba.chunks_exact_mut(4) {
@@ -1376,7 +1351,7 @@ pub fn resolve_executable(exe: &str) -> Result<std::path::PathBuf> {
     } else {
         format!("{exe}.exe")
     };
-    // Registered App Paths is how normal Chrome installs are discovered without shell elevation.
+    // App Paths provides registered executable locations independently of the current directory and PATH.
     let key = wide(format!(
         r"Software\Microsoft\Windows\CurrentVersion\App Paths\{name}"
     ));
@@ -1537,12 +1512,13 @@ pub fn capture_invocation(source: &str) -> UiInvocation {
     unsafe {
         GetWindowThreadProcessId(hwnd, &mut pid);
     }
-    let foreground = if pid == unsafe { GetCurrentProcessId() } {
+    let foreground = if source=="ui" || pid == unsafe { GetCurrentProcessId() } {
         HISTORY
             .get_or_init(Default::default)
-            .lock()
+            .try_lock()
             .ok()
             .and_then(|h| h.first().cloned())
+            .filter(|id|pid==unsafe{GetCurrentProcessId()}||id.handle==hwnd as u64&&id.pid==pid)
     } else {
         identity(hwnd)
     };
@@ -1780,6 +1756,7 @@ pub fn windows_for_pid(pid: u32) -> Vec<Window> {
         windows: Vec::new(),
         cache: ScanCache::default(),
     };
+    // SAFETY: scan outlives the synchronous enumeration; the callback does not retain its pointer.
     unsafe {
         EnumWindows(cb, (&mut scan as *mut Scan) as isize);
     }
@@ -1830,3 +1807,5 @@ mod clipboard_owner_tests {
         assert_eq!(clipboard_owner(), 0);
     }
 }
+
+#[cfg(test)]mod window_change_tests{use super::*;#[test]fn event_wait_observes_signal_and_respects_cancel(){let cancel=std::sync::atomic::AtomicBool::new(false);let c=desk_impulse_core::engine::Control{cancelled:&cancel,deadline:std::time::Instant::now()+Duration::from_secs(2)};let before=window_change_epoch();signal_window_change();assert!(wait_window_change(before,c.deadline,None,&c).unwrap());cancel.store(true,std::sync::atomic::Ordering::Release);assert!(wait_window_change(window_change_epoch(),c.deadline,None,&c).is_err());}}

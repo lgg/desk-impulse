@@ -6,7 +6,8 @@
   "permissions": [
     "tabs",
     "nativeMessaging",
-    "storage"
+    "storage",
+    "system.display"
   ],
   "background": {
     "service_worker": "background.js"
