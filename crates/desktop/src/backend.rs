@@ -31,18 +31,21 @@ fn same_native_state(a: &Window, b: &Window) -> bool {
         && a.maximized == b.maximized
 }
 fn native_observation(id: &WindowId) -> Option<Window> {
-    win::window(id.handle as win::Hwnd).filter(|w| &w.id == id)
+    win::window(id.handle as win::Hwnd).filter(|w| &w.id == id && win::valid(id))
 }
 fn native_transition(
     expected: &Window,
     mut observe: impl FnMut(&WindowId) -> Option<Window>,
-    mutate: impl FnOnce(&Window) -> bool,
+    mutate: impl FnOnce(&Window) -> (bool, bool),
 ) -> Option<(bool, Window)> {
     let before = observe(&expected.id)?;
     if !same_native_state(expected, &before) {
         return None;
     }
-    let matched = mutate(&before);
+    let (matched, issued) = mutate(&before);
+    if !issued {
+        return None;
+    }
     let after = observe(&expected.id)?;
     (after.id == before.id).then_some((matched, after))
 }
@@ -53,6 +56,12 @@ impl NativeUndo {
         }
         Some(Self { original, applied })
     }
+    fn observe_restore(&mut self, matched: bool, actual: Window) -> (bool, bool) {
+        let progress = !same_native_state(&actual, &self.applied);
+        let complete = matched && same_native_state(&actual, &self.original);
+        self.applied = actual;
+        (complete, progress)
+    }
 }
 fn native_move(
     original: &Window,
@@ -61,10 +70,9 @@ fn native_move(
     c: &Control<'_>,
 ) -> (bool, Option<NativeUndo>) {
     let result = native_transition(original, native_observation, |before| {
-        if win::place(&before.id, rect, c).is_err() {
-            return false;
-        }
-        !preserve || win::restore_state(before, c).is_ok()
+        let (placed, issued) = win::place_tracked(&before.id, rect, c);
+        let matched = placed.is_ok() && (!preserve || win::restore_state(before, c).is_ok());
+        (matched, issued)
     });
     let Some((matched, actual)) = result else {
         return (false, None);
@@ -74,8 +82,16 @@ fn native_move(
     } else {
         !actual.minimized && !actual.maximized
     };
+    let geometry_matches = if actual.minimized || actual.maximized {
+        preserve
+    } else {
+        actual.rect.x.abs_diff(rect.x) <= 4
+            && actual.rect.y.abs_diff(rect.y) <= 4
+            && (!actual.resizable
+                || (actual.rect.w.abs_diff(rect.w) <= 4 && actual.rect.h.abs_diff(rect.h) <= 4))
+    };
     (
-        matched && expected_state,
+        matched && expected_state && geometry_matches,
         NativeUndo::from_change(original.clone(), actual),
     )
 }
@@ -419,9 +435,10 @@ impl Windows {
                 undo.push(UndoEntry::Native(Box::new(entry)));
             }
         }
-        let status = c.check().err().unwrap_or_else(|| {
-            layout_status(verified.len().max(undo.len()), fail)
-        });
+        let status = c
+            .check()
+            .err()
+            .unwrap_or(layout_status(verified.len().max(undo.len()), fail));
         let changed = undo.len();
         self.commit_undo(displays, undo);
         Outcome::new(
@@ -960,15 +977,15 @@ impl Windows {
                                 &entry.applied,
                                 native_observation,
                                 |before| {
-                                    win::place(&before.id, entry.original.rect, c).is_ok()
-                                        && win::restore_state(&entry.original, c).is_ok()
+                                    let (placed, issued) =
+                                        win::place_tracked(&before.id, entry.original.rect, c);
+                                    let matched = placed.is_ok()
+                                        && win::restore_state(&entry.original, c).is_ok();
+                                    (matched, issued)
                                 },
                             );
                             if let Some((matched, actual)) = result {
-                                let progress = !same_native_state(&actual, &entry.applied);
-                                let complete = matched && same_native_state(&actual, &entry.original);
-                                entry.applied = actual;
-                                (complete, progress)
+                                entry.observe_restore(matched, actual)
                             } else {
                                 (false, false)
                             }
@@ -1290,8 +1307,18 @@ mod native_undo_tests {
     use super::*;
     fn window(x: i32) -> Window {
         Window {
-            id: WindowId { handle: 10, pid: 1, started: 2, generation: 3 },
-            rect: Rect { x, y: 0, w: 800, h: 600 },
+            id: WindowId {
+                handle: 10,
+                pid: 1,
+                started: 2,
+                generation: 3,
+            },
+            rect: Rect {
+                x,
+                y: 0,
+                w: 800,
+                h: 600,
+            },
             display: "display".into(),
             ..Default::default()
         }
@@ -1300,7 +1327,7 @@ mod native_undo_tests {
     fn unchanged_failed_move_does_not_create_undo() {
         let before = window(0);
         let (matched, after) =
-            native_transition(&before, |_| Some(before.clone()), |_| false).unwrap();
+            native_transition(&before, |_| Some(before.clone()), |_| (false, true)).unwrap();
         assert!(!matched);
         assert!(NativeUndo::from_change(before, after).is_none());
     }
@@ -1310,7 +1337,7 @@ mod native_undo_tests {
         let actual = window(40);
         let mut observations = [before.clone(), actual.clone()].into_iter();
         let (matched, after) =
-            native_transition(&before, |_| observations.next(), |_| false).unwrap();
+            native_transition(&before, |_| observations.next(), |_| (false, true)).unwrap();
         assert!(!matched);
         let entry = NativeUndo::from_change(before.clone(), after).unwrap();
         assert!(same_native_state(&entry.original, &before));
@@ -1319,13 +1346,22 @@ mod native_undo_tests {
     #[test]
     fn changed_or_reused_window_is_not_mutated_by_undo() {
         let expected = window(20);
-        for actual in [window(30), Window {
-            id: WindowId { generation: 4, ..expected.id.clone() },
-            ..expected.clone()
-        }] {
-            assert!(native_transition(&expected, |_| Some(actual.clone()), |_| {
-                panic!("unexpected mutation")
-            }).is_none());
+        for actual in [
+            window(30),
+            Window {
+                id: WindowId {
+                    generation: 4,
+                    ..expected.id.clone()
+                },
+                ..expected.clone()
+            },
+        ] {
+            assert!(native_transition(
+                &expected,
+                |_| Some(actual.clone()),
+                |_| panic!("unexpected mutation")
+            )
+            .is_none());
         }
     }
     #[test]
@@ -1341,7 +1377,60 @@ mod native_undo_tests {
     #[test]
     fn state_only_change_is_recoverable() {
         let before = window(0);
-        let after = Window { minimized: true, ..before.clone() };
+        let after = Window {
+            minimized: true,
+            ..before.clone()
+        };
         assert!(NativeUndo::from_change(before, after).is_some());
+    }
+    #[test]
+    fn pre_mutation_failure_does_not_claim_external_change() {
+        let before = window(0);
+        let mut observations = [before.clone(), window(30)].into_iter();
+        assert!(
+            native_transition(&before, |_| observations.next(), |_| (false, false)).is_none()
+        );
+        assert_eq!(observations.next().unwrap().rect.x, 30);
+    }
+    #[test]
+    fn lost_or_reused_post_mutation_identity_is_not_recorded() {
+        let before = window(0);
+        let mut observations = [
+            Some(before.clone()),
+            Some(Window {
+                id: WindowId {
+                    generation: 4,
+                    ..before.id.clone()
+                },
+                ..window(20)
+            }),
+        ]
+        .into_iter();
+        assert!(native_transition(
+            &before,
+            |_| observations.next().flatten(),
+            |_| (true, true)
+        )
+        .is_none());
+        let mut observations = [Some(before.clone()), None].into_iter();
+        assert!(native_transition(
+            &before,
+            |_| observations.next().flatten(),
+            |_| (true, true)
+        )
+        .is_none());
+    }
+    #[test]
+    fn partial_native_restore_updates_retry_guard() {
+        let mut entry = NativeUndo::from_change(window(0), window(40)).unwrap();
+        assert_eq!(entry.observe_restore(false, window(20)), (false, true));
+        assert_eq!(entry.applied.rect.x, 20);
+        assert!(native_transition(
+            &entry.applied,
+            |_| Some(window(40)),
+            |_| panic!("stale guard must not mutate")
+        )
+        .is_none());
+        assert_eq!(entry.observe_restore(true, window(0)), (true, true));
     }
 }
