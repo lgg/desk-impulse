@@ -439,7 +439,9 @@ fn start_hotkeys(
             let _clipboard_owner = match win::ClipboardOwner::create() {
                 Ok(owner) => Some(owner),
                 Err(_) => {
-                    let _ = events.send(Event::Status("Clipboard owner unavailable; snippet copying is disabled".into()));
+                    let _ = events.send(Event::Status(
+                        "Clipboard owner unavailable; snippet copying is disabled".into(),
+                    ));
                     None
                 }
             };
@@ -919,8 +921,16 @@ fn action_worker(
                     continue_run_rejected(None, &events, &id, "Queued shortcut expired");
                     continue;
                 }
-                let Some(ctx)=win::resolve_ui_invocation(seed) else{continue_run_rejected(None,&events,&id,"Queued invocation expired during context resolution");continue;};
-                Job::Run(id,ctx,None)
+                let Some(ctx) = win::resolve_ui_invocation(seed) else {
+                    continue_run_rejected(
+                        None,
+                        &events,
+                        &id,
+                        "Queued invocation expired during context resolution",
+                    );
+                    continue;
+                };
+                Job::Run(id, ctx, None)
             }
             other => other,
         };
@@ -1098,8 +1108,8 @@ fn local_server(
                                 let id = body["id"]
                                     .as_str()
                                     .ok_or_else(|| anyhow!("Action ID required"))?;
-                                ensure!(!id.is_empty()&&id.len()<=128,"Invalid action ID");
-                                let id=id.to_owned();
+                                ensure!(!id.is_empty() && id.len() <= 128, "Invalid action ID");
+                                let id = id.to_owned();
                                 let (tx, rx) = mpsc::channel();
                                 jobs.try_send(QueuedAction {
                                     job: Job::Run(id, win::snapshot_external("cli"), Some(tx)),

@@ -417,21 +417,32 @@ fn native_read(r: &mut impl Read) -> Result<Value> {
     r.read_exact(&mut b)?;
     Ok(serde_json::from_slice(&b)?)
 }
-fn bounded_json(value:&Value,limit:usize)->Result<Vec<u8>>{
-    struct Buffer{bytes:Vec<u8>,limit:usize}
-    impl Write for Buffer{
-        fn write(&mut self,bytes:&[u8])->io::Result<usize>{
-            if bytes.len()>self.limit.saturating_sub(self.bytes.len()){return Err(io::Error::other("IPC frame too large"));}
-            self.bytes.extend_from_slice(bytes);Ok(bytes.len())
-        }
-        fn flush(&mut self)->io::Result<()>{Ok(())}
+fn bounded_json(value: &Value, limit: usize) -> Result<Vec<u8>> {
+    struct Buffer {
+        bytes: Vec<u8>,
+        limit: usize,
     }
-    let mut buffer=Buffer{bytes:Vec::new(),limit};
-    serde_json::to_writer(&mut buffer,value)?;
+    impl Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
+                return Err(io::Error::other("IPC frame too large"));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut buffer = Buffer {
+        bytes: Vec::new(),
+        limit,
+    };
+    serde_json::to_writer(&mut buffer, value)?;
     Ok(buffer.bytes)
 }
 fn native_write(w: &mut impl Write, v: &Value) -> Result<()> {
-    let b = bounded_json(v,MAX)?;
+    let b = bounded_json(v, MAX)?;
     w.write_all(&(b.len() as u32).to_le_bytes())?;
     w.write_all(&b)?;
     w.flush()?;
@@ -828,7 +839,7 @@ pub(crate) fn write_socket_frame(
     deadline: Instant,
     control: Option<&Control<'_>>,
 ) -> Result<()> {
-    let mut bytes = bounded_json(value,MAX-1)?;
+    let mut bytes = bounded_json(value, MAX - 1)?;
     bytes.push(b'\n');
     let mut offset = 0;
     while offset < bytes.len() {
@@ -1125,16 +1136,20 @@ mod endpoint_publication_tests {
 }
 
 #[cfg(test)]
-mod serialization_bound_tests{
+mod serialization_bound_tests {
     use super::*;
-    #[test]fn escaped_payloads_obey_actual_serialized_byte_limit(){
-        let value=json!({"text":"\n🦀\""});
-        let expected=serde_json::to_vec(&value).unwrap();
-        assert_eq!(bounded_json(&value,expected.len()).unwrap(),expected);
-        assert!(bounded_json(&value,expected.len()-1).is_err());
+    #[test]
+    fn escaped_payloads_obey_actual_serialized_byte_limit() {
+        let value = json!({"text":"\n🦀\""});
+        let expected = serde_json::to_vec(&value).unwrap();
+        assert_eq!(bounded_json(&value, expected.len()).unwrap(), expected);
+        assert!(bounded_json(&value, expected.len() - 1).is_err());
     }
-    #[test]fn oversized_native_payload_writes_no_partial_header_or_body(){
-        let value=json!("x".repeat(MAX));let mut output=Vec::new();
-        assert!(native_write(&mut output,&value).is_err());assert!(output.is_empty());
+    #[test]
+    fn oversized_native_payload_writes_no_partial_header_or_body() {
+        let value = json!("x".repeat(MAX));
+        let mut output = Vec::new();
+        assert!(native_write(&mut output, &value).is_err());
+        assert!(output.is_empty());
     }
 }
