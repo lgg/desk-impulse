@@ -761,8 +761,11 @@ fn show_checked(
     );
     Ok(())
 }
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum FocusEffect{Activated,Minimized}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusEffect {
+    Activated,
+    Minimized,
+}
 pub fn focus(
     id: &WindowId,
     toggle: bool,

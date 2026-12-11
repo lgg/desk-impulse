@@ -327,8 +327,12 @@ impl DiagnosticCode {
             Self::LayoutFailed => "Layout operation failed or was incomplete",
             Self::WorkflowFailed => "Workflow did not complete successfully",
             Self::WorkflowSkipped => "Workflow skipped; no step conditions matched",
-            Self::WindowPlacementUnverified=>"Window selected or launched; placement could not be verified",
-            Self::LaunchFocusUnverified=>"Application launched; foreground activation could not be verified",
+            Self::WindowPlacementUnverified => {
+                "Window selected or launched; placement could not be verified"
+            }
+            Self::LaunchFocusUnverified => {
+                "Application launched; foreground activation could not be verified"
+            }
         }
     }
 }
