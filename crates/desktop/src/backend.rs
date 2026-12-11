@@ -207,7 +207,7 @@ impl Windows {
         }
         let mut undo = Vec::new();
         let mut verified = Vec::new();
-        let (mut ok, mut fail,mut placed) = (0, 0,0);
+        let (mut ok, mut fail, mut placed) = (0, 0, 0);
         for (w, r) in &moves {
             if let Err(status) = c.check() {
                 if !undo.is_empty() {
@@ -220,7 +220,7 @@ impl Windows {
                 .with_output(Output::Windows(verified));
             }
             if win::place(&w.id, *r, c).is_ok() {
-                placed+=1;
+                placed += 1;
                 undo.push(w.clone());
                 if preserve && win::restore_state(w, c).is_err() {
                     fail += 1;
@@ -235,7 +235,9 @@ impl Windows {
                 fail += 1;
             }
         }
-        if !undo.is_empty(){self.undo=undo;}
+        if !undo.is_empty() {
+            self.undo = undo;
+        }
         Outcome::new(
             if fail == 0 {
                 Status::Success

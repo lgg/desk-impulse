@@ -164,7 +164,7 @@ extern "system" {
     pub fn CloseHandle(handle: Handle) -> Bool;
     pub fn GetCurrentProcessId() -> u32;
     pub fn GetCurrentThreadId() -> u32;
-    pub fn GetTickCount64()->u64;
+    pub fn GetTickCount64() -> u64;
     pub fn CreateMutexW(attributes: *const c_void, initial: Bool, name: *const u16) -> Handle;
     pub fn GetLastError() -> u32;
     fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> Bool;
@@ -417,10 +417,17 @@ pub fn identity(hwnd: Hwnd) -> Option<WindowId> {
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, &mut pid);
         let started = process_started(pid)?;
-        let generation=generation(hwnd);
-        let mut current_pid=0;
-        if GetWindowThreadProcessId(hwnd,&mut current_pid)==0||current_pid!=pid{return None;}
-        Some(WindowId{handle:hwnd as u64,pid,started,generation})
+        let generation = generation(hwnd);
+        let mut current_pid = 0;
+        if GetWindowThreadProcessId(hwnd, &mut current_pid) == 0 || current_pid != pid {
+            return None;
+        }
+        Some(WindowId {
+            handle: hwnd as u64,
+            pid,
+            started,
+            generation,
+        })
     }
 }
 pub fn valid(id: &WindowId) -> bool {
@@ -541,8 +548,10 @@ fn normal_bounds(hwnd: Hwnd, display: &Display) -> Option<Rect> {
             return bounds(hwnd);
         }
         let mut r: Rect = p.normal.into();
-        r.x=i32::try_from(i64::from(r.x)+i64::from(display.work.x)-i64::from(display.area.x)).ok()?;
-        r.y=i32::try_from(i64::from(r.y)+i64::from(display.work.y)-i64::from(display.area.y)).ok()?;
+        r.x = i32::try_from(i64::from(r.x) + i64::from(display.work.x) - i64::from(display.area.x))
+            .ok()?;
+        r.y = i32::try_from(i64::from(r.y) + i64::from(display.work.y) - i64::from(display.area.y))
+            .ok()?;
         r.valid().then_some(r)
     }
 }
@@ -738,8 +747,23 @@ pub fn is_foreground(id: &WindowId) -> bool {
 fn native_check(c: &desk_impulse_core::engine::Control<'_>) -> Result<()> {
     c.check().map_err(|status| anyhow!("{status:?}"))
 }
-fn check_live(id:&WindowId,c:&desk_impulse_core::engine::Control<'_>)->Result<()> {native_check(c)?;ensure!(valid(id),"Window is missing or changed");Ok(())}
-fn show_checked(id:&WindowId,command:i32,c:&desk_impulse_core::engine::Control<'_>)->Result<()> {check_live(id,c)?;ensure!(unsafe{ShowWindowAsync(id.handle as Hwnd,command)}!=0,"Windows rejected state change");Ok(())}
+fn check_live(id: &WindowId, c: &desk_impulse_core::engine::Control<'_>) -> Result<()> {
+    native_check(c)?;
+    ensure!(valid(id), "Window is missing or changed");
+    Ok(())
+}
+fn show_checked(
+    id: &WindowId,
+    command: i32,
+    c: &desk_impulse_core::engine::Control<'_>,
+) -> Result<()> {
+    check_live(id, c)?;
+    ensure!(
+        unsafe { ShowWindowAsync(id.handle as Hwnd, command) } != 0,
+        "Windows rejected state change"
+    );
+    Ok(())
+}
 pub fn focus(
     id: &WindowId,
     toggle: bool,
@@ -750,11 +774,11 @@ pub fn focus(
     let h = id.handle as Hwnd;
     unsafe {
         if toggle && GetForegroundWindow() == h {
-            show_checked(id,6,c)?;
+            show_checked(id, 6, c)?;
             for _ in 0..15 {
                 native_check(c)?;
                 if IsIconic(h) != 0 {
-                    check_live(id,c)?;
+                    check_live(id, c)?;
                     return Ok(());
                 }
                 std::thread::sleep(Duration::from_millis(15));
@@ -762,7 +786,7 @@ pub fn focus(
             bail!("Window did not minimize")
         }
         if IsIconic(h) != 0 {
-            show_checked(id,9,c)?;
+            show_checked(id, 9, c)?;
             for _ in 0..15 {
                 native_check(c)?;
                 if IsIconic(h) == 0 {
@@ -774,8 +798,13 @@ pub fn focus(
         }
         native_check(c)?;
         ensure!(valid(id), "Window changed during focus");
-        if GetForegroundWindow()==h{return Ok(());}
-        ensure!(SetForegroundWindow(h)!=0,"Windows refused foreground activation");
+        if GetForegroundWindow() == h {
+            return Ok(());
+        }
+        ensure!(
+            SetForegroundWindow(h) != 0,
+            "Windows refused foreground activation"
+        );
         for _ in 0..15 {
             native_check(c)?;
             if GetForegroundWindow() == h && valid(id) {
@@ -795,7 +824,7 @@ pub fn place(id: &WindowId, r: Rect, c: &desk_impulse_core::engine::Control<'_>)
     let h = id.handle as Hwnd;
     unsafe {
         if IsIconic(h) != 0 || IsZoomed(h) != 0 {
-            show_checked(id,9,c)?;
+            show_checked(id, 9, c)?;
             for _ in 0..15 {
                 native_check(c)?;
                 if IsIconic(h) == 0 && IsZoomed(h) == 0 {
@@ -808,21 +837,21 @@ pub fn place(id: &WindowId, r: Rect, c: &desk_impulse_core::engine::Control<'_>)
                 "Window did not restore"
             );
         }
-        check_live(id,c)?;
+        check_live(id, c)?;
         let mut outer = R::default();
         if GetWindowRect(h, &mut outer) == 0 {
             return Err(last());
         }
         let visible = bounds(h).unwrap_or_else(|| outer.into());
-        let left=i64::from(visible.x)-i64::from(outer.left);
-        let top=i64::from(visible.y)-i64::from(outer.top);
-        let right=i64::from(outer.right)-i64::from(visible.x)-i64::from(visible.w);
-        let bottom=i64::from(outer.bottom)-i64::from(visible.y)-i64::from(visible.h);
-        let x=i32::try_from(i64::from(r.x)-left)?;
-        let y=i32::try_from(i64::from(r.y)-top)?;
-        let width=i32::try_from(i64::from(r.w)+left+right)?;
-        let height=i32::try_from(i64::from(r.h)+top+bottom)?;
-        ensure!(width>0&&height>0,"Invalid outer window geometry");
+        let left = i64::from(visible.x) - i64::from(outer.left);
+        let top = i64::from(visible.y) - i64::from(outer.top);
+        let right = i64::from(outer.right) - i64::from(visible.x) - i64::from(visible.w);
+        let bottom = i64::from(outer.bottom) - i64::from(visible.y) - i64::from(visible.h);
+        let x = i32::try_from(i64::from(r.x) - left)?;
+        let y = i32::try_from(i64::from(r.y) - top)?;
+        let width = i32::try_from(i64::from(r.w) + left + right)?;
+        let height = i32::try_from(i64::from(r.h) + top + bottom)?;
+        ensure!(width > 0 && height > 0, "Invalid outer window geometry");
         let resize = GetWindowLongPtrW(h, -16) & 0x40000 != 0;
         if !resize && (visible.w > r.w || visible.h > r.h) {
             bail!("Non-resizable window cannot fit target")
@@ -841,7 +870,7 @@ pub fn place(id: &WindowId, r: Rect, c: &desk_impulse_core::engine::Control<'_>)
             m.min_track.x = GetSystemMetricsForDpi(34, dpi);
             m.min_track.y = GetSystemMetricsForDpi(35, dpi);
             let mut result = 0usize;
-            check_live(id,c)?;
+            check_live(id, c)?;
             // SAFETY: WM_GETMINMAXINFO is a system-marshalled synchronous message; m and result remain live until the call returns.
             let queried = SendMessageTimeoutW(
                 h,
@@ -861,24 +890,16 @@ pub fn place(id: &WindowId, r: Rect, c: &desk_impulse_core::engine::Control<'_>)
         native_check(c)?;
         ensure!(valid(id), "Window changed during placement");
         let flags = 0x4 | 0x10 | 0x200 | 0x4000 | if resize { 0 } else { 1 };
-        if SetWindowPos(
-            h,
-            0,
-            x,
-            y,
-            width,
-            height,
-            flags,
-        ) == 0
-        {
+        if SetWindowPos(h, 0, x, y, width, height, flags) == 0 {
             return Err(last());
         }
         for _ in 0..30 {
             native_check(c)?;
             ensure!(valid(id), "Window changed during placement");
             if let Some(actual) = bounds(h) {
-                if actual.x.abs_diff(r.x)<=4 && actual.y.abs_diff(r.y)<=4
-                    && (!resize || (actual.w.abs_diff(r.w)<=4 && actual.h.abs_diff(r.h)<=4))
+                if actual.x.abs_diff(r.x) <= 4
+                    && actual.y.abs_diff(r.y) <= 4
+                    && (!resize || (actual.w.abs_diff(r.w) <= 4 && actual.h.abs_diff(r.h) <= 4))
                 {
                     return Ok(());
                 }
@@ -888,13 +909,40 @@ pub fn place(id: &WindowId, r: Rect, c: &desk_impulse_core::engine::Control<'_>)
         bail!("Window rejected requested bounds or did not respond")
     }
 }
-pub fn restore_state(w:&Window,c:&desk_impulse_core::engine::Control<'_>)->Result<()>{
-    check_live(&w.id,c)?;
-    let h=w.id.handle as Hwnd;
-    let matches=||unsafe{if w.minimized{IsIconic(h)!=0}else if w.maximized{IsIconic(h)==0&&IsZoomed(h)!=0}else{IsIconic(h)==0&&IsZoomed(h)==0}};
-    if matches(){return Ok(());}
-    show_checked(&w.id,if w.minimized{7}else if w.maximized{3}else{9},c)?;
-    for _ in 0..15{native_check(c)?;if matches(){check_live(&w.id,c)?;return Ok(());}std::thread::sleep(Duration::from_millis(15));}
+pub fn restore_state(w: &Window, c: &desk_impulse_core::engine::Control<'_>) -> Result<()> {
+    check_live(&w.id, c)?;
+    let h = w.id.handle as Hwnd;
+    let matches = || unsafe {
+        if w.minimized {
+            IsIconic(h) != 0
+        } else if w.maximized {
+            IsIconic(h) == 0 && IsZoomed(h) != 0
+        } else {
+            IsIconic(h) == 0 && IsZoomed(h) == 0
+        }
+    };
+    if matches() {
+        return Ok(());
+    }
+    show_checked(
+        &w.id,
+        if w.minimized {
+            7
+        } else if w.maximized {
+            3
+        } else {
+            9
+        },
+        c,
+    )?;
+    for _ in 0..15 {
+        native_check(c)?;
+        if matches() {
+            check_live(&w.id, c)?;
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
     bail!("Window state was not restored")
 }
 pub fn clipboard(text: &str, control: &desk_impulse_core::engine::Control<'_>) -> Result<()> {
@@ -1338,7 +1386,7 @@ extern "system" {
         offset: u32,
     ) -> Handle;
     fn SelectObject(dc: Handle, object: Handle) -> Handle;
-    fn GdiFlush()->Bool;
+    fn GdiFlush() -> Bool;
 }
 #[link(name = "user32")]
 extern "system" {
@@ -1403,7 +1451,7 @@ pub fn window_icon(executable: &str) -> Option<Vec<u8>> {
                 return None;
             }
             std::ptr::write_bytes(bits.cast::<u8>(), 0, 24 * 24 * 4);
-            let result = if DrawIconEx(dc,0,0,icon,24,24,0,0,3)!=0&&GdiFlush()!=0{
+            let result = if DrawIconEx(dc, 0, 0, icon, 24, 24, 0, 0, 3) != 0 && GdiFlush() != 0 {
                 // SAFETY: GdiFlush completed drawing; the live 24x24 32-bit DIB owns the pixel buffer until deletion.
                 let mut rgba = std::slice::from_raw_parts(bits.cast::<u8>(), 24 * 24 * 4).to_vec();
                 let has_alpha = rgba.chunks_exact(4).any(|p| p[3] != 0);

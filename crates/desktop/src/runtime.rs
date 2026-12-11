@@ -202,14 +202,24 @@ impl HotService {
     fn set(&self, triggers: Vec<TriggerSpec>) -> Result<()> {
         let (tx, rx) = mpsc::channel();
         let deadline = Instant::now() + Duration::from_secs(3);
-        if self.tx.try_send(HotCommand::Set(triggers,tx,deadline)).is_err(){self.blocked.store(true,Ordering::Release);bail!("Hotkey service is busy or unavailable; shortcuts blocked");}
+        if self
+            .tx
+            .try_send(HotCommand::Set(triggers, tx, deadline))
+            .is_err()
+        {
+            self.blocked.store(true, Ordering::Release);
+            bail!("Hotkey service is busy or unavailable; shortcuts blocked");
+        }
         if unsafe { win::PostThreadMessageW(self.thread, UPDATE, 0, 0) } == 0 {
             self.blocked.store(true, Ordering::Release);
             bail!("Hotkey service is unavailable; shortcuts blocked");
         }
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(result) => {
-                if Instant::now()>=deadline {self.blocked.store(true,Ordering::Release);bail!("Hotkey registration deadline expired; shortcuts blocked");}
+                if Instant::now() >= deadline {
+                    self.blocked.store(true, Ordering::Release);
+                    bail!("Hotkey registration deadline expired; shortcuts blocked");
+                }
                 if result.is_ok() {
                     self.blocked.store(false, Ordering::Release);
                 }
@@ -224,28 +234,39 @@ impl HotService {
 }
 impl Drop for HotService {
     fn drop(&mut self) {
-        self.blocked.store(true,Ordering::Release);
-        unsafe {win::PostThreadMessageW(self.thread,0x12,0,0);}
+        self.blocked.store(true, Ordering::Release);
+        unsafe {
+            win::PostThreadMessageW(self.thread, 0x12, 0, 0);
+        }
     }
 }
-#[derive(Clone,Debug,PartialEq,Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Registration {
-    id:i32,
-    action:String,
+    id: i32,
+    action: String,
 }
 trait HotkeyApi {
-    fn register(&mut self,hotkey:&Hotkey,id:i32)->bool;
-    fn unregister(&mut self,id:i32)->bool;
+    fn register(&mut self, hotkey: &Hotkey, id: i32) -> bool;
+    fn unregister(&mut self, id: i32) -> bool;
 }
 struct NativeHotkeys;
 impl HotkeyApi for NativeHotkeys {
-    fn register(&mut self,h:&Hotkey,id:i32)->bool{unsafe{win::RegisterHotKey(0,id,h.modifiers|0x4000,h.key)!=0}}
-    fn unregister(&mut self,id:i32)->bool{unsafe{win::UnregisterHotKey(0,id)!=0}}
+    fn register(&mut self, h: &Hotkey, id: i32) -> bool {
+        unsafe { win::RegisterHotKey(0, id, h.modifiers | 0x4000, h.key) != 0 }
+    }
+    fn unregister(&mut self, id: i32) -> bool {
+        unsafe { win::UnregisterHotKey(0, id) != 0 }
+    }
 }
 #[derive(Debug)]
-enum HotkeyFailure {Conflict(Hotkey),Removal,Rollback,StartupRollback}
-impl std::fmt::Display for HotkeyFailure{
-    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+enum HotkeyFailure {
+    Conflict(Hotkey),
+    Removal,
+    Rollback,
+    StartupRollback,
+}
+impl std::fmt::Display for HotkeyFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self{
             Self::Conflict(h)=>write!(f,"Shortcut {} is reserved or already in use; previous bindings retained",h.label()),
             Self::Removal=>write!(f,"Windows refused shortcut removal; previous bindings retained"),
@@ -254,58 +275,114 @@ impl std::fmt::Display for HotkeyFailure{
         }
     }
 }
-impl std::error::Error for HotkeyFailure{}
-fn rollback_hotkeys(active:&mut HashMap<Hotkey,Registration>,before:&HashMap<Hotkey,Registration>,api:&mut impl HotkeyApi)->bool{
-    let extras:Vec<_>=active.keys().filter(|h|!before.contains_key(*h)).cloned().collect();
-    let mut restored=true;
-    for h in extras{
-        if api.unregister(active[&h].id){active.remove(&h);}else{restored=false;}
-    }
-    for (h,r) in before{
-        if let std::collections::hash_map::Entry::Vacant(slot)=active.entry(h.clone()){
-            if api.register(h,r.id){slot.insert(r.clone());}else{restored=false;}
+impl std::error::Error for HotkeyFailure {}
+fn rollback_hotkeys(
+    active: &mut HashMap<Hotkey, Registration>,
+    before: &HashMap<Hotkey, Registration>,
+    api: &mut impl HotkeyApi,
+) -> bool {
+    let extras: Vec<_> = active
+        .keys()
+        .filter(|h| !before.contains_key(*h))
+        .cloned()
+        .collect();
+    let mut restored = true;
+    for h in extras {
+        if api.unregister(active[&h].id) {
+            active.remove(&h);
+        } else {
+            restored = false;
         }
     }
-    if restored{*active=before.clone();}
+    for (h, r) in before {
+        if let std::collections::hash_map::Entry::Vacant(slot) = active.entry(h.clone()) {
+            if api.register(h, r.id) {
+                slot.insert(r.clone());
+            } else {
+                restored = false;
+            }
+        }
+    }
+    if restored {
+        *active = before.clone();
+    }
     restored
 }
 fn replace_hotkeys(
-    old:&mut HashMap<Hotkey,Registration>,
-    triggers:Vec<TriggerSpec>,
-    next:&mut i32,
-    blocked:&AtomicBool,
-    api:&mut impl HotkeyApi,
-)->Result<()>{
-    let wanted:HashMap<_,_>=triggers.into_iter().filter(|t|t.enabled).filter_map(|t|match t.kind{TriggerKind::Hotkey(h)=>Some((h,t.action)),_=>None}).collect();
-    ensure!(old.len()+wanted.len()<=0xbfff,"Hotkey registration capacity exceeded");
-    let before=old.clone();
-    let result=(||->Result<()>{
-        for (h,action) in &wanted{
-            if old.contains_key(h){continue;}
-            while old.values().any(|r|r.id==*next){*next=if *next>=0xbfff{1}else{*next+1};}
-            let id=*next;
-            *next=if *next>=0xbfff{1}else{*next+1};
-            if !api.register(h,id){return Err(HotkeyFailure::Conflict(h.clone()).into());}
-            old.insert(h.clone(),Registration{id,action:action.clone()});
+    old: &mut HashMap<Hotkey, Registration>,
+    triggers: Vec<TriggerSpec>,
+    next: &mut i32,
+    blocked: &AtomicBool,
+    api: &mut impl HotkeyApi,
+) -> Result<()> {
+    let wanted: HashMap<_, _> = triggers
+        .into_iter()
+        .filter(|t| t.enabled)
+        .filter_map(|t| match t.kind {
+            TriggerKind::Hotkey(h) => Some((h, t.action)),
+            _ => None,
+        })
+        .collect();
+    ensure!(
+        old.len() + wanted.len() <= 0xbfff,
+        "Hotkey registration capacity exceeded"
+    );
+    let before = old.clone();
+    let result = (|| -> Result<()> {
+        for (h, action) in &wanted {
+            if old.contains_key(h) {
+                continue;
+            }
+            while old.values().any(|r| r.id == *next) {
+                *next = if *next >= 0xbfff { 1 } else { *next + 1 };
+            }
+            let id = *next;
+            *next = if *next >= 0xbfff { 1 } else { *next + 1 };
+            if !api.register(h, id) {
+                return Err(HotkeyFailure::Conflict(h.clone()).into());
+            }
+            old.insert(
+                h.clone(),
+                Registration {
+                    id,
+                    action: action.clone(),
+                },
+            );
         }
-        let removed:Vec<_>=old.keys().filter(|h|!wanted.contains_key(*h)).cloned().collect();
-        for h in removed{
-            if !api.unregister(old[&h].id){return Err(HotkeyFailure::Removal.into());}
+        let removed: Vec<_> = old
+            .keys()
+            .filter(|h| !wanted.contains_key(*h))
+            .cloned()
+            .collect();
+        for h in removed {
+            if !api.unregister(old[&h].id) {
+                return Err(HotkeyFailure::Removal.into());
+            }
             old.remove(&h);
         }
-        for (h,r) in old.iter_mut(){r.action=wanted[h].clone();}
+        for (h, r) in old.iter_mut() {
+            r.action = wanted[h].clone();
+        }
         Ok(())
     })();
-    if let Err(e)=result{
-        if !rollback_hotkeys(old,&before,api){blocked.store(true,Ordering::Release);return Err(HotkeyFailure::Rollback.into());}
+    if let Err(e) = result {
+        if !rollback_hotkeys(old, &before, api) {
+            blocked.store(true, Ordering::Release);
+            return Err(HotkeyFailure::Rollback.into());
+        }
         return Err(e);
     }
     Ok(())
 }
-fn safe_control_error(error:&anyhow::Error,fallback:&str)->String{
-    error.downcast_ref::<HotkeyFailure>().map_or_else(||fallback.to_owned(),ToString::to_string)
+fn safe_control_error(error: &anyhow::Error, fallback: &str) -> String {
+    error
+        .downcast_ref::<HotkeyFailure>()
+        .map_or_else(|| fallback.to_owned(), ToString::to_string)
 }
-fn message_is_newer(message:u32,cutoff:u64,now:u64)->bool{let age=u64::from((now as u32).wrapping_sub(message));age<=5000&&now.checked_sub(age).is_some_and(|posted|posted>cutoff)}
+fn message_is_newer(message: u32, cutoff: u64, now: u64) -> bool {
+    let age = u64::from((now as u32).wrapping_sub(message));
+    age <= 5000 && now.checked_sub(age).is_some_and(|posted| posted > cutoff)
+}
 fn start_hotkeys(
     jobs: SyncSender<QueuedAction>,
     events: EventBus,
@@ -337,11 +414,16 @@ fn start_hotkeys(
                 }
             };
             win::seed_foreground();
-            if ready_tx.send(Ok(unsafe {win::GetCurrentThreadId()})).is_err(){return;}
+            if ready_tx
+                .send(Ok(unsafe { win::GetCurrentThreadId() }))
+                .is_err()
+            {
+                return;
+            }
             let mut active = HashMap::<Hotkey, Registration>::new();
             let mut next = 1;
-            let mut api=NativeHotkeys;
-            let mut registered_after=unsafe{win::GetTickCount64()};
+            let mut api = NativeHotkeys;
+            let mut registered_after = unsafe { win::GetTickCount64() };
             loop {
                 let received = unsafe { win::GetMessageW(&mut msg, 0, 0, 0) };
                 if received <= 0 {
@@ -356,22 +438,29 @@ fn start_hotkeys(
                 }
                 match msg.message {
                     UPDATE => {
-                        while let Ok(HotCommand::Set(triggers,reply,deadline))=rx.try_recv(){
-                                    if Instant::now() >= deadline {
-                                        let _ = reply.send(Err(anyhow!(
-                                            "Expired hotkey registration request"
-                                        )));
-                                        continue;
-                                    }
-                                    let result=replace_hotkeys(&mut active,triggers,&mut next,&thread_blocked,&mut api);
-                                    registered_after=unsafe{win::GetTickCount64()};
-                                    let _=reply.send(result);
+                        while let Ok(HotCommand::Set(triggers, reply, deadline)) = rx.try_recv() {
+                            if Instant::now() >= deadline {
+                                let _ =
+                                    reply.send(Err(anyhow!("Expired hotkey registration request")));
+                                continue;
+                            }
+                            let result = replace_hotkeys(
+                                &mut active,
+                                triggers,
+                                &mut next,
+                                &thread_blocked,
+                                &mut api,
+                            );
+                            registered_after = unsafe { win::GetTickCount64() };
+                            let _ = reply.send(result);
                         }
                     }
                     HOTKEY => {
                         if let Some(r) = active.values().find(|r| {
                             r.id == msg.wparam as i32
-                                && message_is_newer(msg.time,registered_after,unsafe{win::GetTickCount64()})
+                                && message_is_newer(msg.time, registered_after, unsafe {
+                                    win::GetTickCount64()
+                                })
                                 && !thread_blocked.load(Ordering::Acquire)
                                 && !win::RECORDING.load(Ordering::Acquire)
                         }) {
@@ -460,7 +549,10 @@ fn apply(
     }
     if candidate.autostart != previous.autostart {
         if let Err(e) = startup(candidate.autostart) {
-            if rebind && hot.set(previous.triggers.clone()).is_err(){hot.blocked.store(true,Ordering::Release);return Err(HotkeyFailure::Rollback.into());}
+            if rebind && hot.set(previous.triggers.clone()).is_err() {
+                hot.blocked.store(true, Ordering::Release);
+                return Err(HotkeyFailure::Rollback.into());
+            }
             return Err(e);
         }
     }
@@ -475,8 +567,13 @@ fn apply(
         } else {
             Ok(())
         };
-        if hot_result.is_err(){hot.blocked.store(true,Ordering::Release);return Err(HotkeyFailure::Rollback.into());}
-        if startup_result.is_err(){return Err(HotkeyFailure::StartupRollback.into());}
+        if hot_result.is_err() {
+            hot.blocked.store(true, Ordering::Release);
+            return Err(HotkeyFailure::Rollback.into());
+        }
+        if startup_result.is_err() {
+            return Err(HotkeyFailure::StartupRollback.into());
+        }
         return Err(e);
     }
     let old = {
@@ -503,7 +600,19 @@ fn worker(
             break;
         }
         let settings_job = matches!(&job, Job::Apply(_) | Job::Import(_));
-        let failure=match &job{Job::Apply(_)=>"Settings could not be saved or applied; check values, disk and permissions",Job::Import(_)=>"Settings import failed; check file format and permissions",Job::Export(_)=>"Settings export failed; check disk and permissions",Job::Pause(_)=>"Shortcut state could not be changed; check conflicts or restart",Job::Register(_)=>"Native host registration failed; check extension ID and permissions",Job::Unregister=>"Native host removal failed; check permissions",_=>"Control operation failed"};
+        let failure = match &job {
+            Job::Apply(_) => {
+                "Settings could not be saved or applied; check values, disk and permissions"
+            }
+            Job::Import(_) => "Settings import failed; check file format and permissions",
+            Job::Export(_) => "Settings export failed; check disk and permissions",
+            Job::Pause(_) => "Shortcut state could not be changed; check conflicts or restart",
+            Job::Register(_) => {
+                "Native host registration failed; check extension ID and permissions"
+            }
+            Job::Unregister => "Native host removal failed; check permissions",
+            _ => "Control operation failed",
+        };
         let paused = paused_state.load(Ordering::Acquire);
         let _change = if settings_job || matches!(&job, Job::Pause(_)) {
             Some(SettingsChange::begin(&revision))
@@ -565,9 +674,9 @@ fn worker(
         })();
         if let Err(e) = result {
             let _ = events.send(if settings_job {
-                Event::ApplyFailed(safe_control_error(&e,failure))
+                Event::ApplyFailed(safe_control_error(&e, failure))
             } else {
-                Event::Status(safe_control_error(&e,failure))
+                Event::Status(safe_control_error(&e, failure))
             });
         }
     }
@@ -592,14 +701,25 @@ fn inventory_worker(
             break;
         }
         let bit = inventory_bit(&job);
-        let failure=match &job{Job::Scan=>"Window inventory failed",Job::Identify=>"Display identification failed",Job::Tabs=>"Browser inventory unavailable or incomplete; check the extension and profiles",_=>"Inventory request failed"};
+        let failure = match &job {
+            Job::Scan => "Window inventory failed",
+            Job::Identify => "Display identification failed",
+            Job::Tabs => {
+                "Browser inventory unavailable or incomplete; check the extension and profiles"
+            }
+            _ => "Inventory request failed",
+        };
         let result: Result<()> = (|| {
             match job {
                 Job::Scan => {
                     let windows = win::windows();
                     let executables: std::collections::BTreeSet<_> = windows
-                        .iter().map(|w|w.executable.as_str()).filter(|s|!s.is_empty()).collect();
-                    let executables:std::collections::BTreeSet<_>=executables.into_iter().take(256).collect();
+                        .iter()
+                        .map(|w| w.executable.as_str())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let executables: std::collections::BTreeSet<_> =
+                        executables.into_iter().take(256).collect();
                     icon_cache.retain(|exe, _| executables.contains(exe.as_str()));
                     for exe in executables {
                         if shutdown.load(Ordering::Acquire) {
@@ -731,7 +851,7 @@ fn action_worker(
                     if let Some(tx) = response {
                         let _ = tx.send(out.clone());
                     }
-                    let _ = events.send(Event::Outcome(id,out));
+                    let _ = events.send(Event::Outcome(id, out));
                 }
                 _ => bail!("Settings job routed to invocation queue"),
             }
@@ -967,7 +1087,10 @@ pub fn main() -> Result<()> {
     let paused = match hot.set(initial.triggers.clone()) {
         Ok(()) => false,
         Err(e) => {
-            let _ = event_tx.send(Event::Status(safe_control_error(&e,"Initial shortcut registration failed; shortcuts paused")));
+            let _ = event_tx.send(Event::Status(safe_control_error(
+                &e,
+                "Initial shortcut registration failed; shortcuts paused",
+            )));
             true
         }
     };
@@ -1249,37 +1372,160 @@ mod concurrent_stress_tests {
 }
 
 #[cfg(test)]
-mod hotkey_transaction_tests{
+mod hotkey_transaction_tests {
     use super::*;
     #[derive(Default)]
-    struct MockApi{registered:HashMap<i32,Hotkey>,fail_register:Option<Hotkey>,fail_remove:Option<i32>,fail_all_removes:bool}
-    impl HotkeyApi for MockApi{
-        fn register(&mut self,h:&Hotkey,id:i32)->bool{if self.fail_register.as_ref()==Some(h)||self.registered.contains_key(&id)||self.registered.values().any(|v|v==h){return false;}self.registered.insert(id,h.clone());true}
-        fn unregister(&mut self,id:i32)->bool{if self.fail_all_removes||self.fail_remove==Some(id){return false;}self.registered.remove(&id).is_some()}
+    struct MockApi {
+        registered: HashMap<i32, Hotkey>,
+        fail_register: Option<Hotkey>,
+        fail_remove: Option<i32>,
+        fail_all_removes: bool,
     }
-    fn trigger(key:u32)->TriggerSpec{TriggerSpec{id:key.to_string(),enabled:true,kind:TriggerKind::Hotkey(Hotkey{modifiers:2,key}),action:key.to_string()}}
-    #[test]fn os_hotkey_message_cutoff_handles_tick_wrap(){assert!(!message_is_newer(100,100,102));assert!(!message_is_newer(99,100,102));assert!(message_is_newer(101,100,102));let wrap=u64::from(u32::MAX)+1;assert!(message_is_newer(2,wrap-2,wrap+3));assert!(!message_is_newer(u32::MAX-1,wrap+2,wrap+3));assert!(message_is_newer(2,100,wrap+3));assert!(!message_is_newer(1,0,10000));}
-    #[test]fn registration_conflict_leaves_previous_bindings_unchanged(){
-        let mut api=MockApi::default();let mut active=HashMap::new();let blocked=AtomicBool::new(false);let mut next=1;
-        replace_hotkeys(&mut active,vec![trigger(65)],&mut next,&blocked,&mut api).unwrap();let original=active.clone();
-        api.fail_register=Some(Hotkey{modifiers:2,key:66});assert!(replace_hotkeys(&mut active,vec![trigger(66)],&mut next,&blocked,&mut api).is_err());assert_eq!(active,original);assert_eq!(api.registered.len(),1);assert!(!blocked.load(Ordering::Acquire));
+    impl HotkeyApi for MockApi {
+        fn register(&mut self, h: &Hotkey, id: i32) -> bool {
+            if self.fail_register.as_ref() == Some(h)
+                || self.registered.contains_key(&id)
+                || self.registered.values().any(|v| v == h)
+            {
+                return false;
+            }
+            self.registered.insert(id, h.clone());
+            true
+        }
+        fn unregister(&mut self, id: i32) -> bool {
+            if self.fail_all_removes || self.fail_remove == Some(id) {
+                return false;
+            }
+            self.registered.remove(&id).is_some()
+        }
     }
-    #[test]fn failed_removal_restores_previous_registration_and_reports_failure(){
-        let mut api=MockApi::default();let mut active=HashMap::new();let blocked=AtomicBool::new(false);let mut next=1;
-        replace_hotkeys(&mut active,vec![trigger(65)],&mut next,&blocked,&mut api).unwrap();
-        let original=active.clone();let id=active.values().next().unwrap().id;api.fail_remove=Some(id);
-        assert!(replace_hotkeys(&mut active,vec![trigger(66)],&mut next,&blocked,&mut api).is_err());
-        assert_eq!(active,original);assert_eq!(api.registered.len(),1);assert!(!blocked.load(Ordering::Acquire));
+    fn trigger(key: u32) -> TriggerSpec {
+        TriggerSpec {
+            id: key.to_string(),
+            enabled: true,
+            kind: TriggerKind::Hotkey(Hotkey { modifiers: 2, key }),
+            action: key.to_string(),
+        }
     }
-    #[test]fn failed_rollback_blocks_dispatch_and_preserves_actual_registration_tracking(){
-        let mut api=MockApi::default();let mut active=HashMap::new();let blocked=AtomicBool::new(false);let mut next=1;
-        replace_hotkeys(&mut active,vec![trigger(65)],&mut next,&blocked,&mut api).unwrap();api.fail_all_removes=true;
-        let error=replace_hotkeys(&mut active,vec![trigger(66)],&mut next,&blocked,&mut api).unwrap_err();
-        assert!(matches!(error.downcast_ref::<HotkeyFailure>(),Some(HotkeyFailure::Rollback)));assert!(blocked.load(Ordering::Acquire));assert_eq!(active.len(),2);assert_eq!(api.registered.len(),2);
-        api.fail_all_removes=false;replace_hotkeys(&mut active,vec![trigger(65)],&mut next,&blocked,&mut api).unwrap();assert_eq!(active.len(),1);assert_eq!(api.registered.len(),1);
+    #[test]
+    fn os_hotkey_message_cutoff_handles_tick_wrap() {
+        assert!(!message_is_newer(100, 100, 102));
+        assert!(!message_is_newer(99, 100, 102));
+        assert!(message_is_newer(101, 100, 102));
+        let wrap = u64::from(u32::MAX) + 1;
+        assert!(message_is_newer(2, wrap - 2, wrap + 3));
+        assert!(!message_is_newer(u32::MAX - 1, wrap + 2, wrap + 3));
+        assert!(message_is_newer(2, 100, wrap + 3));
+        assert!(!message_is_newer(1, 0, 10000));
     }
-    #[test]fn public_control_error_never_returns_raw_path_or_url(){
-        let error=anyhow!("C:\\private\\secret.json https://private.test/token");
-        assert_eq!(safe_control_error(&error,"Settings failed"),"Settings failed");
+    #[test]
+    fn registration_conflict_leaves_previous_bindings_unchanged() {
+        let mut api = MockApi::default();
+        let mut active = HashMap::new();
+        let blocked = AtomicBool::new(false);
+        let mut next = 1;
+        replace_hotkeys(
+            &mut active,
+            vec![trigger(65)],
+            &mut next,
+            &blocked,
+            &mut api,
+        )
+        .unwrap();
+        let original = active.clone();
+        api.fail_register = Some(Hotkey {
+            modifiers: 2,
+            key: 66,
+        });
+        assert!(replace_hotkeys(
+            &mut active,
+            vec![trigger(66)],
+            &mut next,
+            &blocked,
+            &mut api
+        )
+        .is_err());
+        assert_eq!(active, original);
+        assert_eq!(api.registered.len(), 1);
+        assert!(!blocked.load(Ordering::Acquire));
+    }
+    #[test]
+    fn failed_removal_restores_previous_registration_and_reports_failure() {
+        let mut api = MockApi::default();
+        let mut active = HashMap::new();
+        let blocked = AtomicBool::new(false);
+        let mut next = 1;
+        replace_hotkeys(
+            &mut active,
+            vec![trigger(65)],
+            &mut next,
+            &blocked,
+            &mut api,
+        )
+        .unwrap();
+        let original = active.clone();
+        let id = active.values().next().unwrap().id;
+        api.fail_remove = Some(id);
+        assert!(replace_hotkeys(
+            &mut active,
+            vec![trigger(66)],
+            &mut next,
+            &blocked,
+            &mut api
+        )
+        .is_err());
+        assert_eq!(active, original);
+        assert_eq!(api.registered.len(), 1);
+        assert!(!blocked.load(Ordering::Acquire));
+    }
+    #[test]
+    fn failed_rollback_blocks_dispatch_and_preserves_actual_registration_tracking() {
+        let mut api = MockApi::default();
+        let mut active = HashMap::new();
+        let blocked = AtomicBool::new(false);
+        let mut next = 1;
+        replace_hotkeys(
+            &mut active,
+            vec![trigger(65)],
+            &mut next,
+            &blocked,
+            &mut api,
+        )
+        .unwrap();
+        api.fail_all_removes = true;
+        let error = replace_hotkeys(
+            &mut active,
+            vec![trigger(66)],
+            &mut next,
+            &blocked,
+            &mut api,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<HotkeyFailure>(),
+            Some(HotkeyFailure::Rollback)
+        ));
+        assert!(blocked.load(Ordering::Acquire));
+        assert_eq!(active.len(), 2);
+        assert_eq!(api.registered.len(), 2);
+        api.fail_all_removes = false;
+        replace_hotkeys(
+            &mut active,
+            vec![trigger(65)],
+            &mut next,
+            &blocked,
+            &mut api,
+        )
+        .unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(api.registered.len(), 1);
+    }
+    #[test]
+    fn public_control_error_never_returns_raw_path_or_url() {
+        let error = anyhow!("C:\\private\\secret.json https://private.test/token");
+        assert_eq!(
+            safe_control_error(&error, "Settings failed"),
+            "Settings failed"
+        );
     }
 }
