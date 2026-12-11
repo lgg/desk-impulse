@@ -919,8 +919,7 @@ impl Windows {
                 );
                 let count = ws.len();
                 let cells = geometry::cells(d.work, layout, count, *gap, *padding)?;
-                let mut out =
-                    self.apply(displays, ws.into_iter().zip(cells).collect(), false, c);
+                let mut out = self.apply(displays, ws.into_iter().zip(cells).collect(), false, c);
                 if count < selection.count && out.status == Status::Success {
                     out.status = Status::Partial;
                     out.message = format!(
@@ -1019,13 +1018,12 @@ impl Windows {
                         UndoEntry::Native(entry) => {
                             let result =
                                 native_transition(&entry.applied, native_observation, |before| {
-                                    let (placed, issued) =
-                                        win::place_tracked(
-                                            &before.id,
-                                            entry.original.rect,
-                                            entry.original.minimized || entry.original.maximized,
-                                            c,
-                                        );
+                                    let (placed, issued) = win::place_tracked(
+                                        &before.id,
+                                        entry.original.rect,
+                                        entry.original.minimized || entry.original.maximized,
+                                        c,
+                                    );
                                     let matched = placed.is_ok()
                                         && win::restore_state(&entry.original, c).is_ok();
                                     (matched, issued)
@@ -1533,7 +1531,13 @@ mod checked_snapshot_tests {
         };
         let ctx = InvocationContext::default();
         assert_eq!(
-            target(std::slice::from_ref(&d), &DisplayTarget::Primary, &ctx, None).unwrap(),
+            target(
+                std::slice::from_ref(&d),
+                &DisplayTarget::Primary,
+                &ctx,
+                None
+            )
+            .unwrap(),
             d
         );
         assert!(named(&[], "target").is_err());
