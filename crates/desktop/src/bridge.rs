@@ -409,7 +409,11 @@ pub fn layout_endpoint(tab: &TabId, c: &Control<'_>) -> Result<Endpoint> {
 }
 fn layout_endpoint_from(endpoints: &[Endpoint], tab: &TabId, c: &Control<'_>) -> Result<Endpoint> {
     ensure!(
-        endpoints.iter().filter(|e| e.profile == tab.profile).count() == 1,
+        endpoints
+            .iter()
+            .filter(|e| e.profile == tab.profile)
+            .count()
+            == 1,
         "Browser layout profile is missing or ambiguous"
     );
     let scan = inventory(endpoints, Some(&tab.profile), c)?;
@@ -461,7 +465,13 @@ pub fn layout_snapshot(
     displays: &[Display],
     c: &Control<'_>,
 ) -> Result<BrowserLayoutSnapshot> {
-    layout_request(endpoint, tab, "layout_snapshot", json!({"displays":displays}), c)
+    layout_request(
+        endpoint,
+        tab,
+        "layout_snapshot",
+        json!({"displays":displays}),
+        c,
+    )
 }
 #[derive(Serialize)]
 pub struct BrowserLayoutMutation<'a> {
@@ -774,9 +784,14 @@ pub fn native_host(origin: &str) -> Result<()> {
         }
         if matches!(
             op,
-            "focus" | "new_tab" | "new_window" | "replace" | "place" | "layout_snapshot" | "layout_set"
-        )
-            && !body["url"].as_str().is_some_and(valid_web_url)
+            "focus"
+                | "new_tab"
+                | "new_window"
+                | "replace"
+                | "place"
+                | "layout_snapshot"
+                | "layout_set"
+        ) && !body["url"].as_str().is_some_and(valid_web_url)
         {
             continue;
         }

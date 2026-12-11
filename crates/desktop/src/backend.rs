@@ -881,8 +881,7 @@ impl Windows {
                     let result = (|| -> Result<()> {
                         interrupted(c)?;
                         let endpoint = bridge::layout_endpoint(&entry.tab, c)?;
-                        let current =
-                            bridge::layout_snapshot(&endpoint, &entry.tab, &displays, c)?;
+                        let current = bridge::layout_snapshot(&endpoint, &entry.tab, &displays, c)?;
                         ensure!(
                             current.bounds == entry.applied.bounds
                                 && current.display == entry.applied.display
