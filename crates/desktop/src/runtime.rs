@@ -326,8 +326,17 @@ fn start_hotkeys(
             let mut active = HashMap::<Hotkey, Registration>::new();
             let mut next = 1;
             'messages: loop {
-                let received=unsafe{win::GetMessageW(&mut msg,0,0,0)};
-                if received<=0 {if received<0{thread_blocked.store(true,Ordering::Release);let _=events.send(Event::Paused(true));let _=events.send(Event::Status("Hotkey message loop failed; shortcuts unavailable".into()));}break;}
+                let received = unsafe { win::GetMessageW(&mut msg, 0, 0, 0) };
+                if received <= 0 {
+                    if received < 0 {
+                        thread_blocked.store(true, Ordering::Release);
+                        let _ = events.send(Event::Paused(true));
+                        let _ = events.send(Event::Status(
+                            "Hotkey message loop failed; shortcuts unavailable".into(),
+                        ));
+                    }
+                    break;
+                }
                 match msg.message {
                     UPDATE => {
                         while let Ok(cmd) = rx.try_recv() {
@@ -720,7 +729,7 @@ fn action_worker(
                     if let Some(tx) = response {
                         let _ = tx.send(out.redacted());
                     }
-                    let _ = events.send(Event::Outcome(id,out.redacted()));
+                    let _ = events.send(Event::Outcome(id, out.redacted()));
                 }
                 _ => bail!("Settings job routed to invocation queue"),
             }
@@ -744,102 +753,127 @@ fn local_server(
     shutdown: Arc<AtomicBool>,
 ) -> Result<(PathBuf, u16)> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    let endpoint=bridge::Endpoint::new(listener.local_addr()?.port(),"desktop".into())?;
+    let endpoint = bridge::Endpoint::new(listener.local_addr()?.port(), "desktop".into())?;
     let path = endpoint_path()?;
     fs::write(&path, serde_json::to_vec(&endpoint)?)?;
     let port = endpoint.port;
-    std::thread::Builder::new().name("ipc-listener".into()).spawn(move || {
-        let clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let runs=Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        for socket in listener.incoming() {
-            if shutdown.load(Ordering::Acquire){break;}
-            let Ok(mut socket) = socket else { let _=events.send(Event::Status("Local IPC listener stopped".into())); break };
-            if clients.fetch_add(1, Ordering::AcqRel) >= 8 {
-                clients.fetch_sub(1, Ordering::AcqRel);
-                continue;
+    std::thread::Builder::new()
+        .name("ipc-listener".into())
+        .spawn(move || {
+            let clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            for socket in listener.incoming() {
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut socket) = socket else {
+                    let _ = events.send(Event::Status("Local IPC listener stopped".into()));
+                    break;
+                };
+                if clients.fetch_add(1, Ordering::AcqRel) >= 8 {
+                    clients.fetch_sub(1, Ordering::AcqRel);
+                    continue;
+                }
+                let (clients, endpoint, jobs, settings, visible, events, revision) = (
+                    clients.clone(),
+                    endpoint.clone(),
+                    jobs.clone(),
+                    settings.clone(),
+                    visible.clone(),
+                    events.clone(),
+                    revision.clone(),
+                );
+                let slots = clients.clone();
+                let runs = runs.clone();
+                let closing = shutdown.clone();
+                if std::thread::Builder::new()
+                    .name("ipc-client".into())
+                    .spawn(move || {
+                        struct ClientSlot(Arc<std::sync::atomic::AtomicUsize>);
+                        impl Drop for ClientSlot {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        }
+                        let _slot = ClientSlot(clients);
+                        let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = socket.set_write_timeout(Some(Duration::from_secs(2)));
+                        let Ok(req) = bridge::read_socket_frame(
+                            &mut socket,
+                            Instant::now() + Duration::from_secs(2),
+                            None,
+                            65536,
+                        ) else {
+                            return;
+                        };
+                        if closing.load(Ordering::Acquire)
+                            || req["token"].as_str() != Some(endpoint.token.as_str())
+                        {
+                            return;
+                        }
+                        let body = &req["body"];
+                        let result: Result<Value> = (|| match body["op"].as_str() {
+                            Some("show") => {
+                                visible.store(true, Ordering::Release);
+                                let _ = events.send(Event::Show);
+                                Ok(json!(true))
+                            }
+                            Some("list") => {
+                                let s = settings
+                                    .read()
+                                    .map_err(|_| anyhow!("Settings unavailable"))?
+                                    .clone();
+                                Ok(json!(s
+                                    .actions
+                                    .iter()
+                                    .map(|a| json!({"id":a.id,"name":a.name}))
+                                    .collect::<Vec<_>>()))
+                            }
+                            Some("run") => {
+                                if runs.fetch_add(1, Ordering::AcqRel) >= 4 {
+                                    runs.fetch_sub(1, Ordering::AcqRel);
+                                    bail!("Too many concurrent CLI actions");
+                                }
+                                let _run_slot = ClientSlot(runs);
+                                let id = body["id"]
+                                    .as_str()
+                                    .ok_or_else(|| anyhow!("Action ID required"))?
+                                    .to_owned();
+                                let (tx, rx) = mpsc::channel();
+                                jobs.try_send(QueuedAction {
+                                    job: Job::Run(id, win::snapshot_external("cli"), Some(tx)),
+                                    revision: revision.load(Ordering::Acquire),
+                                })
+                                .map_err(|_| anyhow!("Action queue is full"))?;
+                                let result = rx.recv_timeout(Duration::from_secs(310))?;
+                                Ok(json!({"status":result.status,"message":result.message}))
+                            }
+                            _ => Err(anyhow!("Unsupported command")),
+                        })();
+                        let reply = match result {
+                            Ok(v) => json!({"token":endpoint.token,"ok":true,"result":v}),
+                            Err(e) => {
+                                json!({"token":endpoint.token,"ok":false,"error":e.to_string()})
+                            }
+                        };
+                        let _ = bridge::write_socket_frame(
+                            &mut socket,
+                            &reply,
+                            Instant::now() + Duration::from_secs(2),
+                            None,
+                        );
+                    })
+                    .is_err()
+                {
+                    slots.fetch_sub(1, Ordering::AcqRel);
+                }
             }
-            let (clients, endpoint, jobs, settings, visible, events, revision) = (
-                clients.clone(),
-                endpoint.clone(),
-                jobs.clone(),
-                settings.clone(),
-                visible.clone(),
-                events.clone(),
-                revision.clone(),
-            );
-            let slots = clients.clone();
-            let runs=runs.clone();let closing=shutdown.clone();
-            if std::thread::Builder::new().name("ipc-client".into()).spawn(move || {
-                struct ClientSlot(Arc<std::sync::atomic::AtomicUsize>);
-                impl Drop for ClientSlot {
-                    fn drop(&mut self) {
-                        self.0.fetch_sub(1, Ordering::AcqRel);
-                    }
-                }
-                let _slot = ClientSlot(clients);
-                let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
-                let _ = socket.set_write_timeout(Some(Duration::from_secs(2)));
-                let Ok(req) = bridge::read_socket_frame(
-                    &mut socket,
-                    Instant::now() + Duration::from_secs(2),
-                    None,
-                    65536,
-                ) else {
-                    return;
-                };
-                if closing.load(Ordering::Acquire)||req["token"].as_str() != Some(endpoint.token.as_str()) {
-                    return;
-                }
-                let body = &req["body"];
-                let result: Result<Value> = (|| match body["op"].as_str() {
-                    Some("show") => {
-                        visible.store(true, Ordering::Release);
-                        let _ = events.send(Event::Show);
-                        Ok(json!(true))
-                    }
-                    Some("list") => {
-                        let s = settings
-                            .read()
-                            .map_err(|_| anyhow!("Settings unavailable"))?.clone();
-                        Ok(json!(s
-                            .actions
-                            .iter()
-                            .map(|a| json!({"id":a.id,"name":a.name}))
-                            .collect::<Vec<_>>()))
-                    }
-                    Some("run") => {
-                        if runs.fetch_add(1,Ordering::AcqRel)>=4{runs.fetch_sub(1,Ordering::AcqRel);bail!("Too many concurrent CLI actions");}
-                        let _run_slot=ClientSlot(runs);
-                        let id = body["id"]
-                            .as_str()
-                            .ok_or_else(|| anyhow!("Action ID required"))?
-                            .to_owned();
-                        let (tx, rx) = mpsc::channel();
-                        jobs.try_send(QueuedAction {
-                            job: Job::Run(id, win::snapshot_external("cli"), Some(tx)),
-                            revision: revision.load(Ordering::Acquire),
-                        })
-                        .map_err(|_| anyhow!("Action queue is full"))?;
-                        let result = rx.recv_timeout(Duration::from_secs(310))?;
-                        Ok(
-                            json!({"status":result.status,"message":result.message}),
-                        )
-                    }
-                    _ => Err(anyhow!("Unsupported command")),
-                })();
-                let reply = match result {
-                    Ok(v) => json!({"token":endpoint.token,"ok":true,"result":v}),
-                    Err(e) => json!({"token":endpoint.token,"ok":false,"error":e.to_string()}),
-                };
-                let _ = bridge::write_socket_frame(&mut socket,&reply,Instant::now()+Duration::from_secs(2),None);
-            }).is_err(){slots.fetch_sub(1,Ordering::AcqRel);}
-        }
-    })?;
+        })?;
     Ok((path, port))
 }
 fn remote(body: Value) -> Result<Value> {
     let path = endpoint_path()?;
-    let e=bridge::read_endpoint(&path)?;
+    let e = bridge::read_endpoint(&path)?;
     let timeout = if body["op"] == "run" {
         Duration::from_secs(315)
     } else {

@@ -124,7 +124,7 @@ fn move_near(w: &Window, p: &Placement, ctx: &InvocationContext, c: &Control<'_>
 }
 fn launch(exe: &str, args: &[String], cwd: &str, elevated: bool) -> Result<Option<Launched>> {
     if elevated {
-        return Ok(win::shell(exe,args,cwd,true)?.map(Launched::Shell));
+        return Ok(win::shell(exe, args, cwd, true)?.map(Launched::Shell));
     }
     let executable = win::resolve_executable(exe)?;
     let mut cmd = Command::new(executable);
@@ -145,12 +145,15 @@ impl Launched {
             Self::Shell(p) => win::pid(p),
         }
     }
-    fn handle(&self)->win::Handle {
+    fn handle(&self) -> win::Handle {
         use std::os::windows::io::AsRawHandle;
-        match self{Self::Child(p)=>p.as_raw_handle()as win::Handle,Self::Shell(p)=>p.0}
+        match self {
+            Self::Child(p) => p.as_raw_handle() as win::Handle,
+            Self::Shell(p) => p.0,
+        }
     }
     fn wait_interval(&self, timeout: Duration) -> Result<bool> {
-        win::wait_process(self.handle(),timeout)
+        win::wait_process(self.handle(), timeout)
     }
     fn exit(&mut self) -> Result<Option<i32>> {
         match self {
@@ -169,14 +172,18 @@ fn correlate(
     let deadline = (std::time::Instant::now() + Duration::from_secs(12)).min(c.deadline);
     let pid = p.pid();
     ensure!(pid != 0, "Launched process identity unavailable");
-    let started=win::process_birth(p.handle()).ok_or_else(||anyhow!("Launched process start time unavailable"))?;
-    let _watch=win::WindowWatch::start(pid)?;
+    let started = win::process_birth(p.handle())
+        .ok_or_else(|| anyhow!("Launched process start time unavailable"))?;
+    let _watch = win::WindowWatch::start(pid)?;
     while std::time::Instant::now() < deadline {
         interrupted(c)?;
-        let epoch=win::window_change_epoch();
-        let mut candidates = win::windows_for_pid(pid)
-            .into_iter()
-            .filter(|w|w.id.started==started&&matches(w,exe,elevated)&&!before.iter().any(|b|b.id==w.id)&&win::valid(&w.id));
+        let epoch = win::window_change_epoch();
+        let mut candidates = win::windows_for_pid(pid).into_iter().filter(|w| {
+            w.id.started == started
+                && matches(w, exe, elevated)
+                && !before.iter().any(|b| b.id == w.id)
+                && win::valid(&w.id)
+        });
         if let Some(w) = candidates.next() {
             ensure!(
                 candidates.next().is_none(),
@@ -184,8 +191,12 @@ fn correlate(
             );
             return Ok(w);
         }
-        if p.wait_interval(Duration::ZERO)?{bail!("Spawned process exited before a matching window appeared; delegated launch cannot be correlated");}
-        if !win::wait_window_change(epoch,deadline,Some(p.handle()),c)?{break;}
+        if p.wait_interval(Duration::ZERO)? {
+            bail!("Spawned process exited before a matching window appeared; delegated launch cannot be correlated");
+        }
+        if !win::wait_window_change(epoch, deadline, Some(p.handle()), c)? {
+            break;
+        }
     }
     bail!("No unambiguous new window from launched process")
 }
@@ -305,7 +316,13 @@ impl Windows {
                     );
                 }
                 interrupted(c)?;
-                let Some(p)=launch(executable,args,cwd,*elevated)? else {return Ok(Outcome::new(Status::Partial,"Application launched without observable process").with_diagnostic(DiagnosticCode::LaunchUnverified));};
+                let Some(p) = launch(executable, args, cwd, *elevated)? else {
+                    return Ok(Outcome::new(
+                        Status::Partial,
+                        "Application launched without observable process",
+                    )
+                    .with_diagnostic(DiagnosticCode::LaunchUnverified));
+                };
                 let w = match correlate(&before, &p, executable, *elevated, c) {
                     Ok(w) => w,
                     Err(e) => {
@@ -313,7 +330,8 @@ impl Windows {
                         return Ok(Outcome::new(
                             Status::Partial,
                             format!("Process started but window was not verified: {e}"),
-                        ).with_diagnostic(DiagnosticCode::LaunchUnverified));
+                        )
+                        .with_diagnostic(DiagnosticCode::LaunchUnverified));
                     }
                 };
                 if let Some(p) = placement {
@@ -330,25 +348,36 @@ impl Windows {
                 elevated,
             } => {
                 interrupted(c)?;
-                let mut p=launch(executable,args,cwd,*elevated)?.ok_or_else(||anyhow!("Command launch has no observable process; completion cannot be verified"))?;
+                let mut p = launch(executable, args, cwd, *elevated)?.ok_or_else(|| {
+                    anyhow!(
+                        "Command launch has no observable process; completion cannot be verified"
+                    )
+                })?;
                 loop {
                     if let Err(status) = c.check() {
-                        let mut terminated=false;
+                        let mut terminated = false;
                         if let Launched::Child(child) = &mut p {
                             if child.kill().is_ok() {
                                 let until = std::time::Instant::now() + Duration::from_millis(250);
                                 while std::time::Instant::now() < until {
                                     match child.try_wait() {
                                         Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                                        Ok(Some(_))=>{terminated=true;break;}
-                                        Err(_)=>break,
+                                        Ok(Some(_)) => {
+                                            terminated = true;
+                                            break;
+                                        }
+                                        Err(_) => break,
                                     }
                                 }
                             }
                         }
                         return Ok(Outcome::new(
                             status,
-                            if terminated {"Command interrupted and process exited"}else{"Command interrupted; process may still be running"},
+                            if terminated {
+                                "Command interrupted and process exited"
+                            } else {
+                                "Command interrupted; process may still be running"
+                            },
                         ));
                     }
                     if let Some(code) = p.exit()? {
@@ -390,26 +419,77 @@ impl Windows {
                     win::shell(url, &[], "", false)?;
                     return Ok(Outcome::success("URL handed to the system handler"));
                 }
-                let (mut tab,endpoint)=bridge::action(url,profile.as_deref(),mode,fallback,selected.as_ref(),c)?;
-                if let Some(p)=placement.as_ref().filter(|p|tab.created_window||p.move_existing){
-                    let created=tab.created_window;
-                    let result=(||->Result<TabId>{
-                        let ds=win::displays();
-                        let target_id=match &p.display{
-                            DisplayTarget::Existing=>None,
-                            DisplayTarget::Named(id)=>Some(id.clone()),
-                            DisplayTarget::Cursor=>Some(ctx.cursor_display.as_ref().ok_or_else(||anyhow!("Cursor display missing"))?.id.clone()),
-                            DisplayTarget::Foreground=>Some(ctx.foreground_display.as_ref().ok_or_else(||anyhow!("Foreground display missing"))?.id.clone()),
-                            DisplayTarget::Primary=>Some(ds.iter().find(|d|d.primary).ok_or_else(||anyhow!("Primary display missing"))?.id.clone()),
+                let (mut tab, endpoint) = bridge::action(
+                    url,
+                    profile.as_deref(),
+                    mode,
+                    fallback,
+                    selected.as_ref(),
+                    c,
+                )?;
+                if let Some(p) = placement
+                    .as_ref()
+                    .filter(|p| tab.created_window || p.move_existing)
+                {
+                    let created = tab.created_window;
+                    let result = (|| -> Result<TabId> {
+                        let ds = win::displays();
+                        let target_id = match &p.display {
+                            DisplayTarget::Existing => None,
+                            DisplayTarget::Named(id) => Some(id.clone()),
+                            DisplayTarget::Cursor => Some(
+                                ctx.cursor_display
+                                    .as_ref()
+                                    .ok_or_else(|| anyhow!("Cursor display missing"))?
+                                    .id
+                                    .clone(),
+                            ),
+                            DisplayTarget::Foreground => Some(
+                                ctx.foreground_display
+                                    .as_ref()
+                                    .ok_or_else(|| anyhow!("Foreground display missing"))?
+                                    .id
+                                    .clone(),
+                            ),
+                            DisplayTarget::Primary => Some(
+                                ds.iter()
+                                    .find(|d| d.primary)
+                                    .ok_or_else(|| anyhow!("Primary display missing"))?
+                                    .id
+                                    .clone(),
+                            ),
                         };
-                        bridge::place(&endpoint,&tab,bridge::BrowserPlacement{displays:&ds,target:target_id.as_deref(),cursor:ctx.cursor,size:p.size,center:p.center},c)
+                        bridge::place(
+                            &endpoint,
+                            &tab,
+                            bridge::BrowserPlacement {
+                                displays: &ds,
+                                target: target_id.as_deref(),
+                                cursor: ctx.cursor,
+                                size: p.size,
+                                center: p.center,
+                            },
+                            c,
+                        )
                     })();
-                    match result{
-                        Ok(mut placed)=>{placed.created_window=created;tab=placed;}
-                        Err(_)=>{interrupted(c)?;return Ok(Outcome::new(Status::Partial,"Browser placement not verified").with_diagnostic(DiagnosticCode::BrowserPlacementUnverified).with_output(Output::Browser{tab,window:None}));}
+                    match result {
+                        Ok(mut placed) => {
+                            placed.created_window = created;
+                            tab = placed;
+                        }
+                        Err(_) => {
+                            interrupted(c)?;
+                            return Ok(Outcome::new(
+                                Status::Partial,
+                                "Browser placement not verified",
+                            )
+                            .with_diagnostic(DiagnosticCode::BrowserPlacementUnverified)
+                            .with_output(Output::Browser { tab, window: None }));
+                        }
                     }
                 }
-                Ok(Outcome::success("Browser tab operation completed").with_output(Output::Browser{tab,window:None}))
+                Ok(Outcome::success("Browser tab operation completed")
+                    .with_output(Output::Browser { tab, window: None }))
             }
             Action::Arrange {
                 selection,
@@ -609,17 +689,27 @@ impl Platform for Windows {
         outputs: &BTreeMap<String, Output>,
         control: &Control<'_>,
     ) -> Outcome {
-        let code=match action{
-            Action::CopySnippet{..}=>DiagnosticCode::ClipboardFailed,
-            Action::Focus{..}=>DiagnosticCode::WindowFailed,
-            Action::Launch{..}=>DiagnosticCode::LaunchFailed,
-            Action::Command{..}=>DiagnosticCode::CommandFailed,
-            Action::Browser{..}=>DiagnosticCode::BrowserFailed,
-            Action::Workflow{..}=>DiagnosticCode::WorkflowFailed,
-            _=>DiagnosticCode::LayoutFailed,
+        let code = match action {
+            Action::CopySnippet { .. } => DiagnosticCode::ClipboardFailed,
+            Action::Focus { .. } => DiagnosticCode::WindowFailed,
+            Action::Launch { .. } => DiagnosticCode::LaunchFailed,
+            Action::Command { .. } => DiagnosticCode::CommandFailed,
+            Action::Browser { .. } => DiagnosticCode::BrowserFailed,
+            Action::Workflow { .. } => DiagnosticCode::WorkflowFailed,
+            _ => DiagnosticCode::LayoutFailed,
         };
-        let mut outcome=match self.perform(action,settings,ctx,outputs,control){Ok(o)=>o,Err(e)=>Outcome::new(control.check().err().unwrap_or(Status::Failed),e.to_string())};
-        if matches!(outcome.status,Status::Partial|Status::Failed)&&outcome.diagnostic.is_none(){outcome.diagnostic=Some(code);}
+        let mut outcome = match self.perform(action, settings, ctx, outputs, control) {
+            Ok(o) => o,
+            Err(e) => Outcome::new(
+                control.check().err().unwrap_or(Status::Failed),
+                e.to_string(),
+            ),
+        };
+        if matches!(outcome.status, Status::Partial | Status::Failed)
+            && outcome.diagnostic.is_none()
+        {
+            outcome.diagnostic = Some(code);
+        }
         outcome
     }
 }

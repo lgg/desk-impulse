@@ -91,7 +91,7 @@ fn checked_outcome(mut outcome: Outcome, control: &Control<'_>) -> Outcome {
         outcome.message =
             "Action exceeded its deadline or was cancelled; side effects may have occurred".into();
         outcome.output = None;
-        outcome.diagnostic=None;
+        outcome.diagnostic = None;
     }
     outcome
 }
@@ -198,8 +198,10 @@ pub fn run(
         format!("Workflow completed: {executed} step(s)"),
     );
     out.output = last;
-    if failed {out.diagnostic=Some(DiagnosticCode::WorkflowFailed);}
-    checked_outcome(out,&control)
+    if failed {
+        out.diagnostic = Some(DiagnosticCode::WorkflowFailed);
+    }
+    checked_outcome(out, &control)
 }
 #[cfg(test)]
 mod tests {

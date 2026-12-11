@@ -304,17 +304,25 @@ pub enum DiagnosticCode {
     WorkflowFailed,
 }
 impl DiagnosticCode {
-    fn public_message(self)-> &'static str {
+    fn public_message(self) -> &'static str {
         match self {
-            Self::LaunchUnverified=>"Process started; window identity could not be established",
-            Self::BrowserPlacementUnverified=>"Browser action completed; placement could not be verified",
-            Self::WindowFailed=>"Window operation failed; check the selected window and permissions",
-            Self::ClipboardFailed=>"Clipboard operation failed; check availability",
-            Self::LaunchFailed=>"Application launch or focus failed; check executable and permissions",
-            Self::BrowserFailed=>"Browser action failed; check extension, profile and permissions",
-            Self::CommandFailed=>"Command failed; check executable and permissions",
-            Self::LayoutFailed=>"Layout operation failed or was incomplete",
-            Self::WorkflowFailed=>"Workflow did not complete successfully",
+            Self::LaunchUnverified => "Process started; window identity could not be established",
+            Self::BrowserPlacementUnverified => {
+                "Browser action completed; placement could not be verified"
+            }
+            Self::WindowFailed => {
+                "Window operation failed; check the selected window and permissions"
+            }
+            Self::ClipboardFailed => "Clipboard operation failed; check availability",
+            Self::LaunchFailed => {
+                "Application launch or focus failed; check executable and permissions"
+            }
+            Self::BrowserFailed => {
+                "Browser action failed; check extension, profile and permissions"
+            }
+            Self::CommandFailed => "Command failed; check executable and permissions",
+            Self::LayoutFailed => "Layout operation failed or was incomplete",
+            Self::WorkflowFailed => "Workflow did not complete successfully",
         }
     }
 }
@@ -323,8 +331,8 @@ pub struct Outcome {
     pub status: Status,
     pub message: String,
     pub output: Option<Output>,
-    #[serde(default,skip_serializing_if="Option::is_none")]
-    pub diagnostic:Option<DiagnosticCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<DiagnosticCode>,
 }
 impl Outcome {
     pub fn new(status: Status, message: impl Into<String>) -> Self {
@@ -332,26 +340,40 @@ impl Outcome {
             status,
             message: message.into(),
             output: None,
-            diagnostic:None,
+            diagnostic: None,
         }
     }
     pub fn success(message: impl Into<String>) -> Self {
         Self::new(Status::Success, message)
     }
-    pub fn with_diagnostic(mut self,code:DiagnosticCode)->Self{self.diagnostic=Some(code);self}
-    pub fn redacted(&self)->Self{
-        let message=match self.status{
-            Status::Cancelled=>"Action cancelled; side effects may have occurred".into(),
-            Status::Timeout=>"Action timed out; side effects may have occurred".into(),
-            Status::Unsupported=>"Action unsupported".into(),
-            Status::Success=>"Action completed".into(),
-            Status::Partial|Status::Failed=>match (&self.output,self.diagnostic){
-                (Some(Output::ExitCode(code)),_)=>format!("Process exit code: {code}"),
-                (_,Some(code))=>code.public_message().into(),
-                _=>if self.status==Status::Partial{"Action partially completed".into()}else{"Action failed".into()},
-            }
+    pub fn with_diagnostic(mut self, code: DiagnosticCode) -> Self {
+        self.diagnostic = Some(code);
+        self
+    }
+    pub fn redacted(&self) -> Self {
+        let message = match self.status {
+            Status::Cancelled => "Action cancelled; side effects may have occurred".into(),
+            Status::Timeout => "Action timed out; side effects may have occurred".into(),
+            Status::Unsupported => "Action unsupported".into(),
+            Status::Success => "Action completed".into(),
+            Status::Partial | Status::Failed => match (&self.output, self.diagnostic) {
+                (Some(Output::ExitCode(code)), _) => format!("Process exit code: {code}"),
+                (_, Some(code)) => code.public_message().into(),
+                _ => {
+                    if self.status == Status::Partial {
+                        "Action partially completed".into()
+                    } else {
+                        "Action failed".into()
+                    }
+                }
+            },
         };
-        Self{status:self.status.clone(),message,output:None,diagnostic:self.diagnostic}
+        Self {
+            status: self.status.clone(),
+            message,
+            output: None,
+            diagnostic: self.diagnostic,
+        }
     }
     pub fn with_output(mut self, output: Output) -> Self {
         self.output = Some(output);
@@ -869,14 +891,45 @@ mod snapshot_tests {
     }
 }
 
-#[cfg(test)]mod diagnostic_tests{
+#[cfg(test)]
+mod diagnostic_tests {
     use super::*;
-    #[test]fn arbitrary_messages_and_outputs_never_enter_public_diagnostics(){
-        for status in [Status::Success,Status::Partial,Status::Failed,Status::Unsupported,Status::Cancelled,Status::Timeout]{
-            let out=Outcome::new(status.clone(),"Window closed: C:\\secret\\private.txt https://private.test/token").with_output(Output::Tab(TabId{profile:"secret".into(),session:"private".into(),tab:1,window:1,url:"https://private.test/token".into(),window_bounds:None,focused:true,created_window:false}));
-            let clean=out.redacted();assert_eq!(clean.status,status);assert!(clean.output.is_none());assert!(!clean.message.contains("private"));assert!(!clean.message.contains("secret"));
+    #[test]
+    fn arbitrary_messages_and_outputs_never_enter_public_diagnostics() {
+        for status in [
+            Status::Success,
+            Status::Partial,
+            Status::Failed,
+            Status::Unsupported,
+            Status::Cancelled,
+            Status::Timeout,
+        ] {
+            let out = Outcome::new(
+                status.clone(),
+                "Window closed: C:\\secret\\private.txt https://private.test/token",
+            )
+            .with_output(Output::Tab(TabId {
+                profile: "secret".into(),
+                session: "private".into(),
+                tab: 1,
+                window: 1,
+                url: "https://private.test/token".into(),
+                window_bounds: None,
+                focused: true,
+                created_window: false,
+            }));
+            let clean = out.redacted();
+            assert_eq!(clean.status, status);
+            assert!(clean.output.is_none());
+            assert!(!clean.message.contains("private"));
+            assert!(!clean.message.contains("secret"));
         }
-        let out=Outcome::new(Status::Partial,"sensitive error").with_diagnostic(DiagnosticCode::LaunchUnverified).redacted();
-        assert_eq!(out.message,DiagnosticCode::LaunchUnverified.public_message());
+        let out = Outcome::new(Status::Partial, "sensitive error")
+            .with_diagnostic(DiagnosticCode::LaunchUnverified)
+            .redacted();
+        assert_eq!(
+            out.message,
+            DiagnosticCode::LaunchUnverified.public_message()
+        );
     }
 }

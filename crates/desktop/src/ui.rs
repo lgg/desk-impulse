@@ -150,9 +150,16 @@ fn snippet_range(text: &str, offset: usize) -> std::ops::Range<usize> {
     let end = floor_boundary(text, start.saturating_add(SNIPPET_PAGE_BYTES));
     start..end
 }
-fn previous_page(text:&str,offset:usize)->usize{
-    let mut start=0;
-    while start<offset{let next=snippet_range(text,start).end;if next>=offset||next<=start{return start;}start=next;}0
+fn previous_page(text: &str, offset: usize) -> usize {
+    let mut start = 0;
+    while start < offset {
+        let next = snippet_range(text, start).end;
+        if next >= offset || next <= start {
+            return start;
+        }
+        start = next;
+    }
+    0
 }
 fn snippet_editor(ui: &mut Ui, id: &str, text: &mut Arc<String>, offset: &mut usize) -> bool {
     if *offset >= text.len() && *offset != 0 {
@@ -161,7 +168,7 @@ fn snippet_editor(ui: &mut Ui, id: &str, text: &mut Arc<String>, offset: &mut us
     let range = snippet_range(text, *offset);
     *offset = range.start;
     let mut page = text[range.clone()].to_owned();
-    let mut navigation=0i8;
+    let mut navigation = 0i8;
     ui.label(t("Exact text"));
     if text.len() > SNIPPET_PAGE_BYTES || *offset > 0 {
         ui.horizontal_wrapped(|ui| {
@@ -169,7 +176,7 @@ fn snippet_editor(ui: &mut Ui, id: &str, text: &mut Arc<String>, offset: &mut us
                 .add_enabled(range.start > 0, egui::Button::new(t("Previous text page")))
                 .clicked()
             {
-                navigation=-1;
+                navigation = -1;
             }
             ui.label(format!(
                 "{}–{} / {} {}",
@@ -185,7 +192,7 @@ fn snippet_editor(ui: &mut Ui, id: &str, text: &mut Arc<String>, offset: &mut us
                 )
                 .clicked()
             {
-                navigation=1;
+                navigation = 1;
             }
         });
     }
@@ -205,7 +212,11 @@ fn snippet_editor(ui: &mut Ui, id: &str, text: &mut Arc<String>, offset: &mut us
         }
         Arc::make_mut(text).replace_range(range.clone(), &page);
     }
-    *offset=match navigation{-1=>previous_page(text,range.start),1=>snippet_range(text,range.start).end,_=>range.start};
+    *offset = match navigation {
+        -1 => previous_page(text, range.start),
+        1 => snippet_range(text, range.start).end,
+        _ => range.start,
+    };
     true
 }
 fn combo<T: Clone + PartialEq>(
@@ -1901,11 +1912,16 @@ mod ui_load_tests {
         assert_eq!(rebuilt, text);
     }
     #[test]
-    fn previous_page_matches_forward_boundaries_after_unicode_edit(){
-        let mut text="a🦀é\r\n".repeat(20000);
-        text.replace_range(..1,"абв");
-        let mut starts=vec![0];while *starts.last().unwrap()<text.len(){starts.push(snippet_range(&text,*starts.last().unwrap()).end);}
-        for pair in starts.windows(2){assert_eq!(previous_page(&text,pair[1]),pair[0]);}
+    fn previous_page_matches_forward_boundaries_after_unicode_edit() {
+        let mut text = "a🦀é\r\n".repeat(20000);
+        text.replace_range(..1, "абв");
+        let mut starts = vec![0];
+        while *starts.last().unwrap() < text.len() {
+            starts.push(snippet_range(&text, *starts.last().unwrap()).end);
+        }
+        for pair in starts.windows(2) {
+            assert_eq!(previous_page(&text, pair[1]), pair[0]);
+        }
     }
     #[test]
     fn idle_headless_egui_frames_do_not_clone_or_mutate_large_snippet() {

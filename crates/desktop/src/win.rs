@@ -6,7 +6,7 @@ use std::{
     ffi::c_void,
     os::windows::ffi::OsStrExt,
     path::Path,
-    sync::{Condvar,Mutex, OnceLock},
+    sync::{Condvar, Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 pub type Handle = isize;
@@ -287,18 +287,85 @@ fn generation(hwnd: Hwnd) -> u64 {
     *map.entry(hwnd)
         .or_insert_with(|| seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
 }
-static WINDOW_CHANGES:OnceLock<(Mutex<u64>,Condvar)>=OnceLock::new();
-static WATCH_PID:std::sync::atomic::AtomicU32=std::sync::atomic::AtomicU32::new(0);
+static WINDOW_CHANGES: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+static WATCH_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 pub struct WindowWatch;
-impl WindowWatch{pub fn start(pid:u32)->Result<Self>{ensure!(pid!=0&&WATCH_PID.compare_exchange(0,pid,std::sync::atomic::Ordering::AcqRel,std::sync::atomic::Ordering::Acquire).is_ok(),"A window correlation is already active");Ok(Self)}}
-impl Drop for WindowWatch{fn drop(&mut self){WATCH_PID.store(0,std::sync::atomic::Ordering::Release);}}
-fn signal_for_window(hwnd:Hwnd){let wanted=WATCH_PID.load(std::sync::atomic::Ordering::Acquire);if wanted==0{return}let mut pid=0;unsafe{GetWindowThreadProcessId(hwnd,&mut pid);}if pid==wanted{signal_window_change();}}
-fn changes()->&'static (Mutex<u64>,Condvar){WINDOW_CHANGES.get_or_init(Default::default)}
-fn signal_window_change(){let (lock,cv)=changes();let mut n=lock.lock().unwrap_or_else(|e|e.into_inner());*n=n.wrapping_add(1);cv.notify_all();}
-pub fn window_change_epoch()->u64{*changes().0.lock().unwrap_or_else(|e|e.into_inner())}
-pub fn wait_window_change(epoch:u64,deadline:std::time::Instant,process:Option<Handle>,c:&desk_impulse_core::engine::Control<'_>)->Result<bool>{
-    let (lock,cv)=changes();let mut n=lock.lock().unwrap_or_else(|e|e.into_inner());
-    loop{native_check(c)?;if *n!=epoch{return Ok(true)}if let Some(h)=process{match unsafe{WaitForSingleObject(h,0)}{0=>return Ok(false),258=>{},_=>return Err(last())}}let remaining=deadline.saturating_duration_since(std::time::Instant::now());if remaining.is_zero(){return Ok(false)}let (guard,_)=cv.wait_timeout(n,remaining.min(Duration::from_millis(100))).unwrap_or_else(|e|e.into_inner());n=guard;}
+impl WindowWatch {
+    pub fn start(pid: u32) -> Result<Self> {
+        ensure!(
+            pid != 0
+                && WATCH_PID
+                    .compare_exchange(
+                        0,
+                        pid,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire
+                    )
+                    .is_ok(),
+            "A window correlation is already active"
+        );
+        Ok(Self)
+    }
+}
+impl Drop for WindowWatch {
+    fn drop(&mut self) {
+        WATCH_PID.store(0, std::sync::atomic::Ordering::Release);
+    }
+}
+fn signal_for_window(hwnd: Hwnd) {
+    let wanted = WATCH_PID.load(std::sync::atomic::Ordering::Acquire);
+    if wanted == 0 {
+        return;
+    }
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    if pid == wanted {
+        signal_window_change();
+    }
+}
+fn changes() -> &'static (Mutex<u64>, Condvar) {
+    WINDOW_CHANGES.get_or_init(Default::default)
+}
+fn signal_window_change() {
+    let (lock, cv) = changes();
+    let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *n = n.wrapping_add(1);
+    cv.notify_all();
+}
+pub fn window_change_epoch() -> u64 {
+    *changes().0.lock().unwrap_or_else(|e| e.into_inner())
+}
+pub fn wait_window_change(
+    epoch: u64,
+    deadline: std::time::Instant,
+    process: Option<Handle>,
+    c: &desk_impulse_core::engine::Control<'_>,
+) -> Result<bool> {
+    let (lock, cv) = changes();
+    let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        native_check(c)?;
+        if *n != epoch {
+            return Ok(true);
+        }
+        if let Some(h) = process {
+            match unsafe { WaitForSingleObject(h, 0) } {
+                0 => return Ok(false),
+                258 => {}
+                _ => return Err(last()),
+            }
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        let (guard, _) = cv
+            .wait_timeout(n, remaining.min(Duration::from_millis(100)))
+            .unwrap_or_else(|e| e.into_inner());
+        n = guard;
+    }
 }
 extern "system" fn lifecycle_event(
     _: Handle,
@@ -309,8 +376,10 @@ extern "system" fn lifecycle_event(
     _: u32,
     _: u32,
 ) {
-    if hwnd==0||object!=0||child!=0{return;}
-    if event==0x8001 {
+    if hwnd == 0 || object != 0 || child != 0 {
+        return;
+    }
+    if event == 0x8001 {
         if let Ok(mut m) = GENERATIONS.get_or_init(Default::default).lock() {
             m.remove(&hwnd);
         }
@@ -320,15 +389,24 @@ extern "system" fn lifecycle_event(
     }
     signal_for_window(hwnd);
 }
-pub fn process_started(pid:u32)->Option<u64>{
-    let p=Owned(unsafe{OpenProcess(0x1000,0,pid)});
-    if p.0==0{return None}
+pub fn process_started(pid: u32) -> Option<u64> {
+    let p = Owned(unsafe { OpenProcess(0x1000, 0, pid) });
+    if p.0 == 0 {
+        return None;
+    }
     process_birth(p.0)
 }
-pub fn process_birth(handle:Handle)->Option<u64>{
-    let(mut c,mut e,mut k,mut u)=(FileTime::default(),FileTime::default(),FileTime::default(),FileTime::default());
-    if unsafe{GetProcessTimes(handle,&mut c,&mut e,&mut k,&mut u)}==0{return None}
-    Some((u64::from(c.hi)<<32)|u64::from(c.lo))
+pub fn process_birth(handle: Handle) -> Option<u64> {
+    let (mut c, mut e, mut k, mut u) = (
+        FileTime::default(),
+        FileTime::default(),
+        FileTime::default(),
+        FileTime::default(),
+    );
+    if unsafe { GetProcessTimes(handle, &mut c, &mut e, &mut k, &mut u) } == 0 {
+        return None;
+    }
+    Some((u64::from(c.hi) << 32) | u64::from(c.lo))
 }
 pub fn identity(hwnd: Hwnd) -> Option<WindowId> {
     unsafe {
@@ -593,20 +671,35 @@ extern "system" fn foreground_event(_: Handle, _: u32, hwnd: Hwnd, _: i32, _: i3
         }
     }
 }
-pub struct Hook([Handle;3]);
+pub struct Hook([Handle; 3]);
 impl Hook {
     pub fn install() -> Result<Self> {
-        let handles=unsafe{[
-            SetWinEventHook(3,3,0,foreground_event,0,0,2),
-            SetWinEventHook(0x8000,0x8002,0,lifecycle_event,0,0,2),
-            SetWinEventHook(0x800c,0x800c,0,lifecycle_event,0,0,2),
-        ]};
-        if handles.contains(&0){for h in handles.into_iter().filter(|h|*h!=0){unsafe{UnhookWinEvent(h);}}bail!("Window event hooks unavailable")}
+        let handles = unsafe {
+            [
+                SetWinEventHook(3, 3, 0, foreground_event, 0, 0, 2),
+                SetWinEventHook(0x8000, 0x8002, 0, lifecycle_event, 0, 0, 2),
+                SetWinEventHook(0x800c, 0x800c, 0, lifecycle_event, 0, 0, 2),
+            ]
+        };
+        if handles.contains(&0) {
+            for h in handles.into_iter().filter(|h| *h != 0) {
+                unsafe {
+                    UnhookWinEvent(h);
+                }
+            }
+            bail!("Window event hooks unavailable")
+        }
         Ok(Self(handles))
     }
 }
 impl Drop for Hook {
-    fn drop(&mut self){for h in self.0{unsafe{UnhookWinEvent(h);}}}
+    fn drop(&mut self) {
+        for h in self.0 {
+            unsafe {
+                UnhookWinEvent(h);
+            }
+        }
+    }
 }
 pub fn recent() -> Vec<Window> {
     recent_from(&windows())
@@ -1512,13 +1605,15 @@ pub fn capture_invocation(source: &str) -> UiInvocation {
     unsafe {
         GetWindowThreadProcessId(hwnd, &mut pid);
     }
-    let foreground = if source=="ui" || pid == unsafe { GetCurrentProcessId() } {
+    let foreground = if source == "ui" || pid == unsafe { GetCurrentProcessId() } {
         HISTORY
             .get_or_init(Default::default)
             .try_lock()
             .ok()
             .and_then(|h| h.first().cloned())
-            .filter(|id|pid==unsafe{GetCurrentProcessId()}||id.handle==hwnd as u64&&id.pid==pid)
+            .filter(|id| {
+                pid == unsafe { GetCurrentProcessId() } || id.handle == hwnd as u64 && id.pid == pid
+            })
     } else {
         identity(hwnd)
     };
@@ -1808,4 +1903,20 @@ mod clipboard_owner_tests {
     }
 }
 
-#[cfg(test)]mod window_change_tests{use super::*;#[test]fn event_wait_observes_signal_and_respects_cancel(){let cancel=std::sync::atomic::AtomicBool::new(false);let c=desk_impulse_core::engine::Control{cancelled:&cancel,deadline:std::time::Instant::now()+Duration::from_secs(2)};let before=window_change_epoch();signal_window_change();assert!(wait_window_change(before,c.deadline,None,&c).unwrap());cancel.store(true,std::sync::atomic::Ordering::Release);assert!(wait_window_change(window_change_epoch(),c.deadline,None,&c).is_err());}}
+#[cfg(test)]
+mod window_change_tests {
+    use super::*;
+    #[test]
+    fn event_wait_observes_signal_and_respects_cancel() {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let c = desk_impulse_core::engine::Control {
+            cancelled: &cancel,
+            deadline: std::time::Instant::now() + Duration::from_secs(2),
+        };
+        let before = window_change_epoch();
+        signal_window_change();
+        assert!(wait_window_change(before, c.deadline, None, &c).unwrap());
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+        assert!(wait_window_change(window_change_epoch(), c.deadline, None, &c).is_err());
+    }
+}

@@ -45,15 +45,44 @@ pub struct Endpoint {
     pub port: u16,
     pub token: String,
     pub profile: String,
-    pub pid:u32,
-    pub started:u64,
+    pub pid: u32,
+    pub started: u64,
 }
 impl Endpoint {
-    pub fn new(port:u16,profile:String)->Result<Self>{let pid=std::process::id();let started=crate::win::process_started(pid).ok_or_else(||anyhow!("Current process identity unavailable"))?;Ok(Self{port,token:token()?,profile,pid,started})}
-    fn live(&self)->bool{self.pid!=0&&self.port!=0&&safe_id(&self.profile)&&self.token.len()==64&&self.token.bytes().all(|b|b.is_ascii_hexdigit())&&crate::win::process_started(self.pid)==Some(self.started)}
+    pub fn new(port: u16, profile: String) -> Result<Self> {
+        let pid = std::process::id();
+        let started = crate::win::process_started(pid)
+            .ok_or_else(|| anyhow!("Current process identity unavailable"))?;
+        Ok(Self {
+            port,
+            token: token()?,
+            profile,
+            pid,
+            started,
+        })
+    }
+    fn live(&self) -> bool {
+        self.pid != 0
+            && self.port != 0
+            && safe_id(&self.profile)
+            && self.token.len() == 64
+            && self.token.bytes().all(|b| b.is_ascii_hexdigit())
+            && crate::win::process_started(self.pid) == Some(self.started)
+    }
 }
-pub fn read_endpoint(path:&std::path::Path)->Result<Endpoint>{
-    let file=fs::File::open(path)?;let meta=file.metadata()?;ensure!(meta.is_file()&&meta.len()<=4096,"Invalid endpoint file");let mut bytes=Vec::new();file.take(4097).read_to_end(&mut bytes)?;ensure!(bytes.len()<=4096,"Endpoint file too large");let endpoint:Endpoint=serde_json::from_slice(&bytes)?;ensure!(endpoint.live(),"Endpoint is stale or invalid");Ok(endpoint)
+pub fn read_endpoint(path: &std::path::Path) -> Result<Endpoint> {
+    let file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() <= 4096,
+        "Invalid endpoint file"
+    );
+    let mut bytes = Vec::new();
+    file.take(4097).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 4096, "Endpoint file too large");
+    let endpoint: Endpoint = serde_json::from_slice(&bytes)?;
+    ensure!(endpoint.live(), "Endpoint is stale or invalid");
+    Ok(endpoint)
 }
 fn endpoints() -> Result<Vec<Endpoint>> {
     let mut list = Vec::new();
@@ -64,8 +93,9 @@ fn endpoints() -> Result<Vec<Endpoint>> {
         if ent.path().extension().and_then(|x| x.to_str()) != Some("json") {
             continue;
         }
-        if let Ok(e)=read_endpoint(&ent.path()){list.push(e);}
-
+        if let Ok(e) = read_endpoint(&ent.path()) {
+            list.push(e);
+        }
     }
     list.sort_by(|a, b| (&a.profile, a.port).cmp(&(&b.profile, b.port)));
     Ok(list)
@@ -79,11 +109,20 @@ fn send_inner(
     deadline: Instant,
     control: Option<&Control<'_>>,
 ) -> Result<Value> {
-    if let Some(c)=control{c.check().map_err(|s|anyhow!("{s:?}"))?;}
+    if let Some(c) = control {
+        c.check().map_err(|s| anyhow!("{s:?}"))?;
+    }
     let timeout = deadline.saturating_duration_since(Instant::now());
     ensure!(!timeout.is_zero(), "Bridge deadline expired");
     let addr = SocketAddr::from(([127, 0, 0, 1], e.port));
-    let mut socket = TcpStream::connect_timeout(&addr,timeout.min(Duration::from_millis(if control.is_some(){500}else{2000})))?;
+    let mut socket = TcpStream::connect_timeout(
+        &addr,
+        timeout.min(Duration::from_millis(if control.is_some() {
+            500
+        } else {
+            2000
+        })),
+    )?;
     socket.set_read_timeout(Some(timeout))?;
     socket.set_write_timeout(Some(timeout))?;
     let request = json!({"token":e.token,"body":body});
@@ -107,8 +146,10 @@ fn send_control(e: &Endpoint, mut body: Value, c: &Control<'_>) -> Result<Value>
         .saturating_duration_since(Instant::now())
         .min(Duration::from_secs(12));
     ensure!(!remaining.is_zero(), "Bridge deadline expired");
-    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis()as u64;
-    body["expires_at_ms"]=json!(now.saturating_add(remaining.as_millis()as u64));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis() as u64;
+    body["expires_at_ms"] = json!(now.saturating_add(remaining.as_millis() as u64));
     let result = send_inner(e, body, Instant::now() + remaining, Some(c));
     c.check().map_err(|s| anyhow!("{s:?}"))?;
     result
@@ -156,7 +197,7 @@ pub fn action(
     fallback: &BrowserMode,
     selected: Option<&TabId>,
     c: &Control<'_>,
- ) -> Result<(TabId,Endpoint)> {
+) -> Result<(TabId, Endpoint)> {
     ensure!(valid_web_url(url), "Invalid browser URL");
     let es = endpoints()?;
     let mut selected_endpoint = None;
@@ -194,7 +235,7 @@ pub fn action(
                     && exact_url(&result.url, &t.url),
                 "Browser returned a different tab or did not focus it"
             );
-            return Ok((result,e.clone()));
+            return Ok((result, e.clone()));
         }
         ensure!(
             selected.is_none() && *mode != BrowserMode::FocusOnly,
@@ -238,16 +279,34 @@ pub fn action(
             && safe_id(&result.session)
             && result.tab >= 0
             && result.window >= 0
-            && exact_url(&result.url,url),
+            && exact_url(&result.url, url),
         "Browser returned an invalid action result"
     );
-    Ok((result,e.clone()))
+    Ok((result, e.clone()))
 }
 #[derive(Serialize)]
-pub struct BrowserPlacement<'a>{pub displays:&'a [Display],pub target:Option<&'a str>,pub cursor:[i32;2],pub size:Option<[i32;2]>,pub center:bool}
-pub fn place(e:&Endpoint,tab:&TabId,p:BrowserPlacement<'_>,c:&Control<'_>)->Result<TabId>{
-    let result:TabId=serde_json::from_value(send_control(e,json!({"op":"place","tab":tab.tab,"window":tab.window,"url":tab.url,"session":tab.session,"placement":p}),c)?)?;
-    ensure!(result.profile==tab.profile&&result.session==tab.session&&result.tab==tab.tab&&result.window==tab.window&&exact_url(&result.url,&tab.url)&&result.focused,"Browser placement identity changed");
+pub struct BrowserPlacement<'a> {
+    pub displays: &'a [Display],
+    pub target: Option<&'a str>,
+    pub cursor: [i32; 2],
+    pub size: Option<[i32; 2]>,
+    pub center: bool,
+}
+pub fn place(e: &Endpoint, tab: &TabId, p: BrowserPlacement<'_>, c: &Control<'_>) -> Result<TabId> {
+    let result: TabId = serde_json::from_value(send_control(
+        e,
+        json!({"op":"place","tab":tab.tab,"window":tab.window,"url":tab.url,"session":tab.session,"placement":p}),
+        c,
+    )?)?;
+    ensure!(
+        result.profile == tab.profile
+            && result.session == tab.session
+            && result.tab == tab.tab
+            && result.window == tab.window
+            && exact_url(&result.url, &tab.url)
+            && result.focused,
+        "Browser placement identity changed"
+    );
     Ok(result)
 }
 fn native_read(r: &mut impl Read) -> Result<Value> {
@@ -271,8 +330,9 @@ fn valid_extension(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|c| (b'a'..=b'p').contains(&c))
 }
 fn installed_id() -> Result<String> {
-    let file=fs::File::open(user_dir()?.join("extension-id.txt"))?;
-    let mut s=String::new();file.take(128).read_to_string(&mut s)?;
+    let file = fs::File::open(user_dir()?.join("extension-id.txt"))?;
+    let mut s = String::new();
+    file.take(128).read_to_string(&mut s)?;
     ensure!(valid_extension(s.trim()), "Invalid registered extension ID");
     Ok(s.trim().into())
 }
@@ -356,7 +416,7 @@ pub fn native_host(origin: &str) -> Result<()> {
         !disconnected.load(std::sync::atomic::Ordering::Acquire),
         "Browser disconnected during handshake"
     );
-    let endpoint=Endpoint::new(listener.local_addr()?.port(),profile.clone())?;
+    let endpoint = Endpoint::new(listener.local_addr()?.port(), profile.clone())?;
     let path = dir()?.join(format!("{profile}-{}.json", std::process::id()));
     fs::write(&path, serde_json::to_vec(&endpoint)?)?;
     struct Cleanup(PathBuf);
@@ -434,10 +494,22 @@ pub fn native_host(origin: &str) -> Result<()> {
         {
             continue;
         }
-        let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis()as u64;
-        if body["expires_at_ms"].as_u64().is_some_and(|deadline|deadline<=now){
-            let reply=json!({"token":endpoint.token,"ok":false,"error":"Browser request expired"});
-            let _=write_socket_frame(&mut socket,&reply,Instant::now()+Duration::from_secs(2),None);continue;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis() as u64;
+        if body["expires_at_ms"]
+            .as_u64()
+            .is_some_and(|deadline| deadline <= now)
+        {
+            let reply =
+                json!({"token":endpoint.token,"ok":false,"error":"Browser request expired"});
+            let _ = write_socket_frame(
+                &mut socket,
+                &reply,
+                Instant::now() + Duration::from_secs(2),
+                None,
+            );
+            continue;
         }
         let id = token()?;
         let mut request = body.clone();
@@ -472,19 +544,24 @@ mod protocol_tests {
     use super::*;
     #[test]
     fn bounded_framing_rejects_truncated_and_oversized() {
-        fn frame(data:&[u8],limit:usize)->Result<Value>{
-            let listener=TcpListener::bind(("127.0.0.1",0))?;
-            let mut writer=TcpStream::connect(listener.local_addr()?)?;
-            let(mut reader,_)=listener.accept()?;
+        fn frame(data: &[u8], limit: usize) -> Result<Value> {
+            let listener = TcpListener::bind(("127.0.0.1", 0))?;
+            let mut writer = TcpStream::connect(listener.local_addr()?)?;
+            let (mut reader, _) = listener.accept()?;
             writer.write_all(data)?;
             writer.shutdown(std::net::Shutdown::Write)?;
-            read_socket_frame(&mut reader,Instant::now()+Duration::from_secs(2),None,limit)
+            read_socket_frame(
+                &mut reader,
+                Instant::now() + Duration::from_secs(2),
+                None,
+                limit,
+            )
         }
-        assert_eq!(frame(b"{\"ok\":true}\n",MAX).unwrap()["ok"],true);
-        assert!(frame(b"{\"ok\":true}",MAX).is_err());
-        assert!(frame(b"{invalid}\n",MAX).is_err());
-        assert!(frame(&[b'x';129],128).is_err());
-        assert!(frame(b"{\"ok\":true}\n",4).is_err());
+        assert_eq!(frame(b"{\"ok\":true}\n", MAX).unwrap()["ok"], true);
+        assert!(frame(b"{\"ok\":true}", MAX).is_err());
+        assert!(frame(b"{invalid}\n", MAX).is_err());
+        assert!(frame(&[b'x'; 129], 128).is_err());
+        assert!(frame(b"{\"ok\":true}\n", 4).is_err());
         assert!(native_read(&mut std::io::Cursor::new(((MAX + 1) as u32).to_le_bytes())).is_err());
         let mut frame = Vec::new();
         let msg = json!({"unicode":"Привет 🦀"});
@@ -527,7 +604,7 @@ pub(crate) fn read_socket_frame(
                 ensure!(bytes.len() + len <= limit, "IPC frame too large");
                 bytes.extend_from_slice(&chunk[..len]);
                 if end.is_some() {
-                    ensure!(len==n,"Unexpected bytes after IPC frame");
+                    ensure!(len == n, "Unexpected bytes after IPC frame");
                     return Ok(serde_json::from_slice(&bytes)?);
                 }
             }
@@ -655,11 +732,13 @@ mod write_deadline_tests {
 mod endpoint_tests {
     use super::*;
     #[test]
-    fn endpoint_identity_rejects_stale_birth_and_invalid_tokens(){
-        let mut endpoint=Endpoint::new(12345,"test".into()).unwrap();
+    fn endpoint_identity_rejects_stale_birth_and_invalid_tokens() {
+        let mut endpoint = Endpoint::new(12345, "test".into()).unwrap();
         assert!(endpoint.live());
-        endpoint.started=endpoint.started.wrapping_add(1);assert!(!endpoint.live());
-        endpoint.started=crate::win::process_started(endpoint.pid).unwrap();
-        endpoint.token="!".repeat(64);assert!(!endpoint.live());
+        endpoint.started = endpoint.started.wrapping_add(1);
+        assert!(!endpoint.live());
+        endpoint.started = crate::win::process_started(endpoint.pid).unwrap();
+        endpoint.token = "!".repeat(64);
+        assert!(!endpoint.live());
     }
 }
