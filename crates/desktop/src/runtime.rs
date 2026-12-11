@@ -1042,7 +1042,10 @@ fn wait_cli_outcome(
         let remaining = deadline.saturating_duration_since(Instant::now());
         ensure!(!remaining.is_zero(), "CLI response deadline expired");
         match rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
-            Ok(outcome) => return Ok(outcome),
+            Ok(outcome) => {
+                ensure!(Instant::now() < deadline, "CLI response deadline expired");
+                return Ok(outcome);
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => bail!("Action dispatcher stopped"),
         }
@@ -1535,12 +1538,8 @@ mod shutdown_tests {
     fn cli_wait_stops_on_shutdown_even_if_sender_is_alive() {
         let (_tx, rx) = mpsc::channel();
         let shutdown = AtomicBool::new(true);
-        assert!(wait_cli_outcome(
-            &rx,
-            &shutdown,
-            Instant::now() + Duration::from_secs(310)
-        )
-        .is_err());
+        let result = wait_cli_outcome(&rx, &shutdown, Instant::now() + Duration::from_secs(310));
+        assert!(result.is_err());
     }
     #[test]
     fn cli_wait_returns_completed_result_and_rejects_closed_dispatcher() {
@@ -1554,6 +1553,41 @@ mod shutdown_tests {
         );
         drop(tx);
         assert!(wait_cli_outcome(&rx, &shutdown, deadline).is_err());
+    }
+    #[test]
+    fn expired_cli_job_is_rejected_by_actual_dispatcher() {
+        let (jobs, rx) = mpsc::sync_channel(1);
+        let (reply, result) = mpsc::channel();
+        jobs.try_send(QueuedAction {
+            job: Job::Run(
+                "test".into(),
+                InvocationContext {
+                    source: "cli".into(),
+                    ..Default::default()
+                },
+                Some(reply),
+            ),
+            revision: 0,
+            deadline: Instant::now(),
+        })
+        .ok()
+        .unwrap();
+        drop(jobs);
+        action_worker(
+            rx,
+            EventBus::default(),
+            Arc::new(RwLock::new(Arc::new(Settings::default()))),
+            Arc::new(AtomicBool::new(false)),
+            (
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+            ),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let outcome = result.try_recv().unwrap();
+        assert_eq!(outcome.status, Status::Cancelled);
+        assert!(outcome.message.contains("expired"));
     }
     #[test]
     fn shutdown_cannot_be_cleared_by_next_action() {
