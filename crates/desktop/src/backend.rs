@@ -350,6 +350,29 @@ impl Launched {
         }
     }
 }
+fn unique_launched_window(
+    before: &[Window],
+    candidates: Vec<Window>,
+    process: (u32, u64),
+    exe: &str,
+    elevated: bool,
+    live: impl Fn(&WindowId) -> bool,
+) -> Result<Option<Window>> {
+    let (pid, started) = process;
+    let mut candidates = candidates.into_iter().filter(|w| {
+        w.id.pid == pid
+            && w.id.started == started
+            && matches(w, exe, elevated)
+            && !before.iter().any(|b| b.id == w.id)
+            && live(&w.id)
+    });
+    let candidate = candidates.next();
+    ensure!(
+        candidates.next().is_none(),
+        "Multiple new windows; cannot identify target"
+    );
+    Ok(candidate)
+}
 fn correlate(
     before: &[Window],
     p: &Launched,
@@ -366,17 +389,14 @@ fn correlate(
     while std::time::Instant::now() < deadline {
         interrupted(c)?;
         let epoch = win::window_change_epoch();
-        let mut candidates = win::windows_for_pid(pid)?.into_iter().filter(|w| {
-            w.id.started == started
-                && matches(w, exe, elevated)
-                && !before.iter().any(|b| b.id == w.id)
-                && win::valid(&w.id)
-        });
-        if let Some(w) = candidates.next() {
-            ensure!(
-                candidates.next().is_none(),
-                "Multiple new windows; cannot identify target"
-            );
+        if let Some(w) = unique_launched_window(
+            before,
+            win::windows_for_pid(pid)?,
+            (pid, started),
+            exe,
+            elevated,
+            win::valid,
+        )? {
             return Ok(w);
         }
         if p.wait_interval(Duration::ZERO)? {
@@ -1260,6 +1280,50 @@ mod mixed_workflow_tests {
         assert!(matches(&w, "wt.exe", false));
         assert!(!matches(&w, "wt", true));
         assert!(!matches(&w, "C:/other/wt.exe", false));
+    }
+    #[test]
+    fn direct_launch_ignores_existing_and_unrelated_process_windows() {
+        let w = Window {
+            id: WindowId {
+                handle: 10,
+                pid: 20,
+                started: 30,
+                generation: 1,
+            },
+            executable: "WindowsTerminal.exe".into(),
+            elevated: Some(false),
+            ..Default::default()
+        };
+        let mut old = w.clone();
+        old.id.handle = 11;
+        let mut unrelated = w.clone();
+        unrelated.id.pid = 21;
+        let mut stale = w.clone();
+        stale.id.started = 29;
+        let mut dead = w.clone();
+        dead.id.handle = 12;
+        let result = unique_launched_window(
+            std::slice::from_ref(&old),
+            vec![old.clone(), unrelated, stale, dead, w.clone()],
+            (20, 30),
+            "wt.exe",
+            false,
+            |id| id.handle != 12,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.id, w.id);
+        let mut second = w.clone();
+        second.id.handle = 13;
+        assert!(unique_launched_window(
+            &[],
+            vec![w, second],
+            (20, 30),
+            "wt.exe",
+            false,
+            |_| true,
+        )
+        .is_err());
     }
     #[test]
     fn layout_topology_rejects_changed_geometry_and_duplicate_displays() {

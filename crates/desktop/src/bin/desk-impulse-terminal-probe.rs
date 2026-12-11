@@ -52,10 +52,7 @@ mod native {
             }
             let mut class = [0u16; 128];
             let len = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
-            if len <= 0
-                || String::from_utf16_lossy(&class[..len as usize])
-                    != HOST_CLASS
-            {
+            if len <= 0 || String::from_utf16_lossy(&class[..len as usize]) != HOST_CLASS {
                 return None;
             }
             let mut pid = 0;
@@ -72,17 +69,12 @@ mod native {
                 FileTime::default(),
                 FileTime::default(),
             );
-            let ok = GetProcessTimes(
-                process,
-                &mut created,
-                &mut exit,
-                &mut kernel,
-                &mut user,
-            );
+            let ok = GetProcessTimes(process, &mut created, &mut exit, &mut kernel, &mut user);
             CloseHandle(process);
             let mut current_pid = 0;
             if ok == 0
-                || GetAncestor(GetConsoleWindow(), 3) != hwnd
+                || GetConsoleWindow() != console
+                || GetAncestor(console, 3) != hwnd
                 || GetWindowThreadProcessId(hwnd, &mut current_pid) == 0
                 || current_pid != pid
             {

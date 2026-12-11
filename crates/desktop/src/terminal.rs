@@ -247,6 +247,7 @@ mod tests {
         assert!(default_recipe("WT.EXE", &[]));
         assert!(!default_recipe("wt.exe", &["-w".into(), "last".into()]));
         assert!(!default_recipe("other.exe", &[]));
+        assert!(!default_recipe("C:/custom/wt.exe", &[]));
         let args = probe_args(
             Path::new("C:/Program Files/DeskImpulse/DeskImpulseTerminalProbe.exe"),
             42,
@@ -280,7 +281,9 @@ mod tests {
         let writer = std::thread::spawn(move || {
             let send = |r: &Receipt| {
                 let mut socket = TcpStream::connect(address).unwrap();
-                socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
                 let mut bytes = serde_json::to_vec(r).unwrap();
                 bytes.push(b'\n');
                 socket.write_all(&bytes).unwrap();
@@ -332,6 +335,36 @@ mod tests {
             .is_err());
         let mut ack = [0u8; 1];
         assert_ne!(socket.read(&mut ack).ok(), Some(1));
+    }
+    #[test]
+    fn authenticated_preexisting_window_is_rejected_before_observation() {
+        use std::{net::TcpStream, sync::atomic::AtomicBool};
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let probe = Probe {
+            listener,
+            token: "test".into(),
+            before: vec![10],
+            args: vec![],
+        };
+        let mut socket = TcpStream::connect(address).unwrap();
+        let mut bytes = serde_json::to_vec(&receipt()).unwrap();
+        bytes.push(b'\n');
+        socket.write_all(&bytes).unwrap();
+        let stop = AtomicBool::new(false);
+        let c = Control {
+            cancelled: &stop,
+            deadline: Instant::now() + Duration::from_secs(3),
+        };
+        assert!(probe
+            .wait_with(
+                false,
+                &c,
+                |_, _, _| panic!("pre-existing window must not be observed as a launch"),
+                |_, _| panic!("pre-existing window must not be acknowledged"),
+                |_| panic!("pre-existing window must not be returned"),
+            )
+            .is_err());
     }
     #[test]
     fn cancellation_and_expired_deadline_stop_listener_without_peer() {
