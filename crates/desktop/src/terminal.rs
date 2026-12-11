@@ -1,4 +1,4 @@
-use crate::{bridge, terminal_protocol::*, win};
+use crate::{bridge, locale::t, terminal_protocol::*, win};
 use anyhow::{anyhow, ensure, Result};
 use desk_impulse_core::{engine::Control, Window};
 use std::{
@@ -23,6 +23,11 @@ fn probe_args(path: &Path, port: u16, token: &str) -> Result<Vec<String>> {
         !path.contains([';', '\n', '\r']),
         "Terminal probe path contains unsupported command separators"
     );
+    let title = t("DeskImpulse window verification");
+    ensure!(
+        !title.contains([';', '\n', '\r']),
+        "Terminal probe title contains unsupported command separators"
+    );
     Ok(vec![
         "--window".to_owned(),
         "new".into(),
@@ -30,7 +35,7 @@ fn probe_args(path: &Path, port: u16, token: &str) -> Result<Vec<String>> {
         ";".into(),
         "new-tab".into(),
         "--title".into(),
-        "DeskImpulse window verification".into(),
+        title,
         path.into(),
         port.to_string(),
         token.into(),
