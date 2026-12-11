@@ -13,7 +13,7 @@ use std::{
     net::TcpListener,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender, SyncSender},
         Arc, RwLock,
     },
@@ -47,8 +47,15 @@ pub enum Event {
     Tabs(Vec<TabId>),
     Paused(bool),
 }
+struct QueuedAction { job: Job, revision: u64 }
+struct SettingsChange<'a>(&'a AtomicU64);
+impl<'a> SettingsChange<'a>{fn begin(revision:&'a AtomicU64)->Self{revision.fetch_add(1,Ordering::AcqRel);Self(revision)}}
+impl Drop for SettingsChange<'_>{fn drop(&mut self){self.0.fetch_add(1,Ordering::Release);}}
+fn revision_valid(current:u64,queued:u64)->bool{current==queued&&current%2==0}
 pub struct Client {
     pub jobs: SyncSender<Job>,
+    actions: SyncSender<QueuedAction>,
+    revision: Arc<AtomicU64>,
     pub events: Receiver<Event>,
     pub cancel: Arc<AtomicBool>,
     pub path: PathBuf,
@@ -59,7 +66,7 @@ pub struct Client {
 }
 impl Client {
     pub fn submit(&self, job: Job) -> bool {
-        self.jobs.try_send(job).is_ok()
+        if matches!(&job,Job::Run(..)|Job::RunUi(..)){ self.actions.try_send(QueuedAction{job,revision:self.revision.load(Ordering::Acquire)}).is_ok() } else {self.jobs.try_send(job).is_ok()}
     }
 }
 const UPDATE: u32 = 0x8001;
@@ -153,7 +160,7 @@ fn replace_hotkeys(
     }
     Ok(())
 }
-fn start_hotkeys(jobs: SyncSender<Job>, events: Sender<Event>) -> Result<HotService> {
+fn start_hotkeys(jobs: SyncSender<QueuedAction>, events: Sender<Event>, revision:Arc<AtomicU64>) -> Result<HotService> {
     let (tx, rx) = mpsc::channel();
     let (ready_tx, ready_rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -193,7 +200,8 @@ fn start_hotkeys(jobs: SyncSender<Job>, events: Sender<Event>) -> Result<HotServ
                         r.id == msg.wparam as i32 && !win::RECORDING.load(Ordering::Acquire)
                     }) {
                         let ctx = win::capture_invocation("hotkey");
-                        if jobs.try_send(Job::RunUi(r.action.clone(), ctx)).is_err() {
+                        let revision=revision.load(Ordering::Acquire);
+                        if revision%2==0 && jobs.try_send(QueuedAction{job:Job::RunUi(r.action.clone(), ctx),revision}).is_err() {
                             let _ = events.send(Event::Status("Action queue is full".into()));
                         }
                     }
@@ -327,23 +335,14 @@ fn worker(
     events: Sender<Event>,
     settings: Arc<RwLock<Arc<Settings>>>,
     hot: HotService,
-    cancel: Arc<AtomicBool>,
     path: PathBuf,
-    mut paused: bool,
+    paused_state: Arc<AtomicBool>,
+    revision: Arc<AtomicU64>,
 ) {
-    let mut platform = Windows::default();
     while let Ok(job) = rx.recv() {
-        let job = match job {
-            Job::RunUi(id, seed) => {
-                if seed.expired() {
-                    continue_run_rejected(None, &events, &id, "Queued shortcut expired");
-                    continue;
-                }
-                Job::Run(id, win::resolve_ui_invocation(seed), None)
-            }
-            other => other,
-        };
         let settings_job = matches!(&job, Job::Apply(_) | Job::Import(_));
+        let paused=paused_state.load(Ordering::Acquire);
+        let _change=if settings_job||matches!(&job,Job::Pause(_)){Some(SettingsChange::begin(&revision))}else{None};
         let result: Result<()> = (|| {
             match job {
                 Job::Apply(s) => {
@@ -377,7 +376,7 @@ fn worker(
                             .clone()
                     };
                     hot.set(triggers)?;
-                    paused = v;
+                    paused_state.store(v,Ordering::Release);
                     let _ = events.send(Event::Paused(v));
                 }
                 Job::Scan => {
@@ -397,11 +396,11 @@ fn worker(
                     let _ = events.send(Event::Status("Displays identified".into()));
                 }
                 Job::Tabs => {
+                    let scan_cancel=AtomicBool::new(false);
                     let c = Control {
-                        cancelled: &cancel,
+                        cancelled: &scan_cancel,
                         deadline: Instant::now() + Duration::from_secs(15),
                     };
-                    cancel.store(false, Ordering::Release);
                     let tabs = bridge::tabs(&c)?;
                     let _ = events.send(Event::Tabs(tabs));
                 }
@@ -415,8 +414,38 @@ fn worker(
                     bridge::unregister()?;
                     let _ = events.send(Event::Status("Native host unregistered".into()));
                 }
+                Job::Run(..)|Job::RunUi(..)=>bail!("Invocation routed to settings queue"),
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            let _ = events.send(if settings_job {
+                Event::ApplyFailed(e.to_string())
+            } else {
+                Event::Status(e.to_string())
+            });
+        }
+    }
+}
+fn action_worker(rx:Receiver<QueuedAction>,events:Sender<Event>,settings:Arc<RwLock<Arc<Settings>>>,cancel:Arc<AtomicBool>,paused_state:Arc<AtomicBool>,revision:Arc<AtomicU64>){
+    let mut platform=Windows::default();
+    while let Ok(queued)=rx.recv(){
+        let queued_revision=queued.revision;let job=queued.job;
+        let job = match job {
+            Job::RunUi(id, seed) => {
+                if seed.expired() {
+                    continue_run_rejected(None, &events, &id, "Queued shortcut expired");
+                    continue;
+                }
+                Job::Run(id, win::resolve_ui_invocation(seed), None)
+            }
+            other => other,
+        };
+
+        let result:Result<()>=(||{match job{
                 Job::RunUi(..) => bail!("UI invocation was not normalized"),
                 Job::Run(id, ctx, response) => {
+                    let paused=paused_state.load(Ordering::Acquire);
                     if (ctx.source == "cli" && win::invocation_expired(&ctx))
                         || (paused && ctx.source == "hotkey")
                     {
@@ -432,11 +461,13 @@ fn worker(
                         );
                         return Ok(());
                     }
+                    if !revision_valid(revision.load(Ordering::Acquire),queued_revision){continue_run_rejected(response,&events,&id,"Settings changed before action started");return Ok(())}
                     cancel.store(false, Ordering::Release);
                     let s = settings
                         .read()
                         .map_err(|_| anyhow!("Settings lock unavailable"))?
                         .clone();
+                    if !revision_valid(revision.load(Ordering::Acquire),queued_revision){continue_run_rejected(response,&events,&id,"Settings changed before action started");return Ok(())}
                     let out = engine::run(&mut platform, &s, &id, &ctx, &cancel);
                     if let Some(tx) = response {
                         let _ = tx.send(out.clone());
@@ -481,23 +512,18 @@ fn worker(
                         },
                     ));
                 }
-            }
-            Ok(())
-        })();
-        if let Err(e) = result {
-            let _ = events.send(if settings_job {
-                Event::ApplyFailed(e.to_string())
-            } else {
-                Event::Status(e.to_string())
-            });
-        }
+            _=>bail!("Settings job routed to invocation queue"),
+        } Ok(())})();
+        if let Err(e)=result{let _=events.send(Event::Status(e.to_string()));}
     }
 }
+
 fn endpoint_path() -> Result<PathBuf> {
     Ok(bridge::user_dir()?.join("instance.json"))
 }
 fn local_server(
-    jobs: SyncSender<Job>,
+    jobs: SyncSender<QueuedAction>,
+    revision: Arc<AtomicU64>,
     settings: Arc<RwLock<Arc<Settings>>>,
     visible: Arc<AtomicBool>,
     events: Sender<Event>,
@@ -518,13 +544,14 @@ fn local_server(
                 clients.fetch_sub(1, Ordering::AcqRel);
                 continue;
             }
-            let (clients, endpoint, jobs, settings, visible, events) = (
+            let (clients, endpoint, jobs, settings, visible, events, revision) = (
                 clients.clone(),
                 endpoint.clone(),
                 jobs.clone(),
                 settings.clone(),
                 visible.clone(),
                 events.clone(),
+                revision.clone(),
             );
             std::thread::spawn(move || {
                 struct ClientSlot(Arc<std::sync::atomic::AtomicUsize>);
@@ -570,7 +597,7 @@ fn local_server(
                             .ok_or_else(|| anyhow!("Action ID required"))?
                             .to_owned();
                         let (tx, rx) = mpsc::channel();
-                        jobs.try_send(Job::Run(id, win::snapshot_external("cli"), Some(tx)))
+                        jobs.try_send(QueuedAction{job:Job::Run(id, win::snapshot_external("cli"), Some(tx)),revision:revision.load(Ordering::Acquire)})
                             .map_err(|_| anyhow!("Action queue is full"))?;
                         let result = rx.recv_timeout(Duration::from_secs(300))?;
                         Ok(
@@ -653,7 +680,9 @@ pub fn main() -> Result<()> {
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(!args.iter().any(|a| a == "--tray"))),
     );
-    let (job_tx, job_rx) = mpsc::sync_channel(16);
+    let (job_tx, job_rx) = mpsc::sync_channel(8);
+    let (action_tx,action_rx)=mpsc::sync_channel(16);
+    let revision=Arc::new(AtomicU64::new(0));
     let (event_tx, event_rx) = mpsc::channel();
     let system_dark = win::system_dark();
     let theme_events = event_tx.clone();
@@ -668,7 +697,7 @@ pub fn main() -> Result<()> {
                 )));
             }
         })?;
-    let hot = start_hotkeys(job_tx.clone(), event_tx.clone())?;
+    let hot = start_hotkeys(action_tx.clone(), event_tx.clone(),revision.clone())?;
     let paused = match hot.set(initial.triggers.clone()) {
         Ok(()) => false,
         Err(e) => {
@@ -679,27 +708,23 @@ pub fn main() -> Result<()> {
     if recovered {
         let _ = event_tx.send(Event::Status("Recovered settings from backup".into()));
     }
+    let paused_state=Arc::new(AtomicBool::new(paused));
     let endpoint = local_server(
-        job_tx.clone(),
+        action_tx.clone(),
+        revision.clone(),
         settings.clone(),
         visible.clone(),
         event_tx.clone(),
     )?;
     let worker_path = path.clone();
-    let worker_cancel = cancel.clone();
-    std::thread::spawn(move || {
-        worker(
-            job_rx,
-            event_tx,
-            settings,
-            hot,
-            worker_cancel,
-            worker_path,
-            paused,
-        )
-    });
+    let (control_events,control_settings,control_paused,control_revision)=(event_tx.clone(),settings.clone(),paused_state.clone(),revision.clone());
+    std::thread::Builder::new().name("settings-worker".into()).spawn(move||worker(job_rx,control_events,control_settings,hot,worker_path,control_paused,control_revision))?;
+    let (action_cancel,action_revision)=(cancel.clone(),revision.clone());
+    std::thread::Builder::new().name("action-worker".into()).spawn(move||action_worker(action_rx,event_tx,settings,action_cancel,paused_state,action_revision))?;
     let client = Client {
         jobs: job_tx,
+        actions: action_tx,
+        revision,
         events: event_rx,
         cancel,
         path,
@@ -725,4 +750,19 @@ fn continue_run_rejected(
         let _ = tx.send(out.clone());
     }
     let _ = events.send(Event::Outcome(id.into(), out));
+}
+
+#[cfg(test)]mod dispatch_tests{
+    use super::*;
+    #[test]fn settings_transactions_invalidate_queued_actions(){
+        let rev=AtomicU64::new(0);assert!(revision_valid(rev.load(Ordering::Acquire),0));
+        {let _change=SettingsChange::begin(&rev);assert!(!revision_valid(rev.load(Ordering::Acquire),0));assert!(!revision_valid(1,1));}
+        assert!(!revision_valid(rev.load(Ordering::Acquire),0));assert!(revision_valid(rev.load(Ordering::Acquire),2));
+    }
+    #[test]fn action_queue_saturation_does_not_block_control_queue(){
+        let (jobs,control)=mpsc::sync_channel(1);let (actions,action_rx)=mpsc::sync_channel(1);let(_tx,events)=mpsc::channel();
+        let c=Client{jobs,actions,revision:Arc::new(AtomicU64::new(0)),events,cancel:Arc::new(AtomicBool::new(false)),path:PathBuf::new(),initial:Settings::default(),visible:Arc::new(AtomicBool::new(false)),paused:false,system_dark:false};
+        assert!(c.submit(Job::Run("a".into(),InvocationContext::default(),None)));assert!(!c.submit(Job::Run("b".into(),InvocationContext::default(),None)));
+        assert!(c.submit(Job::Pause(true)));assert!(matches!(control.try_recv().unwrap(),Job::Pause(true)));assert!(matches!(action_rx.try_recv().unwrap().job,Job::Run(..)));
+    }
 }

@@ -890,6 +890,7 @@ struct Desktop {
     system_dark: bool,
     quit: bool,
     shown: bool,
+    inventory_requested: bool,
     _tray: TrayIcon,
     open: MenuItem,
     pause: MenuItem,
@@ -946,7 +947,7 @@ impl Desktop {
         let draft = client.initial.clone();
         let paused = client.paused;
         let shown = client.visible.load(Ordering::Acquire);
-        let _ = client.submit(Job::Scan);
+        if shown {let _ = client.submit(Job::Scan);}
         Ok(Self {
             saved: draft.clone(),
             pending: None,
@@ -975,6 +976,7 @@ impl Desktop {
             system_dark: client_system_dark,
             quit: false,
             shown,
+            inventory_requested: shown,
             _tray: tray,
             open,
             pause,
@@ -1635,6 +1637,7 @@ impl eframe::App for Desktop {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
             if visible {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                if !self.inventory_requested {self.inventory_requested=self.client.submit(Job::Scan);}
             }
             self.shown = visible;
         }

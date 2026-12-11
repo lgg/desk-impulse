@@ -2,6 +2,8 @@
 
 Code audit, responsiveness and reliability update.
 
+- Isolate action execution from settings/control operations; invalidate queued actions on settings changes; defer window scans until settings are opened.
+
 - Remove full configuration cloning during UI rendering and action execution; skip rendering when hidden and use theme-change notifications.
 - Bound IPC read duration, make active browser reads cancellable, cap reconnect attempts and avoid unbounded child-process wait.
 

@@ -27,3 +27,5 @@ Window foreground restrictions and elevation/UIPI are OS-enforced. Native window
 ## Responsiveness regression gate
 
 The theme watcher uses registry change notifications rather than periodic repaint. The hidden viewport returns before drawing. Active IPC reads have absolute deadlines; cancellation is checked during active browser reads. Browser reconnect attempts are bounded; clicking the extension icon reconnects explicitly. Slow-peer and cancellation tests verify the read path. Physical resource measurements and real UAC/Chrome responsiveness remain to be measured.
+
+Control/action queue saturation and settings revision invalidation are covered by dispatch regressions. Tray-only startup defers inventory loading until the UI is opened.
