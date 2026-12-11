@@ -78,6 +78,7 @@ impl Probe {
         self.wait_with(
             elevated,
             c,
+            |socket| crate::security::verify_terminal_peer(socket, elevated).is_ok(),
             observe_host,
             |receipt, w| {
                 owner_matches(receipt)
@@ -93,6 +94,7 @@ impl Probe {
         self,
         elevated: bool,
         c: &Control<'_>,
+        authenticate: impl Fn(&std::net::TcpStream) -> bool,
         observe: impl Fn(&Receipt, Instant, &Control<'_>) -> Result<Window>,
         recheck: impl Fn(&Receipt, &Window) -> bool,
         live: impl Fn(&Window) -> bool,
@@ -121,7 +123,7 @@ impl Probe {
             else {
                 continue;
             };
-            if receipt.token != self.token {
+            if receipt.token != self.token || !authenticate(&socket) {
                 continue;
             }
             ensure!(
@@ -325,7 +327,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(3),
         };
         let result = probe
-            .wait_with(false, &c, |_, _, _| Ok(window()), |_, _| true, |_| true)
+            .wait_with(false, &c, |_| true, |_, _, _| Ok(window()), |_, _| true, |_| true)
             .unwrap();
         assert_eq!(result.id.handle, 10);
         writer.join().unwrap();
@@ -352,7 +354,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(3),
         };
         assert!(probe
-            .wait_with(false, &c, |_, _, _| Ok(window()), |_, _| false, |_| true)
+            .wait_with(false, &c, |_| true, |_, _, _| Ok(window()), |_, _| false, |_| true)
             .is_err());
         let mut ack = [0u8; 1];
         assert_ne!(socket.read(&mut ack).ok(), Some(1));
@@ -381,12 +383,46 @@ mod tests {
             .wait_with(
                 false,
                 &c,
+                |_| true,
                 |_, _, _| panic!("pre-existing window must not be observed as a launch"),
                 |_, _| panic!("pre-existing window must not be acknowledged"),
                 |_| panic!("pre-existing window must not be returned"),
             )
             .is_err());
     }
+    #[test]
+    fn correct_nonce_does_not_override_rejected_peer_identity() {
+        use std::{net::TcpStream, sync::atomic::AtomicBool};
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let probe = Probe {
+            listener,
+            token: "test".into(),
+            before: vec![],
+            args: vec![],
+        };
+        let mut socket = TcpStream::connect(address).unwrap();
+        let mut bytes = serde_json::to_vec(&receipt()).unwrap();
+        bytes.push(b'\n');
+        socket.write_all(&bytes).unwrap();
+        let stop = AtomicBool::new(false);
+        let c = Control {
+            cancelled: &stop,
+            deadline: Instant::now() + Duration::from_millis(150),
+        };
+        assert!(probe
+            .wait_with(
+                false,
+                &c,
+                |_| false,
+                |_, _, _| panic!("unauthorized peer must not be observed"),
+                |_, _| panic!("unauthorized peer must not be acknowledged"),
+                |_| panic!("unauthorized peer must not be returned"),
+            )
+            .is_err());
+    }
+
     #[test]
     fn cancellation_and_expired_deadline_stop_listener_without_peer() {
         use std::sync::atomic::AtomicBool;

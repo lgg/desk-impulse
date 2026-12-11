@@ -229,6 +229,39 @@ fn tcp_owner(socket: &TcpStream) -> Result<u32> {
     Err(anyhow!("TCP owner table changed repeatedly"))
 }
 
+fn authorized_probe_context(own: &Context, peer: &Context, elevated: bool) -> bool {
+    normal_runtime(own)
+        && same_account(own, peer)
+        && !peer.restricted
+        && !peer.app_container
+        && peer.elevated == elevated
+        && if elevated {
+            peer.integrity == 0x3000
+        } else {
+            normal_runtime(peer)
+        }
+}
+
+pub fn verify_terminal_peer(socket: &TcpStream, elevated: bool) -> Result<()> {
+    let pid = tcp_owner(socket)?;
+    let own = open_process(std::process::id())?;
+    let peer = open_process(pid)?;
+    let expected = std::env::current_exe()?.with_file_name(crate::terminal_protocol::PROBE_NAME);
+    let image = win::process_image(peer.0)
+        .ok_or_else(|| anyhow!("Terminal helper image unavailable"))?;
+    ensure!(
+        std::fs::canonicalize(image)? == std::fs::canonicalize(expected)?
+            && process_live(&peer)
+            && authorized_probe_context(&context(&own)?, &context(&peer)?, elevated),
+        "Terminal helper identity or privilege mismatch"
+    );
+    ensure!(
+        tcp_owner(socket)? == pid && process_live(&peer),
+        "Terminal helper connection owner changed"
+    );
+    Ok(())
+}
+
 pub fn verify_local_peer(socket: &TcpStream, expected: Option<(u32, u64)>) -> Result<()> {
     let pid = tcp_owner(socket)?;
     let own = open_process(std::process::id())?;
@@ -289,6 +322,23 @@ mod tests {
         peer = medium();
         peer.app_container = true;
         assert!(!authorized_context(&own, &peer));
+    }
+
+    #[test]
+    fn terminal_helper_must_match_requested_privilege_and_account() {
+        let own = medium();
+        let mut peer = medium();
+        assert!(authorized_probe_context(&own, &peer, false));
+        assert!(!authorized_probe_context(&own, &peer, true));
+        peer.elevated = true;
+        peer.integrity = 0x3000;
+        assert!(authorized_probe_context(&own, &peer, true));
+        assert!(!authorized_probe_context(&own, &peer, false));
+        peer.session += 1;
+        assert!(!authorized_probe_context(&own, &peer, true));
+        peer.session = own.session;
+        peer.restricted = true;
+        assert!(!authorized_probe_context(&own, &peer, true));
     }
 
     #[test]

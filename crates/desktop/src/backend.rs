@@ -327,6 +327,12 @@ fn smart_placement_verified(
     !actual.minimized
         && !actual.maximized
         && actual.display == target.id
+        && actual.rect.valid()
+        && target.work.contains([actual.rect.x, actual.rect.y])
+        && target.work.contains([
+            actual.rect.x + actual.rect.w - 1,
+            actual.rect.y + actual.rect.h - 1,
+        ])
         && verified_native_geometry(actual, rect, before)
         && same_display_topology(before, after)
 }
@@ -1756,6 +1762,10 @@ mod recovered_audit_regressions {
         window.display = "other".into();
         assert!(!smart_placement_verified(&window, rect, &display, &before, &before));
         window.display = display.id.clone();
+        let edge = Rect { x: 0, y: 0, w: 200, h: 100 };
+        window.rect = Rect { x: -1, ..edge };
+        assert!(!smart_placement_verified(&window, edge, &display, &before, &before));
+        window.rect = rect;
         let changed = vec![Display { dpi: 144, ..display.clone() }];
         assert!(!smart_placement_verified(&window, rect, &display, &before, &changed));
     }

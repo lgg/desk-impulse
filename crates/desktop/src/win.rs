@@ -215,6 +215,24 @@ impl Drop for Owned {
         }
     }
 }
+pub fn process_image(handle: Handle) -> Option<std::path::PathBuf> {
+    let mut buffer = vec![0u16; 1024];
+    loop {
+        let mut len = buffer.len() as u32;
+        // SAFETY: the owned process handle is supplied by the caller and the
+        // UTF-16 buffer is writable for the requested length.
+        if unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut len) } != 0 {
+            return Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(
+                buffer.get(..len as usize)?,
+            )));
+        }
+        if unsafe { GetLastError() } != 122 || buffer.len() >= 32768 {
+            return None;
+        }
+        buffer.resize((buffer.len() * 2).min(32768), 0);
+    }
+}
+
 fn process(pid: u32) -> Option<(u64, String, Option<bool>)> {
     unsafe {
         let p = Owned(OpenProcess(0x1000, 0, pid));
@@ -230,17 +248,9 @@ fn process(pid: u32) -> Option<(u64, String, Option<bool>)> {
         if GetProcessTimes(p.0, &mut c, &mut e, &mut k, &mut u) == 0 {
             return None;
         }
-        let mut buf = vec![0u16; 1024];
-        let exe = loop {
-            let mut len = buf.len() as u32;
-            if QueryFullProcessImageNameW(p.0, 0, buf.as_mut_ptr(), &mut len) != 0 {
-                break String::from_utf16_lossy(&buf[..len as usize]);
-            }
-            if GetLastError() != 122 || buf.len() >= 32768 {
-                break String::new();
-            }
-            buf.resize((buf.len() * 2).min(32768), 0);
-        };
+        let exe = process_image(p.0)
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let mut tok = 0;
         let elevated = if OpenProcessToken(p.0, 8, &mut tok) != 0 {
             let tok = Owned(tok);

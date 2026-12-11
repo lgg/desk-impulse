@@ -95,7 +95,11 @@ pub fn publish_endpoint(path: &std::path::Path, endpoint: &Endpoint) -> Result<(
     result.and(cleanup)
 }
 fn read_descriptor(path: &std::path::Path) -> Result<Endpoint> {
-    descriptor_from_file(&fs::File::open(path)?)
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+        .open(path)?;
+    descriptor_from_file(&file)
 }
 fn descriptor_from_file(file: &fs::File) -> Result<Endpoint> {
     let meta = file.metadata()?;
