@@ -1,3 +1,12 @@
+# DeskImpulse v0.1.11
+
+- Standard Windows Terminal launches without custom arguments now request a new window with the user's default profile and a temporary verification tab. Its console helper obtains the exact Terminal HWND through the Win32 console owner relation, including when the launcher delegates to an existing Terminal process.
+- Confirm the receipt against a fresh loopback token, helper version, pre-launch top-level handle inventory, live owner relation, process birth, executable family and requested elevation. Never infer identity from title, foreground, timing or the difference between window lists.
+- Direct/custom launches retain their original process-identity path and custom arguments. Unsupported console-owner behavior or failed verification remains partial; no guessed window is moved.
+- Package and verify the version-matched console helper in the portable ZIP. Add regression tests for direct and delegated correlation, stale/wrong identities, token/transport, pre-existing windows, cancellation and timeout.
+
+[Release availability](https://github.com/lgg/desk-impulse/releases/tag/v0.1.11) is determined by the published tag and assets. Interactive Terminal/UAC acceptance remains in issue #29.
+
 # DeskImpulse v0.1.10
 
 - Reject incomplete Win32 window enumeration in action selection, launch correlation, conditions and inventory publication.
