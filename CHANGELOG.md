@@ -4,6 +4,7 @@
 - Recheck the Terminal host's user and session; pass a specified starting directory to the default tab, and keep explicit executable paths on the direct launch path.
 - Use only the created tab identity returned by Chrome, distinguish clipboard close failures from success, and correct workspace coordinates for tool windows.
 - Cancel recording when the draft shortcut disappears. Add regression cases for the affected decisions.
+- Verify smart positioning after mutation, bound workflow preparation, guard action deletion across all output dependencies, prune proven stale Chrome descriptors by handle, report unobservable shell command completion as partial, and reject stale display rebinding choices.
 - This is an incomplete audit candidate; see docs/AUDIT-2026-12-12.md. No new Windows CI or physical acceptance claimed.
 
 # DeskImpulse v0.1.11

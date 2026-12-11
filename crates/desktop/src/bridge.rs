@@ -7,6 +7,7 @@ use std::{
     fs,
     io::{self, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
+    os::windows::{fs::{MetadataExt, OpenOptionsExt}, io::AsRawHandle},
     path::PathBuf,
     sync::mpsc,
     time::{Duration, Instant},
@@ -94,10 +95,12 @@ pub fn publish_endpoint(path: &std::path::Path, endpoint: &Endpoint) -> Result<(
     result.and(cleanup)
 }
 fn read_descriptor(path: &std::path::Path) -> Result<Endpoint> {
-    let file = fs::File::open(path)?;
+    descriptor_from_file(&fs::File::open(path)?)
+}
+fn descriptor_from_file(file: &fs::File) -> Result<Endpoint> {
     let meta = file.metadata()?;
     ensure!(
-        meta.is_file() && meta.len() <= 4096,
+        meta.is_file() && meta.file_attributes() & 0x400 == 0 && meta.len() <= 4096,
         "Invalid endpoint file"
     );
     let mut bytes = Vec::new();
@@ -126,10 +129,18 @@ fn endpoints_in(root: &std::path::Path) -> Result<Vec<Endpoint>> {
         if ent.path().extension().and_then(|x| x.to_str()) != Some("json") {
             continue;
         }
-        let endpoint = read_descriptor(&ent.path())?;
+        let path = ent.path();
+        let endpoint = match read_descriptor(&path) {
+            Ok(endpoint) => endpoint,
+            Err(error) if error.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => continue,
+            Err(error) => return Err(error),
+        };
         if endpoint.checked_live()? {
             ensure!(list.len() < 128, "Too many live browser endpoints");
             list.push(endpoint);
+        } else if let Some(live) = prune_stale_descriptor(&path)? {
+            ensure!(list.len() < 128, "Too many live browser endpoints");
+            list.push(live);
         }
     }
     list.sort_by(|a, b| (&a.profile, a.port).cmp(&(&b.profile, b.port)));
@@ -141,6 +152,44 @@ fn endpoints_in(root: &std::path::Path) -> Result<Vec<Endpoint>> {
             && a.profile == b.profile
     });
     Ok(list)
+}
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetFileInformationByHandle(
+        file: *mut std::ffi::c_void,
+        class: u32,
+        info: *const std::ffi::c_void,
+        len: u32,
+    ) -> i32;
+}
+
+// DELETE access plus no write/delete sharing protects the exact descriptor while
+// it is re-read. Disposition is set on that handle, never on a reused pathname.
+fn prune_stale_descriptor(path: &std::path::Path) -> Result<Option<Endpoint>> {
+    let file = match fs::OpenOptions::new()
+        .access_mode(0x8001_0000)
+        .share_mode(1)
+        .custom_flags(0x0020_0000)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let endpoint = descriptor_from_file(&file)?;
+    if endpoint.checked_live()? {
+        return Ok(Some(endpoint));
+    }
+    let delete = 1u8;
+    // SAFETY: the live file handle has DELETE access; FileDispositionInfo
+    // accepts a one-byte BOOLEAN read synchronously by the OS.
+    let ok = unsafe {
+        SetFileInformationByHandle(file.as_raw_handle(), 4, (&delete as *const u8).cast(), 1)
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(None)
 }
 pub fn send(e: &Endpoint, body: Value, timeout: Duration) -> Result<Value> {
     send_inner(e, body, Instant::now() + timeout, None)
@@ -706,7 +755,7 @@ pub fn native_host(origin: &str) -> Result<()> {
         "Browser disconnected during handshake"
     );
     let endpoint = Endpoint::new(listener.local_addr()?.port(), profile.clone())?;
-    let path = dir()?.join(format!("{profile}-{}.json", std::process::id()));
+    let path = dir()?.join(format!("{profile}-{}-{}.json", endpoint.pid, endpoint.started));
     publish_endpoint(&path, &endpoint)?;
     struct Cleanup(PathBuf);
     impl Drop for Cleanup {
@@ -1065,6 +1114,13 @@ mod endpoint_tests {
         let found = endpoints_in(&root).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].profile, "live");
+        assert!(!root.join("stale.json").exists());
+        assert!(root.join("live.json").exists());
+        let replaced = root.join("replaced.json");
+        publish_endpoint(&replaced, &stale).unwrap();
+        publish_endpoint(&replaced, &live).unwrap();
+        assert_eq!(prune_stale_descriptor(&replaced).unwrap().unwrap().token, live.token);
+        assert!(replaced.exists());
         fs::write(root.join("broken.json"), b"broken").unwrap();
         assert!(endpoints_in(&root).is_err());
         fs::remove_dir_all(root).unwrap();

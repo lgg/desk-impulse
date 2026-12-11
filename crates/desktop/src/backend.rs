@@ -307,11 +307,28 @@ fn move_near(w: &Window, p: &Placement, ctx: &InvocationContext, c: &Control<'_>
         same_display_topology(&displays, &win::displays()?),
         "Placement display topology changed"
     );
-    win::place(
-        &w.id,
-        geometry::near_cursor(d.work, cursor, size, p.center),
-        c,
-    )
+    let rect = geometry::near_cursor(d.work, cursor, size, p.center);
+    win::place(&w.id, rect, c)?;
+    let actual = native_observation(&w.id)
+        .ok_or_else(|| anyhow!("Placed window identity changed"))?;
+    ensure!(
+        smart_placement_verified(&actual, rect, &d, &displays, &win::displays()?),
+        "Smart placement could not be verified"
+    );
+    interrupted(c)
+}
+fn smart_placement_verified(
+    actual: &Window,
+    rect: Rect,
+    target: &Display,
+    before: &[Display],
+    after: &[Display],
+) -> bool {
+    !actual.minimized
+        && !actual.maximized
+        && actual.display == target.id
+        && verified_native_geometry(actual, rect, before)
+        && same_display_topology(before, after)
 }
 fn launch(exe: &str, args: &[String], cwd: &str, elevated: bool) -> Result<Option<Launched>> {
     if elevated {
@@ -324,6 +341,10 @@ fn launch(exe: &str, args: &[String], cwd: &str, elevated: bool) -> Result<Optio
         cmd.current_dir(cwd);
     }
     Ok(Some(Launched::Child(cmd.spawn()?)))
+}
+fn unobserved_command_launch() -> Outcome {
+    Outcome::new(Status::Partial, "Windows accepted command; completion is unverified")
+        .with_diagnostic(DiagnosticCode::CommandUnverified)
 }
 enum Launched {
     Child(std::process::Child),
@@ -448,6 +469,22 @@ fn workflow_layout_targets(
     }
     Ok(result)
 }
+fn prepare_limited<I, T>(
+    items: impl IntoIterator<Item = I>,
+    limit: usize,
+    mut prepare: impl FnMut(I) -> Result<Option<T>>,
+) -> Result<Vec<T>> {
+    let mut result = Vec::new();
+    for item in items {
+        if result.len() >= limit {
+            break;
+        }
+        if let Some(value) = prepare(item)? {
+            result.push(value);
+        }
+    }
+    Ok(result)
+}
 impl Windows {
     fn commit_undo(&mut self, displays: Vec<Display>, entries: Vec<UndoEntry>) {
         if !entries.is_empty() {
@@ -511,11 +548,9 @@ impl Windows {
     ) -> Result<Outcome> {
         let (display, displays) = target;
         let ids = workflow_layout_targets(selection, outputs)?;
-        let mixed = ids.iter().any(|id| matches!(id, LayoutWindow::Browser(_)));
         let live = win::windows()?;
         let needle = selection.executable_filter.to_lowercase();
-        let mut prepared = Vec::new();
-        for id in ids {
+        let prepared = prepare_limited(ids, selection.count, |id| {
             interrupted(c)?;
             match id {
                 LayoutWindow::Native(id) => {
@@ -523,33 +558,36 @@ impl Windows {
                         .iter()
                         .find(|w| w.id == id)
                         .ok_or_else(|| anyhow!("Workflow output window is no longer live"))?;
-                    if mixed {
-                        ensure!(
-                            !w.executable.is_empty() && basename(&w.executable) != "chrome.exe",
-                            "Native Chrome output cannot be mixed with browser window IDs"
-                        );
-                    }
-                    if (selection.include_minimized || !w.minimized)
-                        && (needle.is_empty() || w.executable.to_lowercase().contains(&needle))
-                    {
-                        prepared.push(PreparedLayout::Native(w.clone()));
-                    }
+                    Ok(((selection.include_minimized || !w.minimized)
+                        && (needle.is_empty() || w.executable.to_lowercase().contains(&needle)))
+                        .then(|| PreparedLayout::Native(w.clone())))
                 }
                 LayoutWindow::Browser(tab) => {
                     if !needle.is_empty() && !"chrome.exe".contains(&needle) {
-                        continue;
+                        return Ok(None);
                     }
                     let endpoint = bridge::layout_endpoint(&tab, c)?;
                     let original = bridge::layout_snapshot(&endpoint, &tab, &displays, c)?;
-                    prepared.push(PreparedLayout::Browser(Box::new(PreparedBrowserLayout {
+                    Ok(Some(PreparedLayout::Browser(Box::new(PreparedBrowserLayout {
                         tab,
                         endpoint,
                         original,
-                    })));
+                    }))))
                 }
             }
+        })?;
+        let mixed = prepared.iter().any(|w| matches!(w, PreparedLayout::Browser(_)));
+        if mixed {
+            ensure!(
+                prepared.iter().all(|w| match w {
+                    PreparedLayout::Native(w) => {
+                        !w.executable.is_empty() && basename(&w.executable) != "chrome.exe"
+                    }
+                    PreparedLayout::Browser(_) => true,
+                }),
+                "Native Chrome output cannot be mixed with browser window IDs"
+            );
         }
-        prepared.truncate(selection.count);
         ensure!(
             displays.iter().any(|d| d == &display)
                 && same_display_topology(&displays, &win::displays()?),
@@ -740,7 +778,7 @@ impl Windows {
                         interrupted(c)?;
                         return Ok(Outcome::new(
                             Status::Partial,
-                            format!("Process started but window was not verified: {e}"),
+                            format!("Windows accepted launch but window was not verified: {e}"),
                         )
                         .with_diagnostic(DiagnosticCode::LaunchUnverified));
                     }
@@ -773,11 +811,9 @@ impl Windows {
                 elevated,
             } => {
                 interrupted(c)?;
-                let mut p = launch(executable, args, cwd, *elevated)?.ok_or_else(|| {
-                    anyhow!(
-                        "Command launch has no observable process; completion cannot be verified"
-                    )
-                })?;
+                let Some(mut p) = launch(executable, args, cwd, *elevated)? else {
+                    return Ok(unobserved_command_launch());
+                };
                 loop {
                     if let Err(status) = c.check() {
                         let mut terminated = false;
@@ -1684,5 +1720,52 @@ mod checked_snapshot_tests {
         w.rect = rect;
         w.display = "wrong".into();
         assert!(!verified_native_geometry(&w, rect, &[display]));
+    }
+}
+
+#[cfg(test)]
+mod recovered_audit_regressions {
+    use super::*;
+    #[test]
+    fn bounded_preparation_skips_filtered_items_without_touching_excess() {
+        let mut calls = Vec::new();
+        let result = prepare_limited(0..8, 2, |n| {
+            calls.push(n);
+            ensure!(n < 4, "must not prepare unselected output");
+            Ok((n % 2 == 1).then_some(n))
+        }).unwrap();
+        assert_eq!(result, vec![1, 3]);
+        assert_eq!(calls, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn smart_placement_requires_final_monitor_state_and_topology() {
+        let rect = Rect { x: 10, y: 10, w: 200, h: 100 };
+        let display = Display {
+            id: "target".into(),
+            area: Rect { x: 0, y: 0, w: 800, h: 600 },
+            work: Rect { x: 0, y: 0, w: 800, h: 600 },
+            ..Default::default()
+        };
+        let before = vec![display.clone()];
+        let mut window = Window { rect, display: display.id.clone(), resizable: true, ..Default::default() };
+        assert!(smart_placement_verified(&window, rect, &display, &before, &before));
+        window.maximized = true;
+        assert!(!smart_placement_verified(&window, rect, &display, &before, &before));
+        window.maximized = false;
+        window.display = "other".into();
+        assert!(!smart_placement_verified(&window, rect, &display, &before, &before));
+        window.display = display.id.clone();
+        let changed = vec![Display { dpi: 144, ..display.clone() }];
+        assert!(!smart_placement_verified(&window, rect, &display, &before, &changed));
+    }
+
+    #[test]
+    fn accepted_command_without_process_is_partial_not_failure_or_success() {
+        let outcome = unobserved_command_launch();
+        assert_eq!(outcome.status, Status::Partial);
+        assert_eq!(outcome.diagnostic, Some(DiagnosticCode::CommandUnverified));
+        assert!(outcome.output.is_none());
+        assert!(outcome.redacted().message.contains("completion could not be verified"));
     }
 }

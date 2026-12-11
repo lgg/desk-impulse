@@ -1181,6 +1181,9 @@ impl Desktop {
                 Event::Inventory(w, d, icons) => {
                     self.windows = w;
                     self.displays = d;
+                    self.rebind.retain(|old, new| {
+                        eligible_rebind(&self.draft, &self.displays, old, new)
+                    });
                     self.icons.retain(|exe, _| icons.contains_key(exe));
                     for (exe, bytes) in icons
                         .into_iter()
@@ -1368,7 +1371,10 @@ impl Desktop {
             self.draft.actions.push(a);
         }
         if delete {
-            if self.draft.actions.iter().any(|a|matches!(&a.action,Action::Workflow{steps} if steps.iter().any(|s|s.action==id))||matches!(&a.action,Action::Arrange{selection,..} if selection.outputs.contains(&id))){self.status=t("Remove this action from dependent workflows and layouts first");}else{self.draft.actions.remove(index);self.draft.triggers.retain(|t|t.action!=id);self.action=None;}
+            match self.draft.remove_action(&id) {
+                Ok(()) => self.action = None,
+                Err(_) => self.status = t("Remove this action from dependent workflows and layouts first"),
+            }
         }
         if run {
             self.submit(Job::RunUi(id, win::capture_ui_invocation()));
@@ -1555,6 +1561,9 @@ impl Desktop {
             ui.push_id(&id, |ui| {
                 ui.label(format!("{name} · {}", t("Disconnected")));
                 let value = self.rebind.entry(id.clone()).or_default();
+                if !eligible_rebind(&self.draft, &self.displays, &id, value) {
+                    value.clear();
+                }
                 egui::ComboBox::from_id_salt("rebind")
                     .selected_text(display_name(value, &self.draft, &self.displays))
                     .show_ui(ui, |ui| {
@@ -1567,7 +1576,7 @@ impl Desktop {
                     });
                 if ui
                     .add_enabled(
-                        !value.is_empty(),
+                        eligible_rebind(&self.draft, &self.displays, &id, value),
                         egui::Button::new(t("Rebind display and dependent actions")),
                     )
                     .clicked()
@@ -1901,6 +1910,16 @@ impl eframe::App for Desktop {
     }
 }
 
+fn eligible_rebind(settings: &Settings, displays: &[Display], old: &str, new: &str) -> bool {
+    !new.is_empty()
+        && !new.starts_with("session:")
+        && old != new
+        && settings.display_names.contains_key(old)
+        && !settings.display_names.contains_key(new)
+        && !displays.iter().any(|d| d.id == old)
+        && displays.iter().filter(|d| d.id == new).count() == 1
+}
+
 fn needs_quit_confirmation(dirty: bool, pending: bool) -> bool {
     dirty || pending
 }
@@ -1984,5 +2003,21 @@ mod quit_regression {
         assert!(needs_quit_confirmation(true, false));
         assert!(needs_quit_confirmation(false, true));
         assert!(needs_quit_confirmation(true, true));
+    }
+}
+
+#[cfg(test)]
+mod rebind_selection_tests {
+    use super::*;
+    #[test]
+    fn stale_or_duplicate_display_cannot_receive_rebinding() {
+        let mut s = Settings::default();
+        s.display_names.insert("old".into(), "Old".into());
+        let target = Display { id: "new".into(), ..Default::default() };
+        assert!(eligible_rebind(&s, std::slice::from_ref(&target), "old", "new"));
+        assert!(!eligible_rebind(&s, &[], "old", "new"));
+        assert!(!eligible_rebind(&s, &[target.clone(), target.clone()], "old", "new"));
+        s.display_names.insert("new".into(), "Already named".into());
+        assert!(!eligible_rebind(&s, &[target], "old", "new"));
     }
 }
