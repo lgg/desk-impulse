@@ -18,3 +18,5 @@ Do not implement #15–#17 in v0.1.0 beyond the required extensible contracts. D
 The CI source-policy scan catches common forbidden Rust bypass attributes and unfinished macros. Passing that scan does not certify comment semantics; reviewers must inspect the associated implementation and evidence.
 
 For every OS transaction, check both the forward operation and rollback result; if rollback cannot be proved, block affected execution rather than reporting previous state retained. Reject incomplete discovery before fallback creation. A cross-process identity check is not atomic with the subsequent mutation; never imply otherwise in comments or release notes. Tests may mock OS calls but must invoke the production transaction/decision path.
+
+Distinguish desired state from effective state after an OS failure; queued work must recheck effective availability. Do not separately predict a side effect that a native operation can report directly. Keep authorization metadata in one bounded atomic record; report cleanup failures and do not infer authorization from a stale duplicate file. A bounded event count is not a byte-size bound.

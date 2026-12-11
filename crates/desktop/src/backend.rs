@@ -108,6 +108,11 @@ fn matches(w: &Window, exe: &str, elevated: bool) -> bool {
             || (!wanted.contains('.') && candidate == format!("{wanted}.exe"))
             || (wanted == "wt.exe" && candidate == "windowsterminal.exe"))
 }
+fn existing_placement(placement:Option<&Placement>,effect:win::FocusEffect)->Option<&Placement>{placement.filter(|p|p.move_existing&&effect==win::FocusEffect::Activated)}
+fn window_placement_partial(w:&Window)->Outcome{
+    let mut out=Outcome::new(Status::Partial,"Window selected or launched; placement not verified").with_diagnostic(DiagnosticCode::WindowPlacementUnverified);
+    if win::valid(&w.id){out=out.with_output(Output::Window(w.id.clone()));}out
+}
 fn move_near(w: &Window, p: &Placement, ctx: &InvocationContext, c: &Control<'_>) -> Result<()> {
     let d = target(&p.display, ctx, Some(w))?;
     let size = p.size.unwrap_or([w.rect.w, w.rect.h]);
@@ -276,12 +281,9 @@ impl Windows {
                 placement,
             } => {
                 let w = selected(window, ctx, o)?;
-                let minimizing = *toggle && win::is_foreground(&w.id);
-                win::focus(&w.id, *toggle, c)?;
-                if let Some(p) = placement {
-                    if p.move_existing && !minimizing {
-                        move_near(&w, p, ctx, c)?;
-                    }
+                let effect=win::focus(&w.id,*toggle,c)?;
+                if let Some(p)=existing_placement(placement.as_ref(),effect){
+                    if move_near(&w,p,ctx,c).is_err(){interrupted(c)?;return Ok(window_placement_partial(&w));}
                 }
                 Ok(Outcome::success("Window action completed").with_output(Output::Window(w.id)))
             }
@@ -301,12 +303,9 @@ impl Windows {
                         .chain(before.iter())
                         .find(|w| matches(w, executable, *elevated));
                     if let Some(w) = found {
-                        let minimizing = *mode == LaunchMode::Toggle && win::is_foreground(&w.id);
-                        win::focus(&w.id, *mode == LaunchMode::Toggle, c)?;
-                        if let Some(p) = placement {
-                            if p.move_existing && !minimizing {
-                                move_near(w, p, ctx, c)?;
-                            }
+                        let effect=win::focus(&w.id,*mode==LaunchMode::Toggle,c)?;
+                        if let Some(p)=existing_placement(placement.as_ref(),effect){
+                            if move_near(w,p,ctx,c).is_err(){interrupted(c)?;return Ok(window_placement_partial(w));}
                         }
                         return Ok(Outcome::success("Existing window selected")
                             .with_output(Output::Window(w.id.clone())));
@@ -335,10 +334,8 @@ impl Windows {
                         .with_diagnostic(DiagnosticCode::LaunchUnverified));
                     }
                 };
-                if let Some(p) = placement {
-                    move_near(&w, p, ctx, c)?;
-                }
-                win::focus(&w.id, false, c)?;
+                if let Some(p)=placement{if move_near(&w,p,ctx,c).is_err(){interrupted(c)?;return Ok(window_placement_partial(&w));}}
+                if win::focus(&w.id,false,c).is_err(){interrupted(c)?;let mut out=Outcome::new(Status::Partial,"Application launched but focus not verified").with_diagnostic(DiagnosticCode::LaunchFocusUnverified);if win::valid(&w.id){out=out.with_output(Output::Window(w.id));}return Ok(out);}
                 Ok(Outcome::success("New application window verified")
                     .with_output(Output::Window(w.id)))
             }
@@ -712,5 +709,18 @@ impl Platform for Windows {
             outcome.diagnostic = Some(code);
         }
         outcome
+    }
+}
+
+#[cfg(test)]
+mod focus_effect_tests{
+    use super::*;
+    #[test]fn verified_minimize_never_selects_existing_window_placement(){
+        let mut p=Placement{display:DisplayTarget::Cursor,size:Some([800,600]),center:true,move_existing:true};
+        assert!(existing_placement(Some(&p),win::FocusEffect::Minimized).is_none());
+        assert_eq!(existing_placement(Some(&p),win::FocusEffect::Activated),Some(&p));
+        p.move_existing=false;
+        assert!(existing_placement(Some(&p),win::FocusEffect::Activated).is_none());
+        assert!(existing_placement(None,win::FocusEffect::Activated).is_none());
     }
 }

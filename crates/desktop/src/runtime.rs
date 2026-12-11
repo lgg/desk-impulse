@@ -76,8 +76,8 @@ struct EventState {
 #[derive(Clone, Default)]
 pub struct EventBus(Arc<Mutex<EventState>>);
 impl EventBus {
-    // All non-history events are latest-value state notifications. Never accumulate
-    // unbounded copies of inventories/settings while the UI is hidden or busy.
+    // Coalesce state notifications by variant; bound pending outcomes by MAX_OUTCOMES.
+    // This bounds queued event count, not the size of an individual inventory.
     pub fn send(&self, event: Event) -> std::result::Result<(), ()> {
         let (wake, removed) = {
             let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -197,9 +197,11 @@ struct HotService {
     tx: SyncSender<HotCommand>,
     thread: u32,
     blocked: Arc<AtomicBool>,
+    alive:Arc<AtomicBool>,
 }
 impl HotService {
     fn set(&self, triggers: Vec<TriggerSpec>) -> Result<()> {
+        ensure!(self.alive.load(Ordering::Acquire),"Hotkey message thread exited");
         let (tx, rx) = mpsc::channel();
         let deadline = Instant::now() + Duration::from_secs(3);
         if self
@@ -222,6 +224,7 @@ impl HotService {
                 }
                 if result.is_ok() {
                     self.blocked.store(false, Ordering::Release);
+                    if !self.alive.load(Ordering::Acquire){self.blocked.store(true,Ordering::Release);bail!("Hotkey message thread exited");}
                 }
                 result
             }
@@ -235,11 +238,11 @@ impl HotService {
 impl Drop for HotService {
     fn drop(&mut self) {
         self.blocked.store(true, Ordering::Release);
-        unsafe {
-            win::PostThreadMessageW(self.thread, 0x12, 0, 0);
-        }
+        if self.alive.load(Ordering::Acquire){unsafe{win::PostThreadMessageW(self.thread,0x12,0,0);}}
     }
 }
+struct HotLoopGuard{alive:Arc<AtomicBool>,blocked:Arc<AtomicBool>,events:EventBus}
+impl Drop for HotLoopGuard{fn drop(&mut self){self.alive.store(false,Ordering::Release);self.blocked.store(true,Ordering::Release);let _=self.events.send(Event::Paused(true));}}
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Registration {
     id: i32,
@@ -392,9 +395,11 @@ fn start_hotkeys(
     let (ready_tx, ready_rx) = mpsc::channel();
     let blocked = Arc::new(AtomicBool::new(true));
     let thread_blocked = blocked.clone();
+    let alive=Arc::new(AtomicBool::new(true));let thread_alive=alive.clone();
     std::thread::Builder::new()
         .name("hotkey-message-loop".into())
         .spawn(move || {
+            let _guard=HotLoopGuard{alive:thread_alive,blocked:thread_blocked.clone(),events:events.clone()};
             let mut msg = win::Msg::default();
             unsafe {
                 win::PeekMessageW(&mut msg, 0, 0, 0, 0);
@@ -484,11 +489,8 @@ fn start_hotkeys(
                     },
                 }
             }
-            for r in active.values() {
-                unsafe {
-                    win::UnregisterHotKey(0, r.id);
-                }
-            }
+            thread_blocked.store(true,Ordering::Release);
+            for r in active.values(){if !api.unregister(r.id){let _=events.send(Event::Status("Shortcut cleanup incomplete; message thread is exiting".into()));}}
             drop(hook);
         })?;
     let thread = ready_rx
@@ -498,6 +500,7 @@ fn start_hotkeys(
         tx,
         thread,
         blocked,
+        alive,
     })
 }
 fn config_path() -> Result<PathBuf> {
@@ -585,6 +588,7 @@ fn apply(
     drop(old);
     Ok(())
 }
+fn hotkeys_unavailable(paused:&AtomicBool,blocked:&AtomicBool)->bool{paused.load(Ordering::Acquire)||blocked.load(Ordering::Acquire)}
 fn worker(
     rx: Receiver<Job>,
     events: EventBus,
@@ -595,6 +599,7 @@ fn worker(
     lifecycle: (Arc<AtomicU64>, Arc<AtomicBool>),
 ) {
     let (revision, shutdown) = lifecycle;
+    let mut reported_paused=hotkeys_unavailable(&paused_state,&hot.blocked);
     while let Ok(job) = rx.recv() {
         if shutdown.load(Ordering::Acquire) {
             break;
@@ -653,7 +658,6 @@ fn worker(
                     };
                     hot.set(triggers)?;
                     paused_state.store(v, Ordering::Release);
-                    let _ = events.send(Event::Paused(v));
                 }
                 Job::Scan | Job::Identify | Job::Tabs => {
                     bail!("Inventory request routed to settings queue")
@@ -672,6 +676,8 @@ fn worker(
             }
             Ok(())
         })();
+        let effective_paused=hotkeys_unavailable(&paused_state,&hot.blocked);
+        if reported_paused!=effective_paused{reported_paused=effective_paused;let _=events.send(Event::Paused(effective_paused));}
         if let Err(e) = result {
             let _ = events.send(if settings_job {
                 Event::ApplyFailed(safe_control_error(&e, failure))
@@ -774,10 +780,11 @@ fn action_worker(
     events: EventBus,
     settings: Arc<RwLock<Arc<Settings>>>,
     cancel: Arc<AtomicBool>,
-    paused_state: Arc<AtomicBool>,
+    shortcut_state: (Arc<AtomicBool>,Arc<AtomicBool>),
     revision: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
 ) {
+    let (paused_state,blocked)=shortcut_state;
     let mut platform = Windows::default();
     while let Ok(queued) = rx.recv() {
         if shutdown.load(Ordering::Acquire) {
@@ -800,7 +807,7 @@ fn action_worker(
             match job {
                 Job::RunUi(..) => bail!("UI invocation was not normalized"),
                 Job::Run(id, ctx, response) => {
-                    let paused = paused_state.load(Ordering::Acquire);
+                    let paused=hotkeys_unavailable(&paused_state,&blocked);
                     if (ctx.source == "cli" && win::invocation_expired(&ctx))
                         || (paused && ctx.source == "hotkey")
                     {
@@ -847,6 +854,7 @@ fn action_worker(
                         );
                         return Ok(());
                     }
+                    if ctx.source=="hotkey"&&hotkeys_unavailable(&paused_state,&blocked){continue_run_rejected(response,&events,&id,"Shortcut paused or registration unavailable");return Ok(());}
                     let out = engine::run(&mut platform, &s, &id, &ctx, &cancel).redacted();
                     if let Some(tx) = response {
                         let _ = tx.send(out.clone());
@@ -1098,6 +1106,7 @@ pub fn main() -> Result<()> {
         let _ = event_tx.send(Event::Status("Recovered settings from backup".into()));
     }
     let paused_state = Arc::new(AtomicBool::new(paused));
+    let hot_blocked=hot.blocked.clone();
     let (endpoint, ipc_port) = local_server(
         action_tx.clone(),
         revision.clone(),
@@ -1150,7 +1159,7 @@ pub fn main() -> Result<()> {
                 event_tx,
                 settings,
                 action_cancel,
-                paused_state,
+                (paused_state,hot_blocked),
                 action_revision,
                 action_shutdown,
             )
@@ -1527,5 +1536,17 @@ mod hotkey_transaction_tests {
             safe_control_error(&error, "Settings failed"),
             "Settings failed"
         );
+    }
+}
+
+#[cfg(test)]mod availability_tests{
+    use super::*;
+    #[test]fn message_loop_exit_revokes_availability_and_notifies_ui(){let alive=Arc::new(AtomicBool::new(true));let blocked=Arc::new(AtomicBool::new(false));let events=EventBus::default();drop(HotLoopGuard{alive:alive.clone(),blocked:blocked.clone(),events:events.clone()});assert!(!alive.load(Ordering::Acquire));assert!(blocked.load(Ordering::Acquire));assert!(matches!(events.try_recv(),Ok(Event::Paused(true))));}
+    #[test]fn registration_failure_is_effective_pause_even_if_user_did_not_pause(){
+        let paused=AtomicBool::new(false);let blocked=AtomicBool::new(false);
+        assert!(!hotkeys_unavailable(&paused,&blocked));
+        blocked.store(true,Ordering::Release);assert!(hotkeys_unavailable(&paused,&blocked));
+        blocked.store(false,Ordering::Release);paused.store(true,Ordering::Release);assert!(hotkeys_unavailable(&paused,&blocked));
+        paused.store(false,Ordering::Release);assert!(!hotkeys_unavailable(&paused,&blocked));
     }
 }

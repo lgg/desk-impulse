@@ -741,9 +741,6 @@ pub fn snapshot(source: &str) -> InvocationContext {
         }
     }
 }
-pub fn is_foreground(id: &WindowId) -> bool {
-    valid(id) && unsafe { GetForegroundWindow() == id.handle as Hwnd }
-}
 fn native_check(c: &desk_impulse_core::engine::Control<'_>) -> Result<()> {
     c.check().map_err(|status| anyhow!("{status:?}"))
 }
@@ -764,11 +761,13 @@ fn show_checked(
     );
     Ok(())
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum FocusEffect{Activated,Minimized}
 pub fn focus(
     id: &WindowId,
     toggle: bool,
     c: &desk_impulse_core::engine::Control<'_>,
-) -> Result<()> {
+) -> Result<FocusEffect> {
     native_check(c)?;
     ensure!(valid(id), "Window is missing or changed");
     let h = id.handle as Hwnd;
@@ -779,7 +778,7 @@ pub fn focus(
                 native_check(c)?;
                 if IsIconic(h) != 0 {
                     check_live(id, c)?;
-                    return Ok(());
+                    return Ok(FocusEffect::Minimized);
                 }
                 std::thread::sleep(Duration::from_millis(15));
             }
@@ -799,7 +798,7 @@ pub fn focus(
         native_check(c)?;
         ensure!(valid(id), "Window changed during focus");
         if GetForegroundWindow() == h {
-            return Ok(());
+            return Ok(FocusEffect::Activated);
         }
         ensure!(
             SetForegroundWindow(h) != 0,
@@ -808,7 +807,7 @@ pub fn focus(
         for _ in 0..15 {
             native_check(c)?;
             if GetForegroundWindow() == h && valid(id) {
-                return Ok(());
+                return Ok(FocusEffect::Activated);
             }
             std::thread::sleep(Duration::from_millis(15));
         }
@@ -1651,7 +1650,7 @@ pub fn capture_invocation(source: &str) -> UiInvocation {
     unsafe {
         GetWindowThreadProcessId(hwnd, &mut pid);
     }
-    let foreground = if source == "ui" || pid == unsafe { GetCurrentProcessId() } {
+    let foreground = {
         HISTORY
             .get_or_init(Default::default)
             .try_lock()
@@ -1660,8 +1659,6 @@ pub fn capture_invocation(source: &str) -> UiInvocation {
             .filter(|id| {
                 pid == unsafe { GetCurrentProcessId() } || id.handle == hwnd as u64 && id.pid == pid
             })
-    } else {
-        identity(hwnd)
     };
     UiInvocation {
         cursor: [point.x, point.y],
@@ -1880,6 +1877,7 @@ pub fn windows_for_pid(pid: u32) -> Vec<Window> {
         cache: ScanCache,
     }
     extern "system" fn cb(hwnd: Hwnd, data: isize) -> Bool {
+        // SAFETY: EnumWindows supplies the unique, live Scan pointer from the enclosing synchronous call.
         let scan = unsafe { &mut *(data as *mut Scan) };
         let mut pid = 0;
         unsafe {

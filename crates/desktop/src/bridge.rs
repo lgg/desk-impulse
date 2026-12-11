@@ -394,44 +394,48 @@ fn native_write(w: &mut impl Write, v: &Value) -> Result<()> {
 fn valid_extension(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|c| (b'a'..=b'p').contains(&c))
 }
-fn installed_id() -> Result<String> {
-    let file = fs::File::open(user_dir()?.join("extension-id.txt"))?;
-    let mut s = String::new();
-    file.take(128).read_to_string(&mut s)?;
-    ensure!(valid_extension(s.trim()), "Invalid registered extension ID");
-    Ok(s.trim().into())
+const NATIVE_KEY:&str=r"Software\Google\Chrome\NativeMessagingHosts\space.deskimpulse.bridge";
+fn manifest_origin(data:&[u8])->Result<String>{
+    ensure!(data.len()<=16*1024,"Native host manifest too large");
+    let value:Value=serde_json::from_slice(data)?;
+    ensure!(value["name"]=="space.deskimpulse.bridge"&&value["type"]=="stdio","Invalid native host manifest");
+    let origins=value["allowed_origins"].as_array().ok_or_else(||anyhow!("Native host origin missing"))?;
+    ensure!(origins.len()==1,"Native host must have one authorized origin");
+    let origin=origins[0].as_str().ok_or_else(||anyhow!("Native host origin invalid"))?;
+    let id=origin.strip_prefix("chrome-extension://").and_then(|s|s.strip_suffix('/')).filter(|s|valid_extension(s)).ok_or_else(||anyhow!("Invalid registered extension ID"))?;
+    Ok(id.to_owned())
 }
-pub fn register(id: &str) -> Result<()> {
-    ensure!(
-        valid_extension(id),
-        "Chrome extension ID must be 32 letters a–p"
-    );
-    let p = user_dir()?;
-    let exe = std::env::current_exe()?;
-    let manifest = p.join("native-host.json");
-    fs::write(
-        &manifest,
-        serde_json::to_vec_pretty(
-            &json!({"name":"space.deskimpulse.bridge","description":"DeskImpulse local browser bridge","path":exe,"type":"stdio","allowed_origins":[format!("chrome-extension://{id}/")]}),
-        )?,
-    )?;
-    fs::write(p.join("extension-id.txt"), id)?;
-    crate::win::registry_set(
-        r"Software\Google\Chrome\NativeMessagingHosts\space.deskimpulse.bridge",
-        None,
-        manifest.as_os_str(),
-    )?;
-    Ok(())
+fn installed_id()->Result<String>{
+    let file=fs::File::open(user_dir()?.join("native-host.json"))?;
+    let meta=file.metadata()?;ensure!(meta.is_file()&&meta.len()<=16*1024,"Invalid native host manifest");
+    let mut bytes=Vec::new();file.take(16*1024+1).read_to_end(&mut bytes)?;manifest_origin(&bytes)
 }
-pub fn unregister() -> Result<()> {
-    crate::win::registry_delete_key(
-        r"Software\Google\Chrome\NativeMessagingHosts\space.deskimpulse.bridge",
-    )?;
-    let p = user_dir()?;
-    for name in ["native-host.json", "extension-id.txt"] {
-        let _ = fs::remove_file(p.join(name));
-    }
-    Ok(())
+fn remove_if_present(path:&std::path::Path)->Result<()>{
+    match fs::remove_file(path){Ok(())=>Ok(()),Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(e.into())}
+}
+pub fn register(id:&str)->Result<()>{
+    ensure!(valid_extension(id),"Chrome extension ID must be 32 letters a–p");
+    let p=user_dir()?;let exe=std::env::current_exe()?;let manifest=p.join("native-host.json");
+    let bytes=serde_json::to_vec_pretty(&json!({"name":"space.deskimpulse.bridge","description":"DeskImpulse local browser bridge","path":exe,"type":"stdio","allowed_origins":[format!("chrome-extension://{id}/")]}))?;
+    manifest_origin(&bytes)?;
+    let tmp=p.join(format!("native-host-{}.tmp",token()?));
+    let mut file=fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+    let result=(||->Result<()>{
+        file.write_all(&bytes)?;file.sync_all()?;drop(file);
+        // Revoke the legacy authority before replacing the sole manifest authority.
+        remove_if_present(&p.join("extension-id.txt"))?;
+        crate::win::registry_set(NATIVE_KEY,None,manifest.as_os_str())?;
+        crate::win::atomic_replace(&tmp,&manifest)
+    })();
+    let cleanup=remove_if_present(&tmp);
+    result.and(cleanup)
+}
+pub fn unregister()->Result<()>{
+    let p=user_dir()?;
+    // Remove authorization first; existing hosts check it again before dispatching requests.
+    remove_if_present(&p.join("extension-id.txt"))?;
+    remove_if_present(&p.join("native-host.json"))?;
+    crate::win::registry_delete_key(NATIVE_KEY)
 }
 pub fn native_host(origin: &str) -> Result<()> {
     ensure!(
@@ -522,15 +526,6 @@ pub fn native_host(origin: &str) -> Result<()> {
             Ok(_) => bail!("Unsolicited browser response"),
         }
         let (mut socket, _) = listener.accept()?;
-        if installed_id().ok().as_deref()
-            != Some(
-                origin
-                    .trim_start_matches("chrome-extension://")
-                    .trim_end_matches('/'),
-            )
-        {
-            break;
-        }
         match rx.try_recv() {
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => break,
@@ -547,10 +542,9 @@ pub fn native_host(origin: &str) -> Result<()> {
             Ok(v) => v,
             Err(_) => continue,
         };
-        if req["token"].as_str() != Some(endpoint.token.as_str()) {
-            continue;
-        }
-        let body = &req["body"];
+        if req["token"].as_str()!=Some(endpoint.token.as_str()){continue;}
+        if installed_id().ok().as_deref()!=Some(origin.trim_start_matches("chrome-extension://").trim_end_matches('/')){break;}
+        let body=&req["body"];
         let op = body["op"].as_str().unwrap_or_default();
         if !matches!(
             op,
@@ -897,5 +891,17 @@ mod inventory_decision_tests {
         assert!(matches!(result,Err(e) if e.to_string().contains("inventory is incomplete")));
         ta.join().unwrap();
         tb.join().unwrap();
+    }
+}
+
+#[cfg(test)]mod manifest_tests{
+    use super::*;
+    #[test]fn authoritative_manifest_rejects_multiple_or_malformed_origins(){
+        let id="abcdefghijklmnopabcdefghijklmnop";let valid=json!({"name":"space.deskimpulse.bridge","type":"stdio","allowed_origins":[format!("chrome-extension://{id}/")]});
+        assert_eq!(manifest_origin(&serde_json::to_vec(&valid).unwrap()).unwrap(),id);
+        let mut bad=valid.clone();bad["allowed_origins"]=json!([format!("chrome-extension://{id}/"),"chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"]);
+        assert!(manifest_origin(&serde_json::to_vec(&bad).unwrap()).is_err());
+        bad=valid;bad["allowed_origins"]=json!([format!("chrome-extension://{id}/extra")]);assert!(manifest_origin(&serde_json::to_vec(&bad).unwrap()).is_err());
+        assert!(manifest_origin(&vec![b' ';16*1024+1]).is_err());
     }
 }

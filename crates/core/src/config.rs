@@ -68,7 +68,8 @@ pub fn save(path: &Path, s: &Settings, replace: impl Fn(&Path, &Path) -> Result<
     });
     drop(file);
     written?;
-    if let Some(previous) = read_bytes(path).ok().filter(|bytes| decode(bytes).is_ok()) {
+    let previous=match read_bytes(path){Ok(bytes)=>Some(bytes),Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::NotFound)=>None,Err(e)=>return Err(e.context("Cannot read previous settings safely; refusing replacement"))};
+    if let Some(previous)=previous.filter(|bytes|decode(bytes).is_ok()){
         let b = backup_path(path);
         let bt = path.with_extension(format!("bak.{}.{nonce}.tmp", std::process::id()));
         let _backup_cleanup = Cleanup(bt.clone());
@@ -181,10 +182,19 @@ mod recovery_tests {
         save(&path, &b, replace).unwrap();
         assert_eq!(load(&path).unwrap().0, b);
         assert!(save(&path, &a, |_, _| anyhow::bail!("injected write failure")).is_err());
+        assert_eq!(read(&backup_path(&path)).unwrap(),a);
+        assert!(save(&path,&a,|from,to|{if to==path{anyhow::bail!("injected final replacement failure")}replace(from,to)}).is_err());
+        assert_eq!(read(&path).unwrap(),b);assert_eq!(read(&backup_path(&path)).unwrap(),b);
+        save(&path,&a,replace).unwrap();save(&path,&b,replace).unwrap();
         assert_eq!(load(&path).unwrap().0, b);
         fs::write(&path, b"broken").unwrap();
         assert_eq!(load(&path).unwrap(), (a, true));
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]fn unreadable_primary_does_not_attempt_replacement(){
+        let root=std::env::temp_dir().join(format!("deskimpulse-invalid-primary-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let path=root.join("settings.json");fs::create_dir_all(&path).unwrap();
+        let calls=std::cell::Cell::new(0);assert!(save(&path,&Settings::default(),|_,_|{calls.set(calls.get()+1);Ok(())}).is_err());assert_eq!(calls.get(),0);assert!(path.is_dir());assert_eq!(fs::read_dir(&root).unwrap().count(),1);fs::remove_dir_all(root).unwrap();
     }
 }
 
