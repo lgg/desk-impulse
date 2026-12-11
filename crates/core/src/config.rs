@@ -6,9 +6,18 @@ use std::{
     path::{Path, PathBuf},
 };
 pub const MAX_CONFIG: u64 = 32 * 1024 * 1024;
-#[derive(Debug)]struct UnsupportedSchema(u64);
-impl std::fmt::Display for UnsupportedSchema{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{write!(f,"Unsupported settings schema {}; use a compatible DeskImpulse version",self.0)}}
-impl std::error::Error for UnsupportedSchema{}
+#[derive(Debug)]
+struct UnsupportedSchema(u64);
+impl std::fmt::Display for UnsupportedSchema {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Unsupported settings schema {}; use a compatible DeskImpulse version",
+            self.0
+        )
+    }
+}
+impl std::error::Error for UnsupportedSchema {}
 fn read_bytes(path: &Path) -> Result<Vec<u8>> {
     use std::io::Read;
     let file = fs::File::open(path)?;
@@ -35,7 +44,7 @@ fn not_found(e: &anyhow::Error) -> bool {
 pub fn load(path: &Path) -> Result<(Settings, bool)> {
     match read(path) {
         Ok(s) => Ok((s, false)),
-        Err(primary) if primary.is::<UnsupportedSchema>()=>Err(primary),
+        Err(primary) if primary.is::<UnsupportedSchema>() => Err(primary),
         Err(primary) => match read(&backup_path(path)) {
             Ok(s) => Ok((s, true)),
             Err(backup) if not_found(&primary) && not_found(&backup) => {
@@ -84,11 +93,15 @@ pub fn save(path: &Path, s: &Settings, replace: impl Fn(&Path, &Path) -> Result<
             return Err(e.context("Cannot read previous settings safely; refusing replacement"))
         }
     };
-    let previous=match previous{
-        Some(bytes)=>match decode(&bytes){Ok(_)=>Some(bytes),Err(e) if e.is::<UnsupportedSchema>()=>return Err(e),Err(_)=>None},
-        None=>None,
+    let previous = match previous {
+        Some(bytes) => match decode(&bytes) {
+            Ok(_) => Some(bytes),
+            Err(e) if e.is::<UnsupportedSchema>() => return Err(e),
+            Err(_) => None,
+        },
+        None => None,
     };
-    if let Some(previous)=previous {
+    if let Some(previous) = previous {
         let b = backup_path(path);
         let bt = path.with_extension(format!("bak.{}.{nonce}.tmp", std::process::id()));
         let _backup_cleanup = Cleanup(bt.clone());
@@ -153,7 +166,9 @@ pub fn decode(bytes: &[u8]) -> Result<Settings> {
         }
         obj.insert("schema".into(), serde_json::json!(crate::SCHEMA));
     } else {
-        if version!=u64::from(crate::SCHEMA){return Err(UnsupportedSchema(version).into());}
+        if version != u64::from(crate::SCHEMA) {
+            return Err(UnsupportedSchema(version).into());
+        }
     }
     let s: Settings = serde_json::from_value(value).context("Invalid settings fields")?;
     s.validate()?;
@@ -216,14 +231,34 @@ mod recovery_tests {
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn incompatible_primary_is_neither_recovered_from_old_backup_nor_overwritten(){
-        let root=std::env::temp_dir().join(format!("deskimpulse-future-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        fs::create_dir_all(&root).unwrap();let path=root.join("settings.json");
-        let future=br#"{"schema":999,"future_data":"must survive"}"#;
-        fs::write(&path,future).unwrap();let backup=serde_json::to_vec(&Settings::default()).unwrap();fs::write(backup_path(&path),&backup).unwrap();
+    fn incompatible_primary_is_neither_recovered_from_old_backup_nor_overwritten() {
+        let root = std::env::temp_dir().join(format!(
+            "deskimpulse-future-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.json");
+        let future = br#"{"schema":999,"future_data":"must survive"}"#;
+        fs::write(&path, future).unwrap();
+        let backup = serde_json::to_vec(&Settings::default()).unwrap();
+        fs::write(backup_path(&path), &backup).unwrap();
         assert!(load(&path).unwrap_err().is::<UnsupportedSchema>());
-        let calls=std::cell::Cell::new(0);assert!(save(&path,&Settings::default(),|_,_|{calls.set(calls.get()+1);Ok(())}).unwrap_err().is::<UnsupportedSchema>());
-        assert_eq!(calls.get(),0);assert_eq!(fs::read(&path).unwrap(),future);assert_eq!(fs::read(backup_path(&path)).unwrap(),backup);assert_eq!(fs::read_dir(&root).unwrap().count(),2);fs::remove_dir_all(root).unwrap();
+        let calls = std::cell::Cell::new(0);
+        assert!(save(&path, &Settings::default(), |_, _| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+        .unwrap_err()
+        .is::<UnsupportedSchema>());
+        assert_eq!(calls.get(), 0);
+        assert_eq!(fs::read(&path).unwrap(), future);
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), backup);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn unreadable_primary_does_not_attempt_replacement() {
