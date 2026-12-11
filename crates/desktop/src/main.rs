@@ -6,6 +6,10 @@ mod bridge;
 #[cfg(windows)]
 mod runtime;
 #[cfg(windows)]
+mod terminal;
+#[cfg(windows)]
+mod terminal_protocol;
+#[cfg(windows)]
 mod ui;
 #[cfg(windows)]
 mod win;

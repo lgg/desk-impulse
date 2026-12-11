@@ -92,6 +92,7 @@ struct ShellInfo {
 extern "system" {
     fn EnumWindows(cb: extern "system" fn(Hwnd, isize) -> Bool, data: isize) -> Bool;
     fn GetWindowTextLengthW(hwnd: Hwnd) -> i32;
+    fn GetClassNameW(hwnd: Hwnd, name: *mut u16, count: i32) -> i32;
     fn GetWindowTextW(hwnd: Hwnd, text: *mut u16, count: i32) -> i32;
     fn IsWindow(hwnd: Hwnd) -> Bool;
     fn IsWindowVisible(hwnd: Hwnd) -> Bool;
@@ -707,6 +708,26 @@ fn window_cached(hwnd: Hwnd, cache: &mut ScanCache) -> Option<Window> {
         })
     }
 }
+pub fn is_terminal_host(hwnd: Hwnd) -> bool {
+    let mut name = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32) };
+    len > 0
+        && String::from_utf16_lossy(&name[..len as usize]) == "CASCADIA_HOSTING_WINDOW_CLASS"
+}
+
+pub fn all_window_handles() -> Result<Vec<u64>> {
+    extern "system" fn cb(hwnd: Hwnd, data: isize) -> Bool {
+        // SAFETY: EnumWindows synchronously borrows the unique live vector below.
+        let handles = unsafe { &mut *(data as *mut Vec<u64>) };
+        handles.push(hwnd as u64);
+        1
+    }
+    let mut handles = Vec::<u64>::new();
+    let completed = unsafe { EnumWindows(cb, (&mut handles as *mut Vec<u64>) as isize) };
+    ensure!(completed != 0, "Window enumeration incomplete");
+    Ok(handles)
+}
+
 fn complete_windows(completed: bool, windows: Vec<Window>) -> Result<Vec<Window>> {
     ensure!(completed, "Window enumeration incomplete");
     Ok(windows)
