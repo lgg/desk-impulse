@@ -644,8 +644,8 @@ pub fn native_host(origin: &str) -> Result<()> {
         request["request"] = Value::String(id.clone());
         send_native(request)?;
         let (response, failed) = match matching_response(&rx, &id, deadline) {
-            Ok(v) => (v, false),
-            Err(_) => (
+            Ok(v) if !disconnected.load(std::sync::atomic::Ordering::Acquire) => (v, false),
+            _ => (
                 json!({"ok":false,"error":"Browser response missing, expired or invalid"}),
                 true,
             ),

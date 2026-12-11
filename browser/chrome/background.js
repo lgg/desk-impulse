@@ -8,6 +8,7 @@ let readyAt = 0;
 let connecting = false;
 let busy = false;
 const MAX_RETRIES = 5;
+const connectionGuard=Symbol("connectionGuard");
 
 async function identity() {
   const saved = await chrome.storage.local.get("profile");
@@ -28,10 +29,12 @@ function activeBounds(w) {
 async function asResult(t, created_window = false) {
   if (!t) throw Error("Browser tab not identifiable");
   const w = await chrome.windows.get(t.windowId);
-  if (!t.active || !w.focused) throw Error("Browser did not activate requested tab and window");
-  return {...asTab(t), created_window, focused: !!w.focused, window_bounds: activeBounds(w)};
+  const latest=await chrome.tabs.get(t.id);
+  if (latest.id!==t.id || latest.windowId!==t.windowId || (latest.pendingUrl||latest.url)!==(t.pendingUrl||t.url) || !latest.active || !w.focused) throw Error("Browser did not activate requested tab and window");
+  return {...asTab(latest), created_window, focused: !!w.focused, window_bounds: activeBounds(w)};
 }
 function checkDeadline(m) {
+  if (m[connectionGuard] && !m[connectionGuard]()) throw Error("Browser connection closed");
   if (!Number.isSafeInteger(m.expires_at_ms) || Date.now() >= m.expires_at_ms) {
     throw Error("Browser request expired");
   }
@@ -49,7 +52,7 @@ async function focusWindow(id, m) {
 async function exactTab(m) {
   if (m.session !== session) throw Error("Browser session changed");
   const t = await chrome.tabs.get(m.tab);
-  if (t.windowId !== m.window || (t.pendingUrl || t.url) !== m.url) throw Error("Tab changed or closed");
+  if (t.id !== m.tab || t.windowId !== m.window || (t.pendingUrl || t.url) !== m.url) throw Error("Tab changed or closed");
   return t;
 }
 function unique(items, error) {
@@ -185,10 +188,11 @@ function reconnectNow() {
   retryDelay=1000;
   void connect();
 }
-async function dispatch(m) {
+async function dispatch(m,isCurrent=()=>true) {
   if (busy) throw Error("Previous browser operation is still running");
   busy=true;
-  try {const result=await execute(m);checkDeadline(m);return result;}
+  const request={...m,[connectionGuard]:isCurrent};
+  try {const result=await execute(request);checkDeadline(request);return result;}
   finally {busy=false;}
 }
 function disconnect(p) {
@@ -215,7 +219,7 @@ async function connect() {
       if (m.op==="ready") {readyAt=Date.now();return;}
       if (typeof m.request!=="string") return;
       let reply;
-      try {reply={request:m.request,ok:true,result:await dispatch(m)};}
+      try {reply={request:m.request,ok:true,result:await dispatch(m,()=>port===p)};}
       catch (error) {reply={request:m.request,ok:false,error:String(error.message||"Browser operation failed").slice(0,200)};}
       if (port!==p) return;
       try {p.postMessage(reply);}

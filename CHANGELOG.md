@@ -8,6 +8,7 @@ Post-release comment and reliability audit.
 - Bound icon cache and endpoint discovery; redact control errors and report intentionally skipped workflows explicitly.
 - Add production-path negative regressions for hotkeys, IPC, browser placement and replacement.
 - Synchronize effective shortcut availability, use observed focus effects, consolidate native host authorization, and refuse unsafe settings overwrite when the previous file is unreadable.
+- Protect newer configuration schemas from downgrade writes, reject subsequent browser mutations after disconnect, and correctly report partial Undo.
 
 ---
 

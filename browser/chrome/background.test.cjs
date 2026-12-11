@@ -8,12 +8,12 @@ function setup(){
   let win={id:3,state:"normal",focused:false,left:10,top:20,width:800,height:600};
   const calls=[];
   global.chrome={tabs:{
-    get:async()=>({...tab}),
+    get:async(id)=>{if(id!==tab.id)throw Error("Tab not found");return {...tab};},
     query:async(options)=>((options.windowId===undefined||options.windowId===tab.windowId)&&(options.active===undefined||options.active===tab.active))?[{...tab}]:[],
     update:async(id,options)=>{calls.push(["update",id,options]);tab={...tab,...options};return {...tab}},
     create:async(options)=>{calls.push(["create",options]);tab={id:2,...options};return {...tab}}
   },windows:{
-    get:async()=>({...win}),
+    get:async(id)=>{if(id!==win.id)throw Error("Window not found");return {...win};},
     update:async(id,options)=>{calls.push(["window",id,options]);win={...win,...options};return {...win}},
     getAll:async()=>[{...win}],
     getLastFocused:async()=>({...win}),
@@ -110,5 +110,25 @@ test("replace never changes a tab that ceased to be active",async()=>{
   const {calls}=setup();const get=chrome.tabs.get;
   chrome.tabs.get=async id=>({...await get(id),active:false});
   await assert.rejects(execute({op:"replace",url:"https://example.com/new"}),/Active tab changed/);
+  assert.equal(calls.length,0);
+});
+
+test("disconnection during discovery prevents subsequent browser mutation",async()=>{
+  const {calls}=setup();let connected=true;
+  chrome.windows.getAll=async()=>{connected=false;return [];};
+  await assert.rejects(productionDispatch({op:"new_tab",url:"https://example.com/",expires_at_ms:Date.now()+1000},()=>connected),/connection closed/);
+  assert.equal(calls.length,0);
+});
+test("focus result rechecks active tab after asynchronous window lookup",async()=>{
+  const {calls}=setup();const get=chrome.windows.get;
+  let reads=0;
+  chrome.windows.get=async id=>{const w=await get(id);if(++reads===2){const current=chrome.tabs.get;chrome.tabs.get=async tabId=>({...await current(tabId),active:false});}return w;};
+  await assert.rejects(execute({op:"focus",session:null,tab:1,window:3,url:"https://example.com/?x=1#one"}),/did not activate/);
+  assert.equal(calls.length,2);
+});
+test("selected tab ID cannot be substituted by a different returned tab",async()=>{
+  const {calls}=setup();const get=chrome.tabs.get;
+  chrome.tabs.get=async id=>({...await get(id),id:99});
+  await assert.rejects(execute({op:"focus",session:null,tab:1,window:3,url:"https://example.com/?x=1#one"}),/changed/);
   assert.equal(calls.length,0);
 });

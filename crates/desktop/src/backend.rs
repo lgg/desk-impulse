@@ -108,6 +108,9 @@ fn matches(w: &Window, exe: &str, elevated: bool) -> bool {
             || (!wanted.contains('.') && candidate == format!("{wanted}.exe"))
             || (wanted == "wt.exe" && candidate == "windowsterminal.exe"))
 }
+fn layout_status(confirmed:usize,failures:usize)->Status{
+    if failures==0{Status::Success}else if confirmed>0{Status::Partial}else{Status::Failed}
+}
 fn clipboard_outcome(effect: win::ClipboardEffect) -> Outcome {
     match effect {
         win::ClipboardEffect::Copied => Outcome::success("Snippet copied"),
@@ -265,13 +268,7 @@ impl Windows {
             self.undo = undo;
         }
         Outcome::new(
-            if fail == 0 {
-                Status::Success
-            } else if placed > 0 {
-                Status::Partial
-            } else {
-                Status::Failed
-            },
+            layout_status(placed,fail),
             format!("{ok} moved, {fail} failed"),
         )
         .with_output(Output::Windows(verified))
@@ -662,27 +659,15 @@ impl Windows {
             }
             Action::Undo => {
                 ensure!(!self.undo.is_empty(), "No layout operation to undo");
-                let (mut ok, mut failed) = (0, Vec::new());
-                for w in self.undo.drain(..) {
-                    if c.check().is_err()
-                        || named(&w.display).is_err()
-                        || win::place(&w.id, w.rect, c).is_err()
-                        || win::restore_state(&w, c).is_err()
-                    {
-                        failed.push(w)
-                    } else {
-                        ok += 1;
-                    }
+                let (mut ok,mut placed,mut failed)=(0,0,Vec::new());
+                for w in self.undo.drain(..){
+                    if c.check().is_err()||named(&w.display).is_err()||win::place(&w.id,w.rect,c).is_err(){failed.push(w);continue;}
+                    placed+=1;
+                    if win::restore_state(&w,c).is_err(){failed.push(w);}else{ok+=1;}
                 }
-                self.undo = failed;
+                self.undo=failed;
                 Ok(Outcome::new(
-                    if self.undo.is_empty() {
-                        Status::Success
-                    } else if ok > 0 {
-                        Status::Partial
-                    } else {
-                        Status::Failed
-                    },
+                    layout_status(placed,self.undo.len()),
                     format!("{ok} restored; {} remaining", self.undo.len()),
                 ))
             }
@@ -792,5 +777,14 @@ mod clipboard_outcome_tests {
             clipboard_outcome(win::ClipboardEffect::Copied).status,
             Status::Success
         );
+    }
+}
+
+#[cfg(test)]mod layout_status_tests{
+    use super::*;
+    #[test]fn verified_geometry_with_failed_state_restore_is_partial(){
+        assert_eq!(layout_status(1,1),Status::Partial);
+        assert_eq!(layout_status(0,1),Status::Failed);
+        assert_eq!(layout_status(1,0),Status::Success);
     }
 }
