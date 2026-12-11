@@ -86,18 +86,19 @@ pub fn read_endpoint(path: &std::path::Path) -> Result<Endpoint> {
 }
 fn endpoints() -> Result<Vec<Endpoint>> {
     let mut list = Vec::new();
-    for ent in fs::read_dir(dir()?)?.flatten() {
-        if list.len() >= 128 {
-            break;
-        }
+    for (index,entry) in fs::read_dir(dir()?)?.enumerate(){
+        ensure!(index<1024,"Too many browser endpoint descriptors; inventory incomplete");
+        let ent=entry?;
         if ent.path().extension().and_then(|x| x.to_str()) != Some("json") {
             continue;
         }
         if let Ok(e) = read_endpoint(&ent.path()) {
+            ensure!(list.len()<128,"Too many live browser endpoints");
             list.push(e);
         }
     }
     list.sort_by(|a, b| (&a.profile, a.port).cmp(&(&b.profile, b.port)));
+    list.dedup_by(|a,b|a.port==b.port&&a.pid==b.pid&&a.started==b.started&&a.token==b.token&&a.profile==b.profile);
     Ok(list)
 }
 pub fn send(e: &Endpoint, body: Value, timeout: Duration) -> Result<Value> {
@@ -146,6 +147,7 @@ fn send_control(e: &Endpoint, mut body: Value, c: &Control<'_>) -> Result<Value>
         .saturating_duration_since(Instant::now())
         .min(Duration::from_secs(12));
     ensure!(!remaining.is_zero(), "Bridge deadline expired");
+    ensure!(e.live(),"Browser endpoint is stale or invalid");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis() as u64;
@@ -154,32 +156,30 @@ fn send_control(e: &Endpoint, mut body: Value, c: &Control<'_>) -> Result<Value>
     c.check().map_err(|s| anyhow!("{s:?}"))?;
     result
 }
-fn inventory(
-    es: &[Endpoint],
-    profile: Option<&str>,
-    c: &Control<'_>,
-) -> Result<Vec<(Endpoint, Vec<TabId>)>> {
-    let mut found = Vec::new();
-    for e in es.iter().filter(|e| profile.is_none_or(|p| p == e.profile)) {
-        c.check().map_err(|s| anyhow!("{s:?}"))?;
-        if let Ok(v) = send_control(e, json!({"op":"list"}), c) {
-            let mut tabs: Vec<TabId> = serde_json::from_value(v)?;
-            tabs.retain(|t| {
-                t.profile == e.profile && safe_id(&t.session) && t.tab >= 0 && t.window >= 0
-            });
-            found.push((e.clone(), tabs));
+struct Inventory{profiles:Vec<(Endpoint,Vec<TabId>)>,complete:bool}
+fn inventory(es:&[Endpoint],profile:Option<&str>,c:&Control<'_>)->Result<Inventory>{
+    let mut found=Inventory{profiles:Vec::new(),complete:true};
+    let mut total=0usize;
+    for e in es.iter().filter(|e|profile.is_none_or(|p|p==e.profile)){
+        c.check().map_err(|s|anyhow!("{s:?}"))?;
+        match send_control(e,json!({"op":"list"}),c){
+            Ok(v)=>{
+                let tabs:Vec<TabId>=serde_json::from_value(v)?;
+                ensure!(tabs.iter().all(|t|t.profile==e.profile&&safe_id(&t.session)&&t.tab>=0&&t.window>=0),"Invalid browser inventory identity");
+                total=total.saturating_add(tabs.len());ensure!(total<=4096,"Browser inventory exceeds supported size");
+                found.profiles.push((e.clone(),tabs));
+            }
+            Err(_)=>found.complete=false,
         }
     }
-    c.check().map_err(|s| anyhow!("{s:?}"))?;
-    ensure!(
-        !found.is_empty(),
-        "Chrome bridge disconnected. Load the extension and register its native host."
-    );
+    c.check().map_err(|s|anyhow!("{s:?}"))?;
+    ensure!(!found.profiles.is_empty(),"Chrome bridge disconnected. Load the extension and register its native host.");
     Ok(found)
 }
 pub fn tabs(c: &Control<'_>) -> Result<Vec<TabId>> {
-    let mut tabs: Vec<_> = inventory(&endpoints()?, None, c)?
-        .into_iter()
+    let scanned=inventory(&endpoints()?,None,c)?;
+    ensure!(scanned.complete,"Browser inventory is incomplete");
+    let mut tabs:Vec<_>=scanned.profiles.into_iter()
         .flat_map(|(_, tabs)| tabs)
         .collect();
     tabs.sort_by(|a, b| {
@@ -199,11 +199,14 @@ pub fn action(
     c: &Control<'_>,
 ) -> Result<(TabId, Endpoint)> {
     ensure!(valid_web_url(url), "Invalid browser URL");
-    let es = endpoints()?;
+    let es=endpoints()?;
+    action_from_endpoints(&es,url,profile,mode,fallback,selected,c)
+}
+fn action_from_endpoints(es:&[Endpoint],url:&str,profile:Option<&str>,mode:&BrowserMode,fallback:&BrowserMode,selected:Option<&TabId>,c:&Control<'_>)->Result<(TabId,Endpoint)>{
     let mut selected_endpoint = None;
     if selected.is_some() || matches!(mode, BrowserMode::FocusOnly | BrowserMode::FocusOrOpen) {
-        let scanned = inventory(&es, selected.map(|s| s.profile.as_str()).or(profile), c)?;
-        let mut candidates: Vec<_> = scanned
+        let scanned = inventory(es, selected.map(|s| s.profile.as_str()).or(profile), c)?;
+        let mut candidates: Vec<_> = scanned.profiles
             .iter()
             .flat_map(|(e, tabs)| tabs.iter().map(move |t| (e, t)))
             .filter(|(_, t)| {
@@ -241,13 +244,14 @@ pub fn action(
             selected.is_none() && *mode != BrowserMode::FocusOnly,
             "Exact browser tab not found"
         );
+        ensure!(scanned.complete,"Cannot open fallback; browser inventory is incomplete");
         selected_endpoint = es.iter().find(|e| {
-            scanned
+            scanned.profiles
                 .iter()
                 .any(|(live, _)| live.port == e.port && live.token == e.token)
         });
     }
-    for e in &es {
+    for e in es {
         if selected_endpoint.is_some() {
             break;
         }
@@ -308,6 +312,18 @@ pub fn place(e: &Endpoint, tab: &TabId, p: BrowserPlacement<'_>, c: &Control<'_>
         "Browser placement identity changed"
     );
     Ok(result)
+}
+fn request_deadline(body:&Value,now:u64)->Result<Duration>{
+    let expires=body["expires_at_ms"].as_u64().ok_or_else(||anyhow!("Browser request deadline missing"))?;
+    let remaining=expires.checked_sub(now).filter(|n|*n>0&&*n<=12_000).ok_or_else(||anyhow!("Browser request deadline invalid or expired"))?;
+    Ok(Duration::from_millis(remaining))
+}
+fn matching_response(rx:&mpsc::Receiver<Value>,id:&str,deadline:Instant)->Result<Value>{
+    let remaining=deadline.saturating_duration_since(Instant::now());ensure!(!remaining.is_zero(),"Browser response timed out");
+    let value=rx.recv_timeout(remaining)?;
+    ensure!(Instant::now()<deadline,"Browser response timed out");
+    ensure!(value["request"]==id&&value["ok"].is_boolean(),"Unexpected browser response");
+    Ok(value)
 }
 fn native_read(r: &mut impl Read) -> Result<Value> {
     let mut len = [0u8; 4];
@@ -451,9 +467,7 @@ pub fn native_host(origin: &str) -> Result<()> {
     };
     send_native(json!({"op":"ready"}))?;
     loop {
-        if matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
-            break;
-        }
+        match rx.try_recv(){Err(mpsc::TryRecvError::Empty)=>{},Err(mpsc::TryRecvError::Disconnected)=>break,Ok(_)=>bail!("Unsolicited browser response")}
         let (mut socket, _) = listener.accept()?;
         if installed_id().ok().as_deref()
             != Some(
@@ -464,9 +478,7 @@ pub fn native_host(origin: &str) -> Result<()> {
         {
             break;
         }
-        if matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
-            break;
-        }
+        match rx.try_recv(){Err(mpsc::TryRecvError::Empty)=>{},Err(mpsc::TryRecvError::Disconnected)=>break,Ok(_)=>bail!("Unsolicited browser response")}
         socket.set_read_timeout(Some(Duration::from_secs(2)))?;
         socket.set_write_timeout(Some(Duration::from_secs(2)))?;
         let req = match read_socket_frame(
@@ -497,33 +509,18 @@ pub fn native_host(origin: &str) -> Result<()> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis() as u64;
-        if body["expires_at_ms"]
-            .as_u64()
-            .is_some_and(|deadline| deadline <= now)
-        {
-            let reply =
-                json!({"token":endpoint.token,"ok":false,"error":"Browser request expired"});
-            let _ = write_socket_frame(
-                &mut socket,
-                &reply,
-                Instant::now() + Duration::from_secs(2),
-                None,
-            );
-            continue;
-        }
-        let id = token()?;
-        let mut request = body.clone();
-        request["request"] = Value::String(id.clone());
+        let remaining=match request_deadline(body,now){
+            Ok(remaining)=>remaining,
+            Err(_)=>{let reply=json!({"token":endpoint.token,"ok":false,"error":"Browser request deadline invalid or expired"});let _=write_socket_frame(&mut socket,&reply,Instant::now()+Duration::from_secs(2),None);continue;}
+        };
+        let deadline=Instant::now()+remaining.min(Duration::from_secs(10));
+        let id=token()?;
+        let mut request=body.clone();
+        request["request"]=Value::String(id.clone());
         send_native(request)?;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let response = loop {
-            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(v) if v["request"] == id => break v,
-                Ok(_) => continue,
-                Err(_) => {
-                    break json!({"ok":false,"error":"Browser response timed out","timeout":true})
-                }
-            }
+        let (response,failed)=match matching_response(&rx,&id,deadline){
+            Ok(v)=>(v,false),
+            Err(_)=>(json!({"ok":false,"error":"Browser response missing, expired or invalid"}),true),
         };
         let reply = json!({"token":endpoint.token,"ok":response["ok"],"result":response["result"],"error":response["error"]});
         let _ = write_socket_frame(
@@ -532,9 +529,7 @@ pub fn native_host(origin: &str) -> Result<()> {
             Instant::now() + Duration::from_secs(2),
             None,
         );
-        if response["timeout"] == true {
-            break;
-        }
+        if failed {break;}
     }
     Ok(())
 }
@@ -605,6 +600,8 @@ pub(crate) fn read_socket_frame(
                 bytes.extend_from_slice(&chunk[..len]);
                 if end.is_some() {
                     ensure!(len == n, "Unexpected bytes after IPC frame");
+                    if let Some(c)=control{c.check().map_err(|s|anyhow!("{s:?}"))?;}
+                    ensure!(Instant::now()<deadline,"IPC read deadline expired");
                     return Ok(serde_json::from_slice(&bytes)?);
                 }
             }
@@ -740,5 +737,49 @@ mod endpoint_tests {
         endpoint.started = crate::win::process_started(endpoint.pid).unwrap();
         endpoint.token = "!".repeat(64);
         assert!(!endpoint.live());
+    }
+}
+
+#[cfg(test)]
+mod response_contract_tests{
+    use super::*;
+    #[test]fn deadline_is_mandatory_bounded_and_future(){
+        assert!(request_deadline(&json!({}),100).is_err());
+        assert!(request_deadline(&json!({"expires_at_ms":100}),100).is_err());
+        assert!(request_deadline(&json!({"expires_at_ms":12101}),100).is_err());
+        assert_eq!(request_deadline(&json!({"expires_at_ms":200}),100).unwrap(),Duration::from_millis(100));
+    }
+    #[test]fn queued_wrong_or_expired_response_cannot_extend_deadline(){
+        let(tx,rx)=mpsc::channel();tx.send(json!({"request":"old","ok":true})).unwrap();
+        assert!(matching_response(&rx,"current",Instant::now()+Duration::from_secs(1)).is_err());
+        tx.send(json!({"request":"current","ok":true})).unwrap();
+        assert!(matching_response(&rx,"current",Instant::now()).is_err());
+        assert!(matching_response(&rx,"current",Instant::now()+Duration::from_secs(1)).is_ok());
+    }
+    #[test]fn malformed_reply_is_not_a_valid_completion(){
+        let(tx,rx)=mpsc::channel();tx.send(json!({"request":"current","ok":"true"})).unwrap();
+        assert!(matching_response(&rx,"current",Instant::now()+Duration::from_secs(1)).is_err());
+    }
+}
+
+#[cfg(test)]mod inventory_decision_tests{
+    use super::*;
+    fn profile_server(profile:&str,ok:bool)->(Endpoint,std::thread::JoinHandle<()>){
+        let listener=TcpListener::bind(("127.0.0.1",0)).unwrap();
+        let endpoint=Endpoint::new(listener.local_addr().unwrap().port(),profile.to_owned()).unwrap();
+        let token=endpoint.token.clone();
+        let handle=std::thread::spawn(move||{
+            let(mut socket,_)=listener.accept().unwrap();
+            let req=read_socket_frame(&mut socket,Instant::now()+Duration::from_secs(2),None,MAX).unwrap();
+            assert_eq!(req["token"],token);assert_eq!(req["body"]["op"],"list");
+            write_socket_frame(&mut socket,&json!({"token":token,"ok":ok,"result":[],"error":"Unavailable"}),Instant::now()+Duration::from_secs(2),None).unwrap();
+        });
+        (endpoint,handle)
+    }
+    #[test]fn incomplete_inventory_cannot_create_fallback_tab(){
+        let(a,ta)=profile_server("a",true);let(b,tb)=profile_server("b",false);
+        let cancel=std::sync::atomic::AtomicBool::new(false);let c=Control{cancelled:&cancel,deadline:Instant::now()+Duration::from_secs(5)};
+        let result=action_from_endpoints(&[a,b],"https://example.com/",None,&BrowserMode::FocusOrOpen,&BrowserMode::NewTab,None,&c);
+        assert!(matches!(result,Err(e) if e.to_string().contains("inventory is incomplete")));ta.join().unwrap();tb.join().unwrap();
     }
 }

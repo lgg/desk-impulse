@@ -302,6 +302,7 @@ pub enum DiagnosticCode {
     CommandFailed,
     LayoutFailed,
     WorkflowFailed,
+    WorkflowSkipped,
 }
 impl DiagnosticCode {
     fn public_message(self) -> &'static str {
@@ -323,6 +324,7 @@ impl DiagnosticCode {
             Self::CommandFailed => "Command failed; check executable and permissions",
             Self::LayoutFailed => "Layout operation failed or was incomplete",
             Self::WorkflowFailed => "Workflow did not complete successfully",
+            Self::WorkflowSkipped=>"Workflow skipped; no step conditions matched",
         }
     }
 }
@@ -355,6 +357,7 @@ impl Outcome {
             Status::Cancelled => "Action cancelled; side effects may have occurred".into(),
             Status::Timeout => "Action timed out; side effects may have occurred".into(),
             Status::Unsupported => "Action unsupported".into(),
+            Status::Success if self.diagnostic==Some(DiagnosticCode::WorkflowSkipped)=>DiagnosticCode::WorkflowSkipped.public_message().into(),
             Status::Success => "Action completed".into(),
             Status::Partial | Status::Failed => match (&self.output, self.diagnostic) {
                 (Some(Output::ExitCode(code)), _) => format!("Process exit code: {code}"),

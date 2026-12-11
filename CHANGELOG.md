@@ -1,3 +1,15 @@
+# DeskImpulse v0.1.2
+
+Post-release comment and reliability audit.
+
+- Check OS hotkey removal and rollback; block dispatch after incomplete rollback.
+- Revalidate native window state, avoid geometry overflow, synchronize GDI drawing before reading pixels.
+- Reject incomplete browser inventory before fallback, stale/expired requests and mismatched native replies.
+- Bound icon cache and endpoint discovery; redact control errors and report intentionally skipped workflows explicitly.
+- Add production-path negative regressions for hotkeys, IPC, browser placement and replacement.
+
+---
+
 # DeskImpulse v0.1.1
 
 Code audit, responsiveness and reliability update.

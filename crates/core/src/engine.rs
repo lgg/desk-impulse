@@ -122,7 +122,7 @@ pub fn run(
     let mut previous = false;
     let mut failed = false;
     let mut executed = 0;
-    let mut last = None;
+    let mut last:Option<(String,Output)>=None;
     for step in steps {
         if let Err(s) = control.check() {
             return Outcome::new(s, "Workflow interrupted");
@@ -134,6 +134,7 @@ pub fn run(
                 .min(Instant::now() + Duration::from_millis(step.timeout_ms)),
         };
         outputs.remove(&step.action);
+        if last.as_ref().is_some_and(|(id,_)|id==&step.action){last=None;}
         let condition = match &step.condition {
             Condition::Always => Ok(true),
             Condition::PreviousSucceeded => Ok(previous),
@@ -180,7 +181,7 @@ pub fn run(
             .filter(|_| matches!(outcome.status, Status::Success | Status::Partial))
         {
             outputs.insert(step.action.clone(), output.clone());
-            last = Some(output);
+            last = Some((step.action.clone(),output));
         }
         if !previous {
             failed = true;
@@ -190,17 +191,11 @@ pub fn run(
         }
     }
     let mut out = Outcome::new(
-        if failed {
-            Status::Partial
-        } else {
-            Status::Success
-        },
+        if failed {if executed==0{Status::Failed}else{Status::Partial}} else {Status::Success},
         format!("Workflow completed: {executed} step(s)"),
     );
-    out.output = last;
-    if failed {
-        out.diagnostic = Some(DiagnosticCode::WorkflowFailed);
-    }
+    out.output = last.map(|(_,output)|output);
+    if failed {out.diagnostic=Some(DiagnosticCode::WorkflowFailed);}else if executed==0{out.diagnostic=Some(DiagnosticCode::WorkflowSkipped);}
     checked_outcome(out, &control)
 }
 #[cfg(test)]
@@ -563,6 +558,12 @@ mod regression_tests {
         assert_eq!(p.calls, 1);
     }
     #[test]
+    fn intentionally_skipped_workflow_reports_no_steps_ran(){
+        let mut p=Probe{calls:0,fail:false,cancel:false};let mut s=scenario(true,Condition::PreviousSucceeded);
+        if let Action::Workflow{steps}=&mut s.actions.last_mut().unwrap().action{steps[0].condition=Condition::PreviousSucceeded;}
+        let out=run(&mut p,&s,"w",&InvocationContext::default(),&AtomicBool::new(false));assert_eq!(p.calls,0);assert_eq!(out.diagnostic,Some(DiagnosticCode::WorkflowSkipped));assert_eq!(out.redacted().message,"Workflow skipped; no step conditions matched");assert!(out.output.is_none());
+    }
+    #[test]
     fn expired_control_rejects_late_success() {
         let stop = AtomicBool::new(false);
         let c = Control {
@@ -575,5 +576,28 @@ mod regression_tests {
         );
         assert_eq!(out.status, Status::Timeout);
         assert!(out.output.is_none());
+    }
+}
+
+#[cfg(test)]mod repeated_output_tests{
+    use super::*;
+    struct PlatformProbe(usize);
+    impl Platform for PlatformProbe{
+        fn snapshot(&self,_:&str)->InvocationContext{InvocationContext::default()}
+        fn windows(&self,_:bool)->Vec<Window>{vec![]}
+        fn displays(&self)->Vec<Display>{vec![]}
+        fn condition(&mut self,_:&Condition,_:&InvocationContext,_:&BTreeMap<String,Output>,_:&Control<'_>)->Result<bool>{Ok(true)}
+        fn execute(&mut self,_:&Action,_:&Settings,_:&InvocationContext,outputs:&BTreeMap<String,Output>,_:&Control<'_>)->Outcome{
+            self.0+=1;assert!(!outputs.contains_key("a"));
+            if self.0==1{Outcome::success("first").with_output(Output::ExitCode(0))}else{Outcome::new(Status::Failed,"second failed")}
+        }
+    }
+    #[test]fn failed_repeat_cannot_leak_previous_output_from_workflow(){
+        let mut settings=Settings::default();
+        settings.actions.push(ActionSpec{id:"a".into(),name:"a".into(),action:Action::Undo});
+        settings.actions.push(ActionSpec{id:"w".into(),name:"w".into(),action:Action::Workflow{steps:vec![Step{action:"a".into(),condition:Condition::Always,continue_on_error:true,timeout_ms:1000};2]}});
+        let mut platform=PlatformProbe(0);
+        let out=run(&mut platform,&settings,"w",&InvocationContext::default(),&AtomicBool::new(false));
+        assert_eq!(platform.0,2);assert_eq!(out.status,Status::Partial);assert!(out.output.is_none());
     }
 }

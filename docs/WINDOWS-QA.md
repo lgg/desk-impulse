@@ -39,3 +39,5 @@ Fifth pass: test save-in-progress quit, repeated refresh, browser native pipe fa
 Sixth pass: verify large Unicode snippets with page navigation, exact clipboard copy and import/export; test 1,000 actions/snippets, filtering and scrolling. Automated headless egui frames, shared-string and concurrent mailbox tests do not substitute for real native window/GPU measurement.
 
 Comment audit gate: verify that exact browser placement does not touch another window, that ambiguous mapping and stale sessions fail before mutation, and that raw OS/bridge data does not enter action diagnostics. Verify Terminal delegated launch separately; no PID heuristic is permitted. Automated tests cover the production IPC reader, diagnostic redaction, Unicode navigation, expired browser requests and display mapping.
+
+Post-release follow-up: inject hotkey removal and rollback failures, verify dispatch blocks after incomplete rollback, check window identity before and after state changes, confirm GDI icon rendering, and simulate missing browser profile responses. Physical Win32 and mixed-DPI acceptance remains separate.

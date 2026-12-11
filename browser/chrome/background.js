@@ -32,8 +32,7 @@ async function asResult(t, created_window = false) {
   return {...asTab(t), created_window, focused: !!w.focused, window_bounds: activeBounds(w)};
 }
 function checkDeadline(m) {
-  if (m.expires_at_ms !== undefined &&
-      (!Number.isSafeInteger(m.expires_at_ms) || Date.now() >= m.expires_at_ms)) {
+  if (!Number.isSafeInteger(m.expires_at_ms) || Date.now() >= m.expires_at_ms) {
     throw Error("Browser request expired");
   }
 }
@@ -44,6 +43,7 @@ function allowed(url) {
 async function focusWindow(id, m) {
   const w = await chrome.windows.get(id);
   checkDeadline(m);
+  if (w.focused && w.state!=="minimized") return;
   await chrome.windows.update(id, w.state === "minimized" ? {state:"normal",focused:true} : {focused:true});
 }
 async function exactTab(m) {
@@ -105,10 +105,14 @@ async function place(m) {
   const bounds=placementBounds(m.placement,displays,activeBounds(w));
   checkDeadline(m);
   const latest=await exactTab(m);
-  if (!latest.active) throw Error("Browser tab no longer active");
-  if (w.state!=="normal") {
+  const latestWindow=await chrome.windows.get(m.window);
+  if (!latest.active || !latestWindow.focused) throw Error("Browser tab no longer active");
+  if (latestWindow.state!=="normal") {
     checkDeadline(m);
     await chrome.windows.update(m.window,{state:"normal"});
+    const restored=await exactTab(m);
+    const restoredWindow=await chrome.windows.get(m.window);
+    if (!restored.active || !restoredWindow.focused || restoredWindow.state!=="normal") throw Error("Browser window changed during restore");
   }
   checkDeadline(m);
   await chrome.windows.update(m.window,bounds);
@@ -116,7 +120,9 @@ async function place(m) {
   if (!Object.entries(bounds).every(([key,value])=>Number.isFinite(actual[key])&&Math.abs(actual[key]-value)<=1)) {
     throw Error("Browser rejected requested bounds");
   }
-  return asResult(await exactTab(m));
+  const result=await asResult(await exactTab(m));
+  checkDeadline(m);
+  return result;
 }
 async function execute(m) {
   checkDeadline(m);
@@ -128,6 +134,8 @@ async function execute(m) {
     const t=await exactTab(m);
     checkDeadline(m);
     await chrome.tabs.update(t.id,{active:true});
+    const activated=await exactTab(m);
+    if (!activated.active) throw Error("Browser did not activate requested tab");
     await focusWindow(t.windowId,m);
     return asResult(await exactTab(m));
   }
@@ -156,6 +164,8 @@ async function execute(m) {
     t=await chrome.tabs.create({windowId:w.id,url:m.url,active:true});
   } else {
     const active=unique(await chrome.tabs.query({windowId:w.id,active:true}),"No unique active tab");
+    const current=await chrome.tabs.get(active.id);
+    if (!current.active || current.windowId!==w.id) throw Error("Active tab changed before replacement");
     checkDeadline(m);
     t=await chrome.tabs.update(active.id,{url:m.url,active:true});
   }
@@ -178,7 +188,7 @@ function reconnectNow() {
 async function dispatch(m) {
   if (busy) throw Error("Previous browser operation is still running");
   busy=true;
-  try {return await execute(m);}
+  try {const result=await execute(m);checkDeadline(m);return result;}
   finally {busy=false;}
 }
 function disconnect(p) {

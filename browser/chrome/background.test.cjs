@@ -1,13 +1,15 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const {execute,allowed}=require("./background.js");
+const {execute:productionExecute,dispatch:productionDispatch,allowed}=require("./background.js");
+const execute=m=>productionExecute({expires_at_ms:Date.now()+1000,...m});
+const dispatch=m=>productionDispatch({expires_at_ms:Date.now()+1000,...m});
 function setup(){
-  let tab={id:1,windowId:3,url:"https://example.com/?x=1#one",active:false};
+  let tab={id:1,windowId:3,url:"https://example.com/?x=1#one",active:true};
   let win={id:3,state:"normal",focused:false,left:10,top:20,width:800,height:600};
   const calls=[];
   global.chrome={tabs:{
     get:async()=>({...tab}),
-    query:async()=>[{...tab}],
+    query:async(options)=>((options.windowId===undefined||options.windowId===tab.windowId)&&(options.active===undefined||options.active===tab.active))?[{...tab}]:[],
     update:async(id,options)=>{calls.push(["update",id,options]);tab={...tab,...options};return {...tab}},
     create:async(options)=>{calls.push(["create",options]);tab={id:2,...options};return {...tab}}
   },windows:{
@@ -48,7 +50,6 @@ test("unsafe URL schemes and credentials are rejected",async()=>{
 
 test("overlapping operations fail without queuing a delayed mutation",async()=>{
   setup();
-  const {dispatch}=require("./background.js");
   let release;
   chrome.tabs.query=()=>new Promise(resolve=>{release=resolve;});
   const first=dispatch({op:"list"});
@@ -88,4 +89,26 @@ test("mixed DPI placement requires a unique match and clamps to work area",()=>{
   const d={id:"scaled",primary:false,dpi:144,area:{x:1920,y:0,w:1920,h:1080},work:{x:1920,y:0,w:1920,h:1080}};
   const b={isPrimary:false,bounds:{left:1920,top:0,width:1280,height:720},workArea:{left:1920,top:0,width:1280,height:720}};
   assert.deepEqual(placementBounds({displays:[d],target:"scaled",cursor:[3800,1000],size:[900,600],center:false},[b],{x:0,y:0,w:800,h:600}),{left:2600,top:320,width:600,height:400});
+});
+
+test("placement refuses a window that loses focus during display discovery",async()=>{
+  const {calls}=setup();
+  const url="https://example.com/?x=1#one";
+  await execute({op:"focus",session:null,tab:1,window:3,url});
+  chrome.system={display:{getInfo:async()=>{await chrome.windows.update(3,{focused:false});return [display];}}};
+  const before=calls.length;
+  await assert.rejects(execute({op:"place",session:null,tab:1,window:3,url,placement:{displays:[native],target:"monitor",cursor:[900,500],size:[800,600],center:true}}),/no longer active/);
+  assert.equal(calls.length,before+1);
+});
+
+test("missing deadline is rejected by production dispatcher before mutation",async()=>{
+  const {calls}=setup();
+  await assert.rejects(productionDispatch({op:"new_tab",url:"https://example.com/"}),/expired/);
+  assert.equal(calls.length,0);
+});
+test("replace never changes a tab that ceased to be active",async()=>{
+  const {calls}=setup();const get=chrome.tabs.get;
+  chrome.tabs.get=async id=>({...await get(id),active:false});
+  await assert.rejects(execute({op:"replace",url:"https://example.com/new"}),/Active tab changed/);
+  assert.equal(calls.length,0);
 });
