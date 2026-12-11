@@ -49,6 +49,11 @@ pub enum Event {
 struct QueuedAction {
     job: Job,
     revision: u64,
+    deadline: Instant,
+}
+const INVOCATION_TTL: Duration = Duration::from_secs(5);
+fn invocation_is_current(deadline: Instant, now: Instant) -> bool {
+    now < deadline
 }
 struct SettingsChange<'a>(&'a AtomicU64);
 impl<'a> SettingsChange<'a> {
@@ -181,6 +186,7 @@ impl Client {
                 .try_send(QueuedAction {
                     job,
                     revision: self.revision.load(Ordering::Acquire),
+                    deadline: Instant::now() + INVOCATION_TTL,
                 })
                 .is_ok()
         } else {
@@ -496,13 +502,15 @@ fn start_hotkeys(
                                 && !thread_blocked.load(Ordering::Acquire)
                                 && !win::RECORDING.load(Ordering::Acquire)
                         }) {
-                            let ctx = win::capture_invocation("hotkey");
                             let revision = revision.load(Ordering::Acquire);
+                            let deadline = Instant::now() + INVOCATION_TTL;
+                            let ctx = win::capture_invocation("hotkey");
                             if revision & 1 == 0
                                 && jobs
                                     .try_send(QueuedAction {
                                         job: Job::RunUi(r.action.clone(), ctx),
                                         revision,
+                                        deadline,
                                     })
                                     .is_err()
                             {
@@ -914,10 +922,11 @@ fn action_worker(
             break;
         }
         let queued_revision = queued.revision;
+        let deadline = queued.deadline;
         let job = queued.job;
         let job = match job {
             Job::RunUi(id, seed) => {
-                if seed.expired() {
+                if seed.expired() || !invocation_is_current(deadline, Instant::now()) {
                     continue_run_rejected(None, &events, &id, "Queued shortcut expired");
                     continue;
                 }
@@ -940,7 +949,7 @@ fn action_worker(
                 Job::RunUi(..) => bail!("UI invocation was not normalized"),
                 Job::Run(id, ctx, response) => {
                     let paused = hotkeys_unavailable(&paused_state, &blocked);
-                    if (ctx.source == "cli" && win::invocation_expired(&ctx))
+                    if !invocation_is_current(deadline, Instant::now())
                         || (paused && ctx.source == "hotkey")
                     {
                         continue_run_rejected(
@@ -950,7 +959,7 @@ fn action_worker(
                             if paused && ctx.source == "hotkey" {
                                 "Shortcut paused"
                             } else {
-                                "Queued CLI request expired"
+                                "Queued invocation expired"
                             },
                         );
                         return Ok(());
@@ -995,6 +1004,15 @@ fn action_worker(
                         );
                         return Ok(());
                     }
+                    if !invocation_is_current(deadline, Instant::now()) {
+                        continue_run_rejected(
+                            response,
+                            &events,
+                            &id,
+                            "Queued invocation expired before execution",
+                        );
+                        return Ok(());
+                    }
                     let out = engine::run(&mut platform, &s, &id, &ctx, &cancel).redacted();
                     if let Some(tx) = response {
                         let _ = tx.send(out.clone());
@@ -1007,6 +1025,26 @@ fn action_worker(
         })();
         if result.is_err() {
             let _ = events.send(Event::Status("Action dispatcher failed".into()));
+        }
+    }
+}
+
+fn wait_cli_outcome(
+    rx: &Receiver<Outcome>,
+    shutdown: &AtomicBool,
+    deadline: Instant,
+) -> Result<Outcome> {
+    loop {
+        ensure!(
+            !shutdown.load(Ordering::Acquire),
+            "Application is shutting down; action may have had side effects"
+        );
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "CLI response deadline expired");
+        match rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
+            Ok(outcome) => return Ok(outcome),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => bail!("Action dispatcher stopped"),
         }
     }
 }
@@ -1025,8 +1063,8 @@ fn local_server(
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let endpoint = bridge::Endpoint::new(listener.local_addr()?.port(), "desktop".into())?;
     let path = endpoint_path()?;
-    bridge::publish_endpoint(&path, &endpoint)?;
     let port = endpoint.port;
+    let published = endpoint.clone();
     std::thread::Builder::new()
         .name("ipc-listener".into())
         .spawn(move || {
@@ -1110,13 +1148,29 @@ fn local_server(
                                     .ok_or_else(|| anyhow!("Action ID required"))?;
                                 ensure!(!id.is_empty() && id.len() <= 128, "Invalid action ID");
                                 let id = id.to_owned();
+                                let deadline = Instant::now() + INVOCATION_TTL;
+                                let queued_revision = revision.load(Ordering::Acquire);
+                                let ctx = win::snapshot_external("cli");
+                                ensure!(
+                                    invocation_is_current(deadline, Instant::now()),
+                                    "CLI invocation expired during context resolution"
+                                );
+                                ensure!(
+                                    !closing.load(Ordering::Acquire),
+                                    "Application is shutting down"
+                                );
                                 let (tx, rx) = mpsc::channel();
                                 jobs.try_send(QueuedAction {
-                                    job: Job::Run(id, win::snapshot_external("cli"), Some(tx)),
-                                    revision: revision.load(Ordering::Acquire),
+                                    job: Job::Run(id, ctx, Some(tx)),
+                                    revision: queued_revision,
+                                    deadline,
                                 })
                                 .map_err(|_| anyhow!("Action queue is full"))?;
-                                let result = rx.recv_timeout(Duration::from_secs(310))?;
+                                let result = wait_cli_outcome(
+                                    &rx,
+                                    &closing,
+                                    Instant::now() + Duration::from_secs(310),
+                                )?;
                                 Ok(json!({"status":result.status,"message":result.message}))
                             }
                             _ => Err(anyhow!("Unsupported command")),
@@ -1140,6 +1194,7 @@ fn local_server(
                 }
             }
         })?;
+    bridge::publish_endpoint(&path, &published)?;
     Ok((path, port))
 }
 fn remote(body: Value) -> Result<Value> {
@@ -1465,6 +1520,41 @@ mod mailbox_tests {
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
+    #[test]
+    fn monotonic_invocation_deadline_rejects_exact_boundary() {
+        let start = Instant::now();
+        let deadline = start + INVOCATION_TTL;
+        assert!(invocation_is_current(deadline, start));
+        assert!(!invocation_is_current(deadline, deadline));
+        assert!(!invocation_is_current(
+            deadline,
+            deadline + Duration::from_millis(1)
+        ));
+    }
+    #[test]
+    fn cli_wait_stops_on_shutdown_even_if_sender_is_alive() {
+        let (_tx, rx) = mpsc::channel();
+        let shutdown = AtomicBool::new(true);
+        assert!(wait_cli_outcome(
+            &rx,
+            &shutdown,
+            Instant::now() + Duration::from_secs(310)
+        )
+        .is_err());
+    }
+    #[test]
+    fn cli_wait_returns_completed_result_and_rejects_closed_dispatcher() {
+        let (tx, rx) = mpsc::channel();
+        let shutdown = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        tx.send(Outcome::success("done")).unwrap();
+        assert_eq!(
+            wait_cli_outcome(&rx, &shutdown, deadline).unwrap().status,
+            Status::Success
+        );
+        drop(tx);
+        assert!(wait_cli_outcome(&rx, &shutdown, deadline).is_err());
+    }
     #[test]
     fn shutdown_cannot_be_cleared_by_next_action() {
         let cancel = AtomicBool::new(true);

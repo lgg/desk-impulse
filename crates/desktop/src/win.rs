@@ -1678,14 +1678,6 @@ impl UiInvocation {
         self.captured.elapsed() > Duration::from_secs(5)
     }
 }
-pub fn invocation_expired(ctx: &InvocationContext) -> bool {
-    (SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64)
-        .saturating_sub(ctx.timestamp_ms)
-        > 5000
-}
 pub fn capture_ui_invocation() -> UiInvocation {
     capture_invocation("ui")
 }
