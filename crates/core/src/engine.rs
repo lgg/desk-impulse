@@ -86,7 +86,12 @@ impl Default for Registry {
     }
 }
 fn checked_outcome(mut outcome: Outcome, control: &Control<'_>) -> Outcome {
-    if let Err(status) = control.check() { outcome.status = status; outcome.message = "Action exceeded its deadline or was cancelled; side effects may have occurred".into(); outcome.output = None; }
+    if let Err(status) = control.check() {
+        outcome.status = status;
+        outcome.message =
+            "Action exceeded its deadline or was cancelled; side effects may have occurred".into();
+        outcome.output = None;
+    }
     outcome
 }
 pub fn run(
@@ -108,7 +113,10 @@ pub fn run(
         return Outcome::new(s, "Action interrupted");
     }
     let Action::Workflow { steps } = &action.action else {
-        return checked_outcome(platform.execute(&action.action, settings, ctx, &outputs, &control), &control);
+        return checked_outcome(
+            platform.execute(&action.action, settings, ctx, &outputs, &control),
+            &control,
+        );
     };
     let mut previous = false;
     let mut failed = false;
@@ -131,11 +139,18 @@ pub fn run(
             c => platform.condition(c, ctx, &outputs, &step_control),
         };
         if let Err(status) = step_control.check() {
-            if status == Status::Cancelled || !step.continue_on_error { return Outcome::new(status, "Workflow condition interrupted"); }
-            previous = false; failed = true; continue;
+            if status == Status::Cancelled || !step.continue_on_error {
+                return Outcome::new(status, "Workflow condition interrupted");
+            }
+            previous = false;
+            failed = true;
+            continue;
         }
         match condition {
-            Ok(false) => { previous = false; continue; },
+            Ok(false) => {
+                previous = false;
+                continue;
+            }
             Err(_) => {
                 previous = false;
                 failed = true;
@@ -152,10 +167,17 @@ pub fn run(
         if matches!(next.action, Action::Workflow { .. }) {
             return Outcome::new(Status::Failed, "Nested workflow rejected");
         }
-        let outcome = checked_outcome(platform.execute(&next.action, settings, ctx, &outputs, &step_control), &step_control);
+        let outcome = checked_outcome(
+            platform.execute(&next.action, settings, ctx, &outputs, &step_control),
+            &step_control,
+        );
         executed += 1;
         previous = outcome.status == Status::Success;
-        if let Some(output) = outcome.output.clone().filter(|_| matches!(outcome.status, Status::Success | Status::Partial)) {
+        if let Some(output) = outcome
+            .output
+            .clone()
+            .filter(|_| matches!(outcome.status, Status::Success | Status::Partial))
+        {
             outputs.insert(step.action.clone(), output.clone());
             last = Some(output);
         }
@@ -393,44 +415,161 @@ mod provider_tests {
 #[cfg(test)]
 mod regression_tests {
     use super::*;
-    struct Probe { calls: usize, fail: bool, cancel: bool }
+    struct Probe {
+        calls: usize,
+        fail: bool,
+        cancel: bool,
+    }
     impl Platform for Probe {
-        fn snapshot(&self,_:&str)->InvocationContext { InvocationContext::default() }
-        fn windows(&self,_:bool)->Vec<Window>{vec![]}
-        fn displays(&self)->Vec<Display>{vec![]}
-        fn condition(&mut self,_:&Condition,_:&InvocationContext,_:&BTreeMap<String,Output>,_:&Control<'_>)->Result<bool>{Ok(false)}
-        fn execute(&mut self,_:&Action,_:&Settings,_:&InvocationContext,outputs:&BTreeMap<String,Output>,c:&Control<'_>)->Outcome{
-            self.calls+=1;
-            if self.cancel {c.cancelled.store(true,Ordering::Release);}
-            if self.fail && self.calls==1 {return Outcome::new(Status::Failed,"failure").with_output(Output::ExitCode(99))}
-            assert!(outputs.is_empty(),"Failed action leaked its output");
+        fn snapshot(&self, _: &str) -> InvocationContext {
+            InvocationContext::default()
+        }
+        fn windows(&self, _: bool) -> Vec<Window> {
+            vec![]
+        }
+        fn displays(&self) -> Vec<Display> {
+            vec![]
+        }
+        fn condition(
+            &mut self,
+            _: &Condition,
+            _: &InvocationContext,
+            _: &BTreeMap<String, Output>,
+            _: &Control<'_>,
+        ) -> Result<bool> {
+            Ok(false)
+        }
+        fn execute(
+            &mut self,
+            _: &Action,
+            _: &Settings,
+            _: &InvocationContext,
+            outputs: &BTreeMap<String, Output>,
+            c: &Control<'_>,
+        ) -> Outcome {
+            self.calls += 1;
+            if self.cancel {
+                c.cancelled.store(true, Ordering::Release);
+            }
+            if self.fail && self.calls == 1 {
+                return Outcome::new(Status::Failed, "failure").with_output(Output::ExitCode(99));
+            }
+            assert!(outputs.is_empty(), "Failed action leaked its output");
             Outcome::success("done")
         }
     }
-    fn scenario(continue_on_error:bool,condition:Condition)->Settings{
-        let mut s=Settings::default();
-        for id in ["a","b"] {s.actions.push(ActionSpec{id:id.into(),name:id.into(),action:Action::Undo});}
-        s.actions.push(ActionSpec{id:"w".into(),name:"workflow".into(),action:Action::Workflow{steps:vec![
-            Step{action:"a".into(),condition:Condition::Always,continue_on_error,timeout_ms:1000},
-            Step{action:"b".into(),condition,continue_on_error:false,timeout_ms:1000}
-        ]}});s
+    fn scenario(continue_on_error: bool, condition: Condition) -> Settings {
+        let mut s = Settings::default();
+        for id in ["a", "b"] {
+            s.actions.push(ActionSpec {
+                id: id.into(),
+                name: id.into(),
+                action: Action::Undo,
+            });
+        }
+        s.actions.push(ActionSpec {
+            id: "w".into(),
+            name: "workflow".into(),
+            action: Action::Workflow {
+                steps: vec![
+                    Step {
+                        action: "a".into(),
+                        condition: Condition::Always,
+                        continue_on_error,
+                        timeout_ms: 1000,
+                    },
+                    Step {
+                        action: "b".into(),
+                        condition,
+                        continue_on_error: false,
+                        timeout_ms: 1000,
+                    },
+                ],
+            },
+        });
+        s
     }
-    #[test] fn failure_stops_or_continues_without_invalid_outputs(){
-        for policy in [false,true] {let mut p=Probe{calls:0,fail:true,cancel:false};let s=scenario(policy,Condition::Always);
-            let out=run(&mut p,&s,"w",&InvocationContext::default(),&AtomicBool::new(false));
-            assert_eq!(p.calls,if policy{2}else{1});assert_eq!(out.status,if policy{Status::Partial}else{Status::Failed});}
+    #[test]
+    fn failure_stops_or_continues_without_invalid_outputs() {
+        for policy in [false, true] {
+            let mut p = Probe {
+                calls: 0,
+                fail: true,
+                cancel: false,
+            };
+            let s = scenario(policy, Condition::Always);
+            let out = run(
+                &mut p,
+                &s,
+                "w",
+                &InvocationContext::default(),
+                &AtomicBool::new(false),
+            );
+            assert_eq!(p.calls, if policy { 2 } else { 1 });
+            assert_eq!(
+                out.status,
+                if policy {
+                    Status::Partial
+                } else {
+                    Status::Failed
+                }
+            );
+        }
     }
-    #[test] fn failed_previous_skips_conditional_step(){
-        let mut p=Probe{calls:0,fail:true,cancel:false};let s=scenario(true,Condition::PreviousSucceeded);
-        assert_eq!(run(&mut p,&s,"w",&InvocationContext::default(),&AtomicBool::new(false)).status,Status::Partial);assert_eq!(p.calls,1);
+    #[test]
+    fn failed_previous_skips_conditional_step() {
+        let mut p = Probe {
+            calls: 0,
+            fail: true,
+            cancel: false,
+        };
+        let s = scenario(true, Condition::PreviousSucceeded);
+        assert_eq!(
+            run(
+                &mut p,
+                &s,
+                "w",
+                &InvocationContext::default(),
+                &AtomicBool::new(false)
+            )
+            .status,
+            Status::Partial
+        );
+        assert_eq!(p.calls, 1);
     }
-    #[test] fn cancellation_during_final_step_is_not_success(){
-        let mut p=Probe{calls:0,fail:false,cancel:true};let s=scenario(true,Condition::Always);
-        assert_eq!(run(&mut p,&s,"w",&InvocationContext::default(),&AtomicBool::new(false)).status,Status::Cancelled);assert_eq!(p.calls,1);
+    #[test]
+    fn cancellation_during_final_step_is_not_success() {
+        let mut p = Probe {
+            calls: 0,
+            fail: false,
+            cancel: true,
+        };
+        let s = scenario(true, Condition::Always);
+        assert_eq!(
+            run(
+                &mut p,
+                &s,
+                "w",
+                &InvocationContext::default(),
+                &AtomicBool::new(false)
+            )
+            .status,
+            Status::Cancelled
+        );
+        assert_eq!(p.calls, 1);
     }
-    #[test] fn expired_control_rejects_late_success(){
-        let stop=AtomicBool::new(false);let c=Control{cancelled:&stop,deadline:Instant::now()};
-        let out=checked_outcome(Outcome::success("late").with_output(Output::ExitCode(0)),&c);
-        assert_eq!(out.status,Status::Timeout);assert!(out.output.is_none());
+    #[test]
+    fn expired_control_rejects_late_success() {
+        let stop = AtomicBool::new(false);
+        let c = Control {
+            cancelled: &stop,
+            deadline: Instant::now(),
+        };
+        let out = checked_outcome(
+            Outcome::success("late").with_output(Output::ExitCode(0)),
+            &c,
+        );
+        assert_eq!(out.status, Status::Timeout);
+        assert!(out.output.is_none());
     }
 }

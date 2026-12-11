@@ -383,7 +383,9 @@ pub fn displays() -> Vec<Display> {
     list
 }
 fn display_of(hwnd: Hwnd) -> Option<Display> {
-    if hwnd==0 { return None; }
+    if hwnd == 0 {
+        return None;
+    }
     monitor_info(unsafe { MonitorFromWindow(hwnd, 2) })
 }
 #[repr(C)]
@@ -585,7 +587,9 @@ pub fn snapshot(source: &str) -> InvocationContext {
         }
     }
 }
-pub fn is_foreground(id:&WindowId)->bool { valid(id) && unsafe { GetForegroundWindow()==id.handle as Hwnd } }
+pub fn is_foreground(id: &WindowId) -> bool {
+    valid(id) && unsafe { GetForegroundWindow() == id.handle as Hwnd }
+}
 pub fn focus(id: &WindowId, toggle: bool) -> Result<()> {
     ensure!(valid(id), "Window is missing or changed");
     let h = id.handle as Hwnd;
@@ -611,7 +615,12 @@ pub fn focus(id: &WindowId, toggle: bool) -> Result<()> {
             ensure!(IsIconic(h) == 0, "Window did not restore");
         }
         SetForegroundWindow(h);
-        for _ in 0..15 { if GetForegroundWindow()==h && valid(id) { return Ok(()); } std::thread::sleep(Duration::from_millis(15)); }
+        for _ in 0..15 {
+            if GetForegroundWindow() == h && valid(id) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
         bail!("Windows refused foreground activation")
     }
 }
@@ -649,7 +658,15 @@ pub fn place(id: &WindowId, r: Rect) -> Result<()> {
             bail!("Non-resizable window cannot fit target")
         }
         if resize {
-            let dpi = monitor_info(MonitorFromPoint(Point{x:r.x+r.w/2,y:r.y+r.h/2},2)).map(|d| d.dpi).unwrap_or(96);
+            let dpi = monitor_info(MonitorFromPoint(
+                Point {
+                    x: r.x + r.w / 2,
+                    y: r.y + r.h / 2,
+                },
+                2,
+            ))
+            .map(|d| d.dpi)
+            .unwrap_or(96);
             let mut m = MinMaxInfo::default();
             m.min_track.x = GetSystemMetricsForDpi(34, dpi);
             m.min_track.y = GetSystemMetricsForDpi(35, dpi);
@@ -685,7 +702,14 @@ pub fn place(id: &WindowId, r: Rect) -> Result<()> {
         }
         for _ in 0..30 {
             ensure!(valid(id), "Window changed during placement");
-            if let Some(actual)=bounds(h) { if (actual.x-r.x).abs()<=4 && (actual.y-r.y).abs()<=4 && (!resize || ((actual.w-r.w).abs()<=4&&(actual.h-r.h).abs()<=4)) { return Ok(()); } }
+            if let Some(actual) = bounds(h) {
+                if (actual.x - r.x).abs() <= 4
+                    && (actual.y - r.y).abs() <= 4
+                    && (!resize || ((actual.w - r.w).abs() <= 4 && (actual.h - r.h).abs() <= 4))
+                {
+                    return Ok(());
+                }
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
         bail!("Window rejected requested bounds or did not respond")
@@ -747,7 +771,11 @@ pub fn clipboard(text: &str, control: &desk_impulse_core::engine::Control<'_>) -
             GlobalFree(mem);
             bail!("Clipboard is busy or action cancelled")
         }
-        if control.check().is_err() { CloseClipboard(); GlobalFree(mem); bail!("Clipboard operation interrupted"); }
+        if control.check().is_err() {
+            CloseClipboard();
+            GlobalFree(mem);
+            bail!("Clipboard operation interrupted");
+        }
         let ok = EmptyClipboard() != 0 && SetClipboardData(13, mem) != 0;
         CloseClipboard();
         if !ok {
@@ -1203,29 +1231,78 @@ pub fn window_icon(executable: &str) -> Option<Vec<u8>> {
     }
 }
 
-pub fn resolve_executable(exe:&str)->Result<std::path::PathBuf>{
-    let path=std::path::PathBuf::from(exe);
-    if path.components().count()>1 || path.is_absolute(){return Ok(path)}
-    let name=if exe.to_lowercase().ends_with(".exe"){exe.to_owned()}else{format!("{exe}.exe")};
+pub fn resolve_executable(exe: &str) -> Result<std::path::PathBuf> {
+    let path = std::path::PathBuf::from(exe);
+    if path.components().count() > 1 || path.is_absolute() {
+        return Ok(path);
+    }
+    let name = if exe.to_lowercase().ends_with(".exe") {
+        exe.to_owned()
+    } else {
+        format!("{exe}.exe")
+    };
     // Registered App Paths is how normal Chrome installs are discovered without shell elevation.
-    let key=wide(format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{name}"));
-    for hive in [0x80000001u32,0x80000002u32] {
-        let mut size=0u32;
-        let h=hive as i32 as isize;
-        if unsafe{RegGetValueW(h,key.as_ptr(),std::ptr::null(),2|4,std::ptr::null_mut(),std::ptr::null_mut(),&mut size)}==0 && size>2&&size<=65536 {
-            let mut value=vec![0u16;size.div_ceil(2) as usize];
-            if unsafe{RegGetValueW(h,key.as_ptr(),std::ptr::null(),2|4,std::ptr::null_mut(),value.as_mut_ptr().cast(),&mut size)}==0 {
-                let v=std::path::PathBuf::from(string(&value)); if v.is_file(){return Ok(v)}
+    let key = wide(format!(
+        r"Software\Microsoft\Windows\CurrentVersion\App Paths\{name}"
+    ));
+    for hive in [0x80000001u32, 0x80000002u32] {
+        let mut size = 0u32;
+        let h = hive as i32 as isize;
+        if unsafe {
+            RegGetValueW(
+                h,
+                key.as_ptr(),
+                std::ptr::null(),
+                2 | 4,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        } == 0
+            && size > 2
+            && size <= 65536
+        {
+            let mut value = vec![0u16; size.div_ceil(2) as usize];
+            if unsafe {
+                RegGetValueW(
+                    h,
+                    key.as_ptr(),
+                    std::ptr::null(),
+                    2 | 4,
+                    std::ptr::null_mut(),
+                    value.as_mut_ptr().cast(),
+                    &mut size,
+                )
+            } == 0
+            {
+                let v = std::path::PathBuf::from(string(&value));
+                if v.is_file() {
+                    return Ok(v);
+                }
             }
         }
     }
     Ok(path)
 }
-pub fn snapshot_external(source:&str)->InvocationContext{
-    let mut ctx=snapshot(source);
-    if ctx.foreground.as_ref().is_some_and(|id|id.pid==unsafe{GetCurrentProcessId()}) {
-        let id=HISTORY.get_or_init(Default::default).lock().ok().and_then(|h|h.first().cloned());
-        if let Some(id)=id.filter(valid){ctx.foreground_display=display_of(id.handle as Hwnd);ctx.foreground=Some(id);}else{ctx.foreground=None;ctx.foreground_display=None;}
+pub fn snapshot_external(source: &str) -> InvocationContext {
+    let mut ctx = snapshot(source);
+    if ctx
+        .foreground
+        .as_ref()
+        .is_some_and(|id| id.pid == unsafe { GetCurrentProcessId() })
+    {
+        let id = HISTORY
+            .get_or_init(Default::default)
+            .lock()
+            .ok()
+            .and_then(|h| h.first().cloned());
+        if let Some(id) = id.filter(valid) {
+            ctx.foreground_display = display_of(id.handle as Hwnd);
+            ctx.foreground = Some(id);
+        } else {
+            ctx.foreground = None;
+            ctx.foreground_display = None;
+        }
     }
     ctx
 }
@@ -1233,28 +1310,60 @@ pub fn snapshot_external(source:&str)->InvocationContext{
 #[cfg(test)]
 mod native_regressions {
     use super::*;
-    #[test] fn actual_hotkey_conflict_and_release() {
-        let mut msg=Msg::default();
-        unsafe {PeekMessageW(&mut msg,0,0,0,0);}
-        let mut registered=None;
-        for key in 0x7c..=0x87 { if unsafe{RegisterHotKey(0,0x4141,2|4|0x4000,key)}!=0 {registered=Some(key);break} }
-        let key=registered.expect("No available test hotkey in hosted session");
-        let duplicate=unsafe{RegisterHotKey(0,0x4142,2|4|0x4000,key)};
-        if duplicate!=0 {unsafe{UnregisterHotKey(0,0x4142);}}
-        assert_eq!(unsafe{UnregisterHotKey(0,0x4141)},1);
-        assert_eq!(duplicate,0,"Windows allowed duplicate global combination");
-        assert_ne!(unsafe{RegisterHotKey(0,0x4142,2|4|0x4000,key)},0);
-        assert_ne!(unsafe{UnregisterHotKey(0,0x4142)},0);
-    }
-    #[test] fn actual_window_identity_rejects_destroyed_handle(){
+    #[test]
+    fn actual_hotkey_conflict_and_release() {
+        let mut msg = Msg::default();
         unsafe {
-            let hwnd=CreateWindowExW(0,wide("STATIC").as_ptr(),wide("DeskImpulse QA").as_ptr(),0,0,0,200,100,0,0,0,std::ptr::null());
-            assert_ne!(hwnd,0);
-            let id=identity(hwnd).expect("Real Win32 window identity");
-            assert!(valid(&id));let mut wrong=id.clone();wrong.started=wrong.started.wrapping_add(1);assert!(!valid(&wrong));
-            assert_ne!(DestroyWindow(hwnd),0);assert!(!valid(&id));
+            PeekMessageW(&mut msg, 0, 0, 0, 0);
+        }
+        let mut registered = None;
+        for key in 0x7c..=0x87 {
+            if unsafe { RegisterHotKey(0, 0x4141, 2 | 4 | 0x4000, key) } != 0 {
+                registered = Some(key);
+                break;
+            }
+        }
+        let key = registered.expect("No available test hotkey in hosted session");
+        let duplicate = unsafe { RegisterHotKey(0, 0x4142, 2 | 4 | 0x4000, key) };
+        if duplicate != 0 {
+            unsafe {
+                UnregisterHotKey(0, 0x4142);
+            }
+        }
+        assert_eq!(unsafe { UnregisterHotKey(0, 0x4141) }, 1);
+        assert_eq!(duplicate, 0, "Windows allowed duplicate global combination");
+        assert_ne!(unsafe { RegisterHotKey(0, 0x4142, 2 | 4 | 0x4000, key) }, 0);
+        assert_ne!(unsafe { UnregisterHotKey(0, 0x4142) }, 0);
+    }
+    #[test]
+    fn actual_window_identity_rejects_destroyed_handle() {
+        unsafe {
+            let hwnd = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                wide("DeskImpulse QA").as_ptr(),
+                0,
+                0,
+                0,
+                200,
+                100,
+                0,
+                0,
+                0,
+                std::ptr::null(),
+            );
+            assert_ne!(hwnd, 0);
+            let id = identity(hwnd).expect("Real Win32 window identity");
+            assert!(valid(&id));
+            let mut wrong = id.clone();
+            wrong.started = wrong.started.wrapping_add(1);
+            assert!(!valid(&wrong));
+            assert_ne!(DestroyWindow(hwnd), 0);
+            assert!(!valid(&id));
         }
     }
 }
 
-pub fn seed_foreground(){foreground_event(0,3,unsafe{GetForegroundWindow()},0,0,0,0);}
+pub fn seed_foreground() {
+    foreground_event(0, 3, unsafe { GetForegroundWindow() }, 0, 0, 0, 0);
+}

@@ -13,7 +13,9 @@ pub fn read(path: &Path) -> Result<Settings> {
     );
     let mut bytes = Vec::new();
     use std::io::Read;
-    fs::File::open(path)?.take(MAX_CONFIG + 1).read_to_end(&mut bytes)?;
+    fs::File::open(path)?
+        .take(MAX_CONFIG + 1)
+        .read_to_end(&mut bytes)?;
     decode(&bytes)
 }
 pub fn backup_path(path: &Path) -> PathBuf {
@@ -37,17 +39,27 @@ pub fn save(path: &Path, s: &Settings, replace: impl Fn(&Path, &Path) -> Result<
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
-    let tmp = path.with_extension(format!("json.{}.{nonce}.tmp",std::process::id()));
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-    struct Cleanup(PathBuf); impl Drop for Cleanup { fn drop(&mut self) { let _=fs::remove_file(&self.0); } }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let tmp = path.with_extension(format!("json.{}.{nonce}.tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
     let _cleanup = Cleanup(tmp.clone());
     file.write_all(&bytes)?;
     file.sync_all()?;
     drop(file);
     if read(path).is_ok() {
         let b = backup_path(path);
-        let bt = path.with_extension(format!("bak.{}.{nonce}.tmp",std::process::id()));
+        let bt = path.with_extension(format!("bak.{}.{nonce}.tmp", std::process::id()));
         let _backup_cleanup = Cleanup(bt.clone());
         fs::copy(path, &bt)?;
         fs::File::open(&bt)?.sync_all()?;
@@ -98,16 +110,35 @@ mod tests {
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
-    #[test] fn backup_survives_corruption_and_failed_replace(){
-        let root=std::env::temp_dir().join(format!("deskimpulse-test-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        fs::create_dir_all(&root).unwrap();let path=root.join("settings.json");
-        let a=Settings::default();let mut b=a.clone();b.theme=crate::Theme::Dark;
-        let replace=|from:&Path,to:&Path|{if to.exists(){fs::remove_file(to)?;}fs::rename(from,to)?;Ok(())};
-        save(&path,&a,replace).unwrap();save(&path,&b,replace).unwrap();
-        assert_eq!(load(&path).unwrap().0,b);
-        assert!(save(&path,&a,|_,_|anyhow::bail!("injected write failure")).is_err());
-        assert_eq!(load(&path).unwrap().0,b);
-        fs::write(&path,b"broken").unwrap();assert_eq!(load(&path).unwrap(),(a,true));
+    #[test]
+    fn backup_survives_corruption_and_failed_replace() {
+        let root = std::env::temp_dir().join(format!(
+            "deskimpulse-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.json");
+        let a = Settings::default();
+        let mut b = a.clone();
+        b.theme = crate::Theme::Dark;
+        let replace = |from: &Path, to: &Path| {
+            if to.exists() {
+                fs::remove_file(to)?;
+            }
+            fs::rename(from, to)?;
+            Ok(())
+        };
+        save(&path, &a, replace).unwrap();
+        save(&path, &b, replace).unwrap();
+        assert_eq!(load(&path).unwrap().0, b);
+        assert!(save(&path, &a, |_, _| anyhow::bail!("injected write failure")).is_err());
+        assert_eq!(load(&path).unwrap().0, b);
+        fs::write(&path, b"broken").unwrap();
+        assert_eq!(load(&path).unwrap(), (a, true));
         fs::remove_dir_all(root).unwrap();
     }
 }
