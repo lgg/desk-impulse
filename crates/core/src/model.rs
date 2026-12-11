@@ -301,6 +301,7 @@ pub enum Output {
 pub enum DiagnosticCode {
     LaunchUnverified,
     BrowserPlacementUnverified,
+    BrowserFocusUnverified,
     WindowFailed,
     ClipboardFailed,
     ClipboardCleared,
@@ -319,6 +320,7 @@ impl DiagnosticCode {
     fn public_message(self) -> &'static str {
         match self {
             Self::LaunchUnverified => "Process started; window identity could not be established",
+            Self::BrowserFocusUnverified => "Browser tab verified; focus could not be verified",
             Self::BrowserPlacementUnverified => {
                 "Browser action completed; placement could not be verified"
             }

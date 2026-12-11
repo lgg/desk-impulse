@@ -474,6 +474,10 @@ pub fn valid(id: &WindowId) -> bool {
 fn checked_monitor_dpi(result: i32, x: u32, y: u32) -> Option<u32> {
     (result == 0 && x > 0 && x == y).then_some(x)
 }
+fn unique_physical_id(completed: bool, ids: &[String]) -> Option<String> {
+    (completed && ids.len() == 1 && !ids[0].is_empty()).then(|| ids[0].clone())
+}
+
 fn monitor_info(m: Handle) -> Option<Display> {
     unsafe {
         let mut info: MonitorInfo = std::mem::zeroed();
@@ -482,26 +486,20 @@ fn monitor_info(m: Handle) -> Option<Display> {
             return None;
         }
         let label = string(&info.device);
-        let mut dev: DisplayDevice = std::mem::zeroed();
-        dev.size = std::mem::size_of::<DisplayDevice>() as u32;
         let mut ids = Vec::new();
-        for i in 0..16 {
+        let mut completed = false;
+        for i in 0..128 {
+            let mut dev: DisplayDevice = std::mem::zeroed();
             dev.size = std::mem::size_of::<DisplayDevice>() as u32;
             if EnumDisplayDevicesW(info.device.as_ptr(), i, &mut dev, 1) == 0 {
+                completed = true;
                 break;
             }
-            let id = string(&dev.id);
-            if dev.flags & 1 != 0 && !id.is_empty() {
-                ids.push(id);
+            if dev.flags & 1 != 0 {
+                ids.push(string(&dev.id));
             }
         }
-        ids.sort();
-        ids.dedup();
-        let id = if ids.len() == 1 {
-            ids.remove(0)
-        } else {
-            String::new()
-        };
+        let id = unique_physical_id(completed, &ids).unwrap_or_default();
         let mut x = 0;
         let mut y = 0;
         let result = GetDpiForMonitor(m, 0, &mut x, &mut y);
@@ -2381,5 +2379,19 @@ mod placement_coordinate_tests {
             placement_to_screen(rect, &display, false),
             Some(Rect { x: -960, y: 130, ..rect })
         );
+    }
+}
+
+#[cfg(test)]
+mod monitor_identity_regression {
+    use super::unique_physical_id;
+    #[test]
+    fn only_a_complete_unambiguous_inventory_has_a_persistent_id() {
+        let id = "monitor".to_owned();
+        assert_eq!(unique_physical_id(true, &[id.clone()]), Some(id.clone()));
+        assert_eq!(unique_physical_id(false, &[id.clone()]), None);
+        assert_eq!(unique_physical_id(true, &[id.clone(), String::new()]), None);
+        assert_eq!(unique_physical_id(true, &[id.clone(), id]), None);
+        assert_eq!(unique_physical_id(true, &[]), None);
     }
 }

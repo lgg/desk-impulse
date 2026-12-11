@@ -315,8 +315,7 @@ fn action_from_endpoints(
                 c,
             )?)?;
             ensure!(
-                result.focused
-                    && result.profile == t.profile
+                result.profile == t.profile
                     && result.session == t.session
                     && result.tab == t.tab
                     && result.window == t.window
@@ -363,8 +362,7 @@ fn action_from_endpoints(
     };
     let result: TabId = serde_json::from_value(send_control(e, json!({"op":op,"url":url}), c)?)?;
     ensure!(
-        result.focused
-            && result.profile == e.profile
+        result.profile == e.profile
             && safe_id(&result.session)
             && result.tab >= 0
             && result.window >= 0

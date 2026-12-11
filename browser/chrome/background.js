@@ -33,6 +33,22 @@ async function asResult(t, created_window = false) {
   if (latest.id!==t.id || latest.windowId!==t.windowId || (latest.pendingUrl||latest.url)!==(t.pendingUrl||t.url) || !latest.active || !w.focused) throw Error("Browser did not activate requested tab and window");
   return {...asTab(latest), created_window, focused: !!w.focused, window_bounds: activeBounds(w)};
 }
+async function mutationResult(t, m, created_window = false, focus = false) {
+  if (!t || !Number.isInteger(t.id) || !Number.isInteger(t.windowId)) throw Error("Browser tab not identifiable");
+  if (focus) {
+    try { await focusWindow(t.windowId,m,t); }
+    catch (_) { checkDeadline(m); } // Re-observe the exact tab before returning a partial result.
+  }
+  checkDeadline(m);
+  const w=await chrome.windows.get(t.windowId);
+  const latest=await chrome.tabs.get(t.id);
+  if (w.id!==t.windowId || latest.id!==t.id || latest.windowId!==t.windowId ||
+      (latest.pendingUrl||latest.url)!==(t.pendingUrl||t.url)) throw Error("Tab changed or closed");
+  checkDeadline(m);
+  let window_bounds=null;
+  try { window_bounds=activeBounds(w); } catch (_) { /* Bounds are optional for a verified tab. */ }
+  return {...asTab(latest),created_window,focused:!!(latest.active&&w.focused&&w.state!=="minimized"),window_bounds};
+}
 function checkDeadline(m) {
   if (m[connectionGuard] && !m[connectionGuard]()) throw Error("Browser connection closed");
   if (!Number.isSafeInteger(m.expires_at_ms) || Date.now() >= m.expires_at_ms) {
@@ -197,12 +213,13 @@ async function layoutOperation(m) {
   const actual=await normalLayoutWindow(m);
   return {tab:actual.tab,bounds:actual.bounds,matched:mappingConfirmed&&sameRect(actual.bounds,desired)};
 }
-async function createdWindowResult(w, url) {
+async function createdWindowResult(w, m) {
+  const url=m.url;
   if (!w || !Number.isInteger(w.id) || !Array.isArray(w.tabs)) throw Error("New window tab not identifiable");
   const t=unique(w.tabs.filter(t=>Number.isInteger(t.id)&&t.windowId===w.id&&
     typeof (t.pendingUrl||t.url)==="string"&&new URL(t.pendingUrl||t.url).href===new URL(url).href),
     "New window tab not identifiable");
-  return asResult(t,true);
+  return mutationResult(t,m,true);
 }
 async function execute(m) {
   checkDeadline(m);
@@ -216,14 +233,12 @@ async function execute(m) {
     checkDeadline(m);
     await chrome.tabs.update(t.id,{active:true});
     const activated=await exactTab(m);
-    if (!activated.active) throw Error("Browser did not activate requested tab");
-    await focusWindow(t.windowId,m,activated);
-    return asResult(await exactTab(m));
+    return mutationResult(activated,m,false,!!activated.active);
   }
   if (m.op === "new_window") {
     checkDeadline(m);
     const w=await chrome.windows.create({url:m.url,focused:true});
-    return createdWindowResult(w,m.url);
+    return createdWindowResult(w,m);
   }
   if (m.op!=="new_tab"&&m.op!=="replace") throw Error("Unknown operation");
   const windows=await chrome.windows.getAll({windowTypes:["normal"]});
@@ -236,7 +251,7 @@ async function execute(m) {
     if (m.op==="replace") throw Error("No active normal browser window");
     checkDeadline(m);
     w=await chrome.windows.create({url:m.url,focused:true});
-    return createdWindowResult(w,m.url);
+    return createdWindowResult(w,m);
   }
   let t;
   if (m.op==="new_tab") {
@@ -249,8 +264,8 @@ async function execute(m) {
     checkDeadline(m);
     t=await chrome.tabs.update(active.id,{url:m.url,active:true});
   }
-  await focusWindow(w.id,m,t);
-  return asResult(await chrome.tabs.get(t.id));
+  if (!t || t.windowId!==w.id) throw Error("Tab mutation identity changed");
+  return mutationResult(t,m,false,true);
 }
 function scheduleReconnect() {
   clearTimeout(reconnect);

@@ -852,6 +852,11 @@ impl Windows {
                     selected.as_ref(),
                     c,
                 )?;
+                if !tab.focused {
+                    return Ok(Outcome::new(Status::Partial, "Browser focus not verified")
+                        .with_diagnostic(DiagnosticCode::BrowserFocusUnverified)
+                        .with_output(Output::Browser { tab, window: None }));
+                }
                 if let Some(p) = placement
                     .as_ref()
                     .filter(|p| tab.created_window || p.move_existing)

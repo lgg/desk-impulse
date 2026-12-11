@@ -71,7 +71,7 @@ fn same_account(a: &Context, b: &Context) -> bool {
 }
 
 fn authorized_context(a: &Context, b: &Context) -> bool {
-    normal_runtime(a) && normal_runtime(b) && same_account(a, b)
+    a == b && !a.restricted && !a.app_container
 }
 
 fn open_process(pid: u32) -> Result<Owned> {
@@ -281,6 +281,8 @@ mod tests {
         peer.elevated = true;
         assert!(!authorized_context(&own, &peer));
         assert!(!authorized_context(&peer, &own));
+        assert!(!normal_runtime(&peer));
+        assert!(normal_runtime(&own));
         peer = medium();
         peer.restricted = true;
         assert!(!authorized_context(&own, &peer));
@@ -315,7 +317,7 @@ mod tests {
         assert!(same_user_session(pid, birth).unwrap());
         assert!(!same_user_session(pid, birth.wrapping_add(1)).unwrap());
         let own = context(&open_process(pid).unwrap()).unwrap();
-        if normal_runtime(&own) {
+        if authorized_context(&own, &own) {
             assert!(verify_local_peer(&server, Some((pid, birth))).is_ok());
         } else {
             assert!(verify_local_peer(&server, Some((pid, birth))).is_err());
