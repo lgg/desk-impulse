@@ -304,6 +304,8 @@ pub enum DiagnosticCode {
     WindowFailed,
     ClipboardFailed,
     ClipboardCleared,
+    ClipboardCopiedCloseFailed,
+    ClipboardClearedCloseFailed,
     LaunchFailed,
     BrowserFailed,
     CommandFailed,
@@ -325,6 +327,8 @@ impl DiagnosticCode {
             }
             Self::ClipboardFailed => "Clipboard operation failed; check availability",
             Self::ClipboardCleared => "Clipboard was cleared, but Windows refused the new text",
+            Self::ClipboardCopiedCloseFailed => "Text copied, but Windows could not close the clipboard",
+            Self::ClipboardClearedCloseFailed => "Clipboard cleared, but copying and closing failed",
             Self::LaunchFailed => {
                 "Application launch or focus failed; check executable and permissions"
             }

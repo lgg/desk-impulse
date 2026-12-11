@@ -227,12 +227,7 @@ fn basename(s: &str) -> String {
         .to_lowercase()
 }
 fn terminal_launch_args(executable: &str, args: &[String]) -> Vec<String> {
-    if args.is_empty()
-        && matches!(
-            basename(executable).as_str(),
-            "wt" | "wt.exe" | "windowsterminal.exe"
-        )
-    {
+    if crate::terminal::default_recipe(executable, args) {
         vec!["--window".into(), "new".into()]
     } else {
         args.to_vec()
@@ -268,6 +263,14 @@ fn clipboard_outcome(effect: win::ClipboardEffect) -> Outcome {
         win::ClipboardEffect::ClearedButCopyFailed => {
             Outcome::new(Status::Partial, "Clipboard cleared; copy failed")
                 .with_diagnostic(DiagnosticCode::ClipboardCleared)
+        }
+        win::ClipboardEffect::CopiedButCloseFailed => {
+            Outcome::new(Status::Partial, "Text copied; clipboard close failed")
+                .with_diagnostic(DiagnosticCode::ClipboardCopiedCloseFailed)
+        }
+        win::ClipboardEffect::ClearedButCloseFailed => {
+            Outcome::new(Status::Partial, "Clipboard cleared; copy and close failed")
+                .with_diagnostic(DiagnosticCode::ClipboardClearedCloseFailed)
         }
     }
 }
@@ -716,7 +719,7 @@ impl Windows {
                 }
                 interrupted(c)?;
                 let probe = if crate::terminal::default_recipe(executable, args) {
-                    Some(crate::terminal::Probe::prepare()?)
+                    Some(crate::terminal::Probe::prepare(cwd)?)
                 } else {
                     None
                 };
@@ -1229,6 +1232,14 @@ mod clipboard_outcome_tests {
             clipboard_outcome(win::ClipboardEffect::Copied).status,
             Status::Success
         );
+        for (effect, diagnostic) in [
+            (win::ClipboardEffect::CopiedButCloseFailed, DiagnosticCode::ClipboardCopiedCloseFailed),
+            (win::ClipboardEffect::ClearedButCloseFailed, DiagnosticCode::ClipboardClearedCloseFailed),
+        ] {
+            let outcome = clipboard_outcome(effect).redacted();
+            assert_eq!(outcome.status, Status::Partial);
+            assert_eq!(outcome.diagnostic, Some(diagnostic));
+        }
     }
 }
 
@@ -1268,6 +1279,7 @@ mod mixed_workflow_tests {
         let custom = vec!["-w".into(), "last".into()];
         assert_eq!(terminal_launch_args("wt.exe", &custom), custom);
         assert!(terminal_launch_args("notepad.exe", &[]).is_empty());
+        assert!(terminal_launch_args("C:/custom/wt.exe", &[]).is_empty());
     }
     #[test]
     fn terminal_alias_reuses_verified_host_at_requested_elevation() {

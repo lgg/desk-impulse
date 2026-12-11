@@ -1661,7 +1661,10 @@ impl Desktop {
         let Some(id) = self.recording.clone() else {
             return;
         };
-        if !self.shown || !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
+        if !self.draft.triggers.iter().any(|trigger| trigger.id == id)
+            || !self.shown
+            || !ctx.input(|i| i.viewport().focused.unwrap_or(true))
+        {
             if self.record_new {
                 self.draft.triggers.retain(|t| t.id != id);
             }

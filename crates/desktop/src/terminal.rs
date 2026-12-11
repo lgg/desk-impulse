@@ -15,7 +15,7 @@ pub fn default_recipe(exe: &str, args: &[String]) -> bool {
             "wt" | "wt.exe" | "windowsterminal.exe"
         )
 }
-fn probe_args(path: &Path, port: u16, token: &str) -> Result<Vec<String>> {
+fn probe_args(path: &Path, port: u16, token: &str, cwd: &str) -> Result<Vec<String>> {
     let path = path
         .to_str()
         .ok_or_else(|| anyhow!("Terminal probe path is not Unicode"))?;
@@ -28,10 +28,15 @@ fn probe_args(path: &Path, port: u16, token: &str) -> Result<Vec<String>> {
         !title.contains([';', '\n', '\r']),
         "Terminal probe title contains unsupported command separators"
     );
-    Ok(vec![
-        "--window".to_owned(),
-        "new".into(),
-        "new-tab".into(),
+    ensure!(
+        !cwd.contains([';', '\n', '\r', '\0']),
+        "Terminal working directory contains unsupported command separators"
+    );
+    let mut args = vec!["--window".to_owned(), "new".into(), "new-tab".into()];
+    if !cwd.is_empty() {
+        args.extend(["--startingDirectory".into(), cwd.into()]);
+    }
+    args.extend([
         ";".into(),
         "new-tab".into(),
         "--title".into(),
@@ -43,7 +48,8 @@ fn probe_args(path: &Path, port: u16, token: &str) -> Result<Vec<String>> {
         "focus-tab".into(),
         "-t".into(),
         "0".into(),
-    ])
+    ]);
+    Ok(args)
 }
 pub struct Probe {
     listener: TcpListener,
@@ -52,13 +58,13 @@ pub struct Probe {
     pub args: Vec<String>,
 }
 impl Probe {
-    pub fn prepare() -> Result<Self> {
+    pub fn prepare(cwd: &str) -> Result<Self> {
         let path = std::env::current_exe()?.with_file_name(PROBE_NAME);
         ensure!(path.is_file(), "Packaged Terminal verification helper missing");
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         listener.set_nonblocking(true)?;
         let token = bridge::token()?;
-        let args = probe_args(&path, listener.local_addr()?.port(), &token)?;
+        let args = probe_args(&path, listener.local_addr()?.port(), &token, cwd)?;
         let before = win::all_window_handles()?;
         Ok(Self {
             listener,
@@ -73,7 +79,12 @@ impl Probe {
             elevated,
             c,
             observe_host,
-            |receipt, w| owner_matches(receipt) && win::valid(&w.id),
+            |receipt, w| {
+                owner_matches(receipt)
+                    && win::valid(&w.id)
+                    && crate::security::same_user_session(receipt.pid, receipt.started)
+                        .unwrap_or(false)
+            },
             |w| win::valid(&w.id),
         )
     }
@@ -258,11 +269,15 @@ mod tests {
             Path::new("C:/Program Files/DeskImpulse/DeskImpulseTerminalProbe.exe"),
             42,
             "nonce",
+            "",
         )
         .unwrap();
         assert_eq!(&args[..4], ["--window", "new", "new-tab", ";"]);
         assert_eq!(&args[8..10], ["42", "nonce"]);
-        assert!(probe_args(Path::new("C:/bad;path/probe.exe"), 42, "nonce").is_err());
+        assert!(probe_args(Path::new("C:/bad;path/probe.exe"), 42, "nonce", "").is_err());
+        let args = probe_args(Path::new("C:/probe.exe"), 42, "nonce", "C:/work dir").unwrap();
+        assert_eq!(&args[..6], ["--window", "new", "new-tab", "--startingDirectory", "C:/work dir", ";"]);
+        assert!(probe_args(Path::new("C:/probe.exe"), 42, "nonce", "C:/bad;dir").is_err());
     }
     #[test]
     fn malformed_receipts_are_rejected() {

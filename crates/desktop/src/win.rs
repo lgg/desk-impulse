@@ -595,6 +595,21 @@ extern "system" {
     ) -> usize;
     fn GetSystemMetricsForDpi(index: i32, dpi: u32) -> i32;
 }
+fn placement_to_screen(mut rect: Rect, display: &Display, tool_window: bool) -> Option<Rect> {
+    // WINDOWPLACEMENT uses workspace coordinates except for WS_EX_TOOLWINDOW.
+    if !tool_window {
+        rect.x = i32::try_from(
+            i64::from(rect.x) + i64::from(display.work.x) - i64::from(display.area.x),
+        )
+        .ok()?;
+        rect.y = i32::try_from(
+            i64::from(rect.y) + i64::from(display.work.y) - i64::from(display.area.y),
+        )
+        .ok()?;
+    }
+    rect.valid().then_some(rect)
+}
+
 fn normal_bounds(hwnd: Hwnd, display: &Display) -> Option<Rect> {
     unsafe {
         if IsIconic(hwnd) == 0 && IsZoomed(hwnd) == 0 {
@@ -607,12 +622,11 @@ fn normal_bounds(hwnd: Hwnd, display: &Display) -> Option<Rect> {
         if GetWindowPlacement(hwnd, &mut p) == 0 {
             return None;
         }
-        let mut r: Rect = p.normal.into();
-        r.x = i32::try_from(i64::from(r.x) + i64::from(display.work.x) - i64::from(display.area.x))
-            .ok()?;
-        r.y = i32::try_from(i64::from(r.y) + i64::from(display.work.y) - i64::from(display.area.y))
-            .ok()?;
-        r.valid().then_some(r)
+        placement_to_screen(
+            p.normal.into(),
+            display,
+            GetWindowLongPtrW(hwnd, -20) & 0x80 != 0,
+        )
     }
 }
 fn bounds(hwnd: Hwnd) -> Option<Rect> {
@@ -1118,13 +1132,16 @@ pub fn restore_state(w: &Window, c: &desk_impulse_core::engine::Control<'_>) -> 
 pub enum ClipboardEffect {
     Copied,
     ClearedButCopyFailed,
+    CopiedButCloseFailed,
+    ClearedButCloseFailed,
 }
-fn clipboard_result(cleared: bool, copied: bool) -> Result<ClipboardEffect> {
+fn clipboard_result(cleared: bool, copied: bool, closed: bool) -> Result<ClipboardEffect> {
     ensure!(cleared, "Windows refused to clear clipboard");
-    Ok(if copied {
-        ClipboardEffect::Copied
-    } else {
-        ClipboardEffect::ClearedButCopyFailed
+    Ok(match (copied, closed) {
+        (true, true) => ClipboardEffect::Copied,
+        (false, true) => ClipboardEffect::ClearedButCopyFailed,
+        (true, false) => ClipboardEffect::CopiedButCloseFailed,
+        (false, false) => ClipboardEffect::ClearedButCloseFailed,
     })
 }
 pub fn clipboard(
@@ -1168,17 +1185,18 @@ pub fn clipboard(
             bail!("Clipboard is busy or action cancelled")
         }
         if control.check().is_err() {
-            CloseClipboard();
+            let closed = CloseClipboard() != 0;
             GlobalFree(mem);
+            ensure!(closed, "Clipboard operation interrupted; clipboard close failed");
             bail!("Clipboard operation interrupted");
         }
         let cleared = EmptyClipboard() != 0;
         let copied = cleared && SetClipboardData(13, mem) != 0;
-        CloseClipboard();
+        let closed = CloseClipboard() != 0;
         if !copied {
             GlobalFree(mem);
         }
-        clipboard_result(cleared, copied)
+        clipboard_result(cleared, copied, closed)
     }
 }
 #[link(name = "user32")]
@@ -2190,14 +2208,23 @@ mod clipboard_effect_tests {
     use super::*;
     #[test]
     fn clipboard_clear_is_distinct_from_rejected_clear_and_successful_copy() {
-        assert!(clipboard_result(false, false).is_err());
+        assert!(clipboard_result(false, false, true).is_err());
+        assert!(clipboard_result(false, false, false).is_err());
         assert_eq!(
-            clipboard_result(true, false).unwrap(),
+            clipboard_result(true, false, true).unwrap(),
             ClipboardEffect::ClearedButCopyFailed
         );
         assert_eq!(
-            clipboard_result(true, true).unwrap(),
+            clipboard_result(true, true, true).unwrap(),
             ClipboardEffect::Copied
+        );
+        assert_eq!(
+            clipboard_result(true, true, false).unwrap(),
+            ClipboardEffect::CopiedButCloseFailed
+        );
+        assert_eq!(
+            clipboard_result(true, false, false).unwrap(),
+            ClipboardEffect::ClearedButCloseFailed
         );
     }
 }
@@ -2334,5 +2361,25 @@ mod checked_window_scan_tests {
         assert!(placement_matches(target, target, true));
         assert!(!placement_matches(Rect { x: 110, ..target }, target, true));
         assert!(!placement_matches(Rect { w: 900, ..target }, target, false));
+    }
+}
+
+#[cfg(test)]
+mod placement_coordinate_tests {
+    use super::*;
+
+    #[test]
+    fn tool_windows_do_not_receive_workspace_offset() {
+        let display = Display {
+            area: Rect { x: -1200, y: 0, w: 1200, h: 800 },
+            work: Rect { x: -1160, y: 30, w: 1160, h: 770 },
+            ..Default::default()
+        };
+        let rect = Rect { x: -1000, y: 100, w: 300, h: 200 };
+        assert_eq!(placement_to_screen(rect, &display, true), Some(rect));
+        assert_eq!(
+            placement_to_screen(rect, &display, false),
+            Some(Rect { x: -960, y: 130, ..rect })
+        );
     }
 }

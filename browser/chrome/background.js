@@ -197,6 +197,13 @@ async function layoutOperation(m) {
   const actual=await normalLayoutWindow(m);
   return {tab:actual.tab,bounds:actual.bounds,matched:mappingConfirmed&&sameRect(actual.bounds,desired)};
 }
+async function createdWindowResult(w, url) {
+  if (!w || !Number.isInteger(w.id) || !Array.isArray(w.tabs)) throw Error("New window tab not identifiable");
+  const t=unique(w.tabs.filter(t=>Number.isInteger(t.id)&&t.windowId===w.id&&
+    typeof (t.pendingUrl||t.url)==="string"&&new URL(t.pendingUrl||t.url).href===new URL(url).href),
+    "New window tab not identifiable");
+  return asResult(t,true);
+}
 async function execute(m) {
   checkDeadline(m);
   if (m.op === "ping") return true;
@@ -216,8 +223,7 @@ async function execute(m) {
   if (m.op === "new_window") {
     checkDeadline(m);
     const w=await chrome.windows.create({url:m.url,focused:true});
-    const tabs=await chrome.tabs.query({windowId:w.id,active:true});
-    return asResult(unique(tabs,"New window tab not identifiable"),true);
+    return createdWindowResult(w,m.url);
   }
   if (m.op!=="new_tab"&&m.op!=="replace") throw Error("Unknown operation");
   const windows=await chrome.windows.getAll({windowTypes:["normal"]});
@@ -230,7 +236,7 @@ async function execute(m) {
     if (m.op==="replace") throw Error("No active normal browser window");
     checkDeadline(m);
     w=await chrome.windows.create({url:m.url,focused:true});
-    return asResult(unique(await chrome.tabs.query({windowId:w.id,active:true}),"New window tab not identifiable"),true);
+    return createdWindowResult(w,m.url);
   }
   let t;
   if (m.op==="new_tab") {

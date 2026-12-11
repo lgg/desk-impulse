@@ -1,4 +1,4 @@
-//! Chrome native messaging and token-authenticated local loopback transport. The token is stored in the current user profile; it is not an OS-level identity proof.
+//! Chrome native messaging and local loopback transport with token and live process-context checks.
 use anyhow::{anyhow, bail, ensure, Result};
 use desk_impulse_core::{engine::Control, *};
 use serde::{Deserialize, Serialize};
@@ -165,6 +165,7 @@ fn send_inner(
             2000
         })),
     )?;
+    crate::security::verify_local_peer(&socket, Some((e.pid, e.started)))?;
     socket.set_read_timeout(Some(timeout))?;
     socket.set_write_timeout(Some(timeout))?;
     let request = json!({"token":e.token,"body":body});
@@ -766,7 +767,9 @@ pub fn native_host(origin: &str) -> Result<()> {
         if disconnected.load(std::sync::atomic::Ordering::Acquire) {
             break;
         }
-        if req["token"].as_str() != Some(endpoint.token.as_str()) {
+        if req["token"].as_str() != Some(endpoint.token.as_str())
+            || crate::security::verify_local_peer(&socket, None).is_err()
+        {
             continue;
         }
         if installed_id().ok().as_deref()

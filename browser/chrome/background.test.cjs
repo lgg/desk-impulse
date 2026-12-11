@@ -17,7 +17,7 @@ function setup(){
     update:async(id,options)=>{calls.push(["window",id,options]);win={...win,...options};return {...win}},
     getAll:async()=>[{...win}],
     getLastFocused:async()=>({...win}),
-    create:async({url})=>{win={...win,id:4,focused:true};tab={id:9,windowId:4,url,active:true};return {...win}}
+    create:async({url})=>{win={...win,id:4,focused:true};tab={id:9,windowId:4,url,active:true};return {...win,tabs:[{...tab}]}}
   }};
   return {calls,unfocus:()=>{chrome.windows.update=async()=>({...win})}};
 }
@@ -36,6 +36,20 @@ test("new window and new tab have distinct result identity",async()=>{
   assert.equal(out.created_window,true);assert.equal(out.window,4);
   setup();out=await execute({op:"new_tab",url:"https://example.com/"});
   assert.equal(out.created_window,false);assert.equal(out.tab,2);
+});
+test("new window uses only the returned created tab identity",async()=>{
+  setup();
+  chrome.tabs.query=async()=>[{id:123,windowId:4,url:"https://example.com/",active:true}];
+  const out=await execute({op:"new_window",url:"https://example.com/"});
+  assert.equal(out.tab,9);
+  setup();
+  const create=chrome.windows.create;
+  chrome.windows.create=async(options)=>{const w=await create(options);delete w.tabs;return w;};
+  await assert.rejects(execute({op:"new_window",url:"https://example.com/"}),/not identifiable/);
+  setup();
+  chrome.windows.getAll=async()=>[];
+  chrome.tabs.query=async()=>[{id:123,windowId:4,url:"https://example.com/",active:true}];
+  assert.equal((await execute({op:"new_tab",url:"https://example.com/"})).tab,9);
 });
 test("replace updates active tab and refuses false foreground success",async()=>{
   const {calls,unfocus}=setup();let out=await execute({op:"replace",url:"https://example.com/new"});

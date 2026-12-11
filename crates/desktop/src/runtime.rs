@@ -1128,6 +1128,7 @@ fn local_server(
                         };
                         if closing.load(Ordering::Acquire)
                             || req["token"].as_str() != Some(endpoint.token.as_str())
+                            || crate::security::verify_local_peer(&socket, None).is_err()
                         {
                             return;
                         }
@@ -1237,6 +1238,7 @@ pub fn main() -> Result<()> {
         println!("Self-test passed: schema and x64");
         return Ok(());
     }
+    crate::security::require_normal_runtime()?;
     if let Some(origin) = args
         .first()
         .filter(|a| a.starts_with("chrome-extension://"))

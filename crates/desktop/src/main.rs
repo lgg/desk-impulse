@@ -8,6 +8,8 @@ mod locale;
 #[cfg(windows)]
 mod runtime;
 #[cfg(windows)]
+mod security;
+#[cfg(windows)]
 mod terminal;
 #[cfg(windows)]
 mod terminal_protocol;

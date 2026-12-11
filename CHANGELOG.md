@@ -1,3 +1,11 @@
+# DeskImpulse v0.1.12 (unverified audit candidate)
+
+- Require a normal desktop runtime and check live loopback TCP ownership, process birth, user, session and integrity on IPC requests; reject mismatched or unobservable peers. This remains a TCP-based check, not a kernel-authenticated named-pipe transport.
+- Recheck the Terminal host's user and session; pass a specified starting directory to the default tab, and keep explicit executable paths on the direct launch path.
+- Use only the created tab identity returned by Chrome, distinguish clipboard close failures from success, and correct workspace coordinates for tool windows.
+- Cancel recording when the draft shortcut disappears. Add regression cases for the affected decisions.
+- This is an incomplete audit candidate; see docs/AUDIT-2026-12-12.md. No new Windows CI or physical acceptance claimed.
+
 # DeskImpulse v0.1.11
 
 - Standard Windows Terminal launches without custom arguments now request a new window with the user's default profile and a temporary verification tab. Its console helper obtains the exact Terminal HWND through the Win32 console owner relation, including when the launcher delegates to an existing Terminal process.
