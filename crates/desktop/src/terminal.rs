@@ -98,6 +98,7 @@ impl Probe {
                 }
                 Err(e) => return Err(e.into()),
             };
+            socket.set_nonblocking(false)?;
             let frame = bridge::read_socket_frame(
                 &mut socket,
                 deadline.min(Instant::now() + Duration::from_millis(750)),
