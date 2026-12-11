@@ -434,8 +434,11 @@ fn apply(
         .read()
         .map_err(|_| anyhow!("Settings lock unavailable"))?
         .clone();
-    let rebind=!paused&&(candidate.triggers!=previous.triggers||hot.blocked.load(Ordering::Acquire));
-    if rebind {hot.set(candidate.triggers.clone())?;}
+    let rebind =
+        !paused && (candidate.triggers != previous.triggers || hot.blocked.load(Ordering::Acquire));
+    if rebind {
+        hot.set(candidate.triggers.clone())?;
+    }
     if candidate.autostart != previous.autostart {
         if let Err(e) = startup(candidate.autostart) {
             if rebind {
@@ -466,7 +469,12 @@ fn apply(
         }
         return Err(e);
     }
-    let old={let mut lock=settings.write().map_err(|_|anyhow!("Settings lock unavailable"))?;std::mem::replace(&mut *lock,candidate)};
+    let old = {
+        let mut lock = settings
+            .write()
+            .map_err(|_| anyhow!("Settings lock unavailable"))?;
+        std::mem::replace(&mut *lock, candidate)
+    };
     drop(old);
     Ok(())
 }
@@ -477,9 +485,9 @@ fn worker(
     hot: HotService,
     path: PathBuf,
     paused_state: Arc<AtomicBool>,
-    lifecycle: (Arc<AtomicU64>,Arc<AtomicBool>),
+    lifecycle: (Arc<AtomicU64>, Arc<AtomicBool>),
 ) {
-    let (revision,shutdown)=lifecycle;
+    let (revision, shutdown) = lifecycle;
     while let Ok(job) = rx.recv() {
         if shutdown.load(Ordering::Acquire) {
             break;
@@ -567,7 +575,7 @@ fn inventory_worker(
     pending: Arc<std::sync::atomic::AtomicU8>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let mut icon_cache=std::collections::BTreeMap::<String,Option<Vec<u8>>>::new();
+    let mut icon_cache = std::collections::BTreeMap::<String, Option<Vec<u8>>>::new();
     while let Ok(job) = rx.recv() {
         if shutdown.load(Ordering::Acquire) {
             break;
@@ -577,10 +585,24 @@ fn inventory_worker(
             match job {
                 Job::Scan => {
                     let windows = win::windows();
-                    let executables:std::collections::BTreeSet<_>=windows.iter().map(|w|w.executable.as_str()).filter(|s|!s.is_empty()).collect();
-                    icon_cache.retain(|exe,_|executables.contains(exe.as_str()));
-                    for exe in executables.into_iter().take(256){if shutdown.load(Ordering::Acquire){break;}icon_cache.entry(exe.to_owned()).or_insert_with(||win::window_icon(exe));}
-                    let icons=icon_cache.iter().filter_map(|(exe,icon)|icon.as_ref().map(|i|(exe.clone(),i.clone()))).collect();
+                    let executables: std::collections::BTreeSet<_> = windows
+                        .iter()
+                        .map(|w| w.executable.as_str())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    icon_cache.retain(|exe, _| executables.contains(exe.as_str()));
+                    for exe in executables.into_iter().take(256) {
+                        if shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        icon_cache
+                            .entry(exe.to_owned())
+                            .or_insert_with(|| win::window_icon(exe));
+                    }
+                    let icons = icon_cache
+                        .iter()
+                        .filter_map(|(exe, icon)| icon.as_ref().map(|i| (exe.clone(), i.clone())))
+                        .collect();
                     let _ = events.send(Event::Inventory(windows, win::displays(), icons));
                 }
                 Job::Identify => {
@@ -700,29 +722,30 @@ fn action_worker(
                         let _ = tx.send(out.clone());
                     }
                     // Keep diagnostics free of raw OS/bridge errors that may contain paths or URLs.
-                    let safe = if matches!(out.status, Status::Success | Status::Partial) || [
-                        "Window is missing",
-                        "Window closed",
-                        "Windows refused",
-                        "Window minimum",
-                        "Target display",
-                        "Display identity",
-                        "Clipboard is busy",
-                        "Chrome bridge disconnected",
-                        "Requested Chrome profile",
-                        "Exact browser tab",
-                        "No matching application",
-                        "No unambiguous",
-                        "Multiple new windows",
-                        "Workflow output",
-                        "Required workflow",
-                        "No eligible",
-                        "Action missing",
-                        "No layout",
-                        "Durable window",
-                    ]
-                    .iter()
-                    .any(|p| out.message.starts_with(p))
+                    let safe = if matches!(out.status, Status::Success | Status::Partial)
+                        || [
+                            "Window is missing",
+                            "Window closed",
+                            "Windows refused",
+                            "Window minimum",
+                            "Target display",
+                            "Display identity",
+                            "Clipboard is busy",
+                            "Chrome bridge disconnected",
+                            "Requested Chrome profile",
+                            "Exact browser tab",
+                            "No matching application",
+                            "No unambiguous",
+                            "Multiple new windows",
+                            "Workflow output",
+                            "Required workflow",
+                            "No eligible",
+                            "Action missing",
+                            "No layout",
+                            "Durable window",
+                        ]
+                        .iter()
+                        .any(|p| out.message.starts_with(p))
                     {
                         out.message.clone()
                     } else {
@@ -919,7 +942,7 @@ pub fn main() -> Result<()> {
     }
     let path = config_path()?;
     let (initial, recovered) = config::load(&path)?;
-    let initial=Arc::new(initial);
+    let initial = Arc::new(initial);
     let settings = Arc::new(RwLock::new(initial.clone()));
     let (cancel, visible) = (
         Arc::new(AtomicBool::new(false)),
@@ -984,7 +1007,7 @@ pub fn main() -> Result<()> {
                 hot,
                 worker_path,
                 control_paused,
-                (control_revision,control_shutdown),
+                (control_revision, control_shutdown),
             )
         })?;
     let inventory_events = event_tx.clone();
@@ -1113,7 +1136,8 @@ mod mailbox_tests {
         bus.set_waker(move || {
             count.fetch_add(1, Ordering::Relaxed);
         });
-        bus.send(Event::Applied(Arc::new(Settings::default()))).unwrap();
+        bus.send(Event::Applied(Arc::new(Settings::default())))
+            .unwrap();
         for n in 0..10000 {
             bus.send(Event::Outcome(n.to_string(), Outcome::success("done")))
                 .unwrap();

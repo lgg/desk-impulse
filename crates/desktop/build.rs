@@ -19,7 +19,9 @@ fn main() {
     for p in rgba.chunks_exact_mut(4) {
         let a = u32::from(p[3]);
         for x in &mut p[..3] {
-            if let Some(value)=(u32::from(*x)*255+a/2).checked_div(a){*x=value.min(255) as u8;}
+            if let Some(value) = (u32::from(*x) * 255 + a / 2).checked_div(a) {
+                *x = value.min(255) as u8;
+            }
         }
     }
     fs::write(out.join("icon.rgba"), rgba).unwrap();

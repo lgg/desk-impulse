@@ -459,7 +459,12 @@ fn preview(ui: &mut Ui, layout: &Layout, count: usize, gap: i32, padding: i32) {
         }
     }
 }
-struct EditorInventory<'a>{windows:&'a [Window],displays:&'a [Display],tabs:&'a [TabId],icons:&'a std::collections::BTreeMap<String,egui::TextureHandle>}
+struct EditorInventory<'a> {
+    windows: &'a [Window],
+    displays: &'a [Display],
+    tabs: &'a [TabId],
+    icons: &'a std::collections::BTreeMap<String, egui::TextureHandle>,
+}
 fn edit_action(
     ui: &mut Ui,
     a: &mut Action,
@@ -467,7 +472,12 @@ fn edit_action(
     inventory: EditorInventory<'_>,
     query: &mut String,
 ) {
-    let EditorInventory{windows,displays:ds,tabs,icons}=inventory;
+    let EditorInventory {
+        windows,
+        displays: ds,
+        tabs,
+        icons,
+    } = inventory;
     match a {
         Action::Launch {
             executable,
@@ -972,7 +982,7 @@ impl Desktop {
             theme: None,
             system_dark: client_system_dark,
             quit: false,
-            quit_pending:false,
+            quit_pending: false,
             shown,
             inventory_requested: shown,
             _tray: tray,
@@ -1072,12 +1082,17 @@ impl Desktop {
                     }
                     self.pending = None;
                     self.saved = s;
-                    if self.quit_pending&&self.dirty(){self.quit_pending=false;self.status=t("Saved; newer edits are still unsaved");}else{self.status=t("Saved");}
+                    if self.quit_pending && self.dirty() {
+                        self.quit_pending = false;
+                        self.status = t("Saved; newer edits are still unsaved");
+                    } else {
+                        self.status = t("Saved");
+                    }
                 }
                 Event::Status(s) => self.status = s,
                 Event::ApplyFailed(s) => {
                     self.pending = None;
-                    self.quit_pending=false;
+                    self.quit_pending = false;
                     self.status = s;
                 }
                 Event::Outcome(id, out) => {
@@ -1096,10 +1111,19 @@ impl Desktop {
                 Event::Inventory(w, d, icons) => {
                     self.windows = w;
                     self.displays = d;
-                    self.icons.retain(|exe,_|icons.contains_key(exe));
-                    for (exe,bytes) in icons.into_iter()
+                    self.icons.retain(|exe, _| icons.contains_key(exe));
+                    for (exe, bytes) in icons
+                        .into_iter()
                         .filter(|(_, bytes)| bytes.len() == 24 * 24 * 4)
-                        { self.icons.entry(exe.clone()).or_insert_with(||ctx.load_texture(format!("window-{exe}"),egui::ColorImage::from_rgba_unmultiplied([24,24],&bytes),Default::default())); }
+                    {
+                        self.icons.entry(exe.clone()).or_insert_with(|| {
+                            ctx.load_texture(
+                                format!("window-{exe}"),
+                                egui::ColorImage::from_rgba_unmultiplied([24, 24], &bytes),
+                                Default::default(),
+                            )
+                        });
+                    }
                     self.status = t("Inventory refreshed");
                 }
                 Event::Tabs(tabs) => {
@@ -1204,7 +1228,12 @@ impl Desktop {
             ui,
             &mut edited,
             &self.draft,
-            EditorInventory{windows:&self.windows,displays:&self.displays,tabs:&self.tabs,icons:&self.icons},
+            EditorInventory {
+                windows: &self.windows,
+                displays: &self.displays,
+                tabs: &self.tabs,
+                icons: &self.icons,
+            },
             &mut self.picker_filter,
         );
         self.draft.actions[index].action = edited;
@@ -1541,7 +1570,7 @@ impl Desktop {
                 self.draft.triggers.retain(|t| t.id != id);
             }
             self.recording = None;
-            self.record_new=false;
+            self.record_new = false;
             win::RECORDING.store(false, Ordering::Release);
             return;
         }
@@ -1592,24 +1621,35 @@ impl Desktop {
             self.record_new = false;
             win::RECORDING.store(false, Ordering::Release);
         }
-        if self.recording.is_some(){ctx.request_repaint_after(Duration::from_millis(25));}
+        if self.recording.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(25));
+        }
     }
 }
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.events(ctx);
-        if self.quit_pending&&self.pending.is_none(){self.quit=true;self.client.stop();ctx.send_viewport_cmd(egui::ViewportCommand::Close);return;}
+        if self.quit_pending && self.pending.is_none() {
+            self.quit = true;
+            self.client.stop();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         while let Ok(e) = self.menu_events.try_recv() {
             if e.id == self.open.id().clone() {
                 self.client.visible.store(true, Ordering::Release);
             } else if e.id == self.pause.id().clone() {
                 self.submit(Job::Pause(!self.paused));
             } else if e.id == self.exit.id().clone() {
-                if self.pending.is_some()&&!self.quit_pending {
-                    self.quit_pending=true;self.client.visible.store(true,Ordering::Release);
-                    self.status=t("Saving settings; quit again to exit without waiting");
-                }else{self.quit=true;self.client.stop();ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
-
+                if self.pending.is_some() && !self.quit_pending {
+                    self.quit_pending = true;
+                    self.client.visible.store(true, Ordering::Release);
+                    self.status = t("Saving settings; quit again to exit without waiting");
+                } else {
+                    self.quit = true;
+                    self.client.stop();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
         }
         while let Ok(e) = self.tray_events.try_recv() {

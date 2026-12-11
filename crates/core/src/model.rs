@@ -452,7 +452,14 @@ impl Settings {
                 }
             }
         }
-        ensure!(self.snippets.iter().map(|s|s.text.len() as u64).sum::<u64>()<=crate::config::MAX_CONFIG,"Total snippet size exceeds settings limit");
+        ensure!(
+            self.snippets
+                .iter()
+                .map(|s| s.text.len() as u64)
+                .sum::<u64>()
+                <= crate::config::MAX_CONFIG,
+            "Total snippet size exceeds settings limit"
+        );
         for s in &self.snippets {
             ensure!(
                 !s.text.contains('\0') && s.text.len() <= 4 * 1024 * 1024,
