@@ -226,13 +226,6 @@ fn basename(s: &str) -> String {
         .to_string_lossy()
         .to_lowercase()
 }
-fn terminal_launch_args(executable: &str, args: &[String]) -> Vec<String> {
-    if crate::terminal::default_recipe(executable, args) {
-        vec!["--window".into(), "new".into()]
-    } else {
-        args.to_vec()
-    }
-}
 fn matches(w: &Window, exe: &str, elevated: bool) -> bool {
     let candidate = basename(&w.executable);
     let wanted = basename(exe);
@@ -738,13 +731,17 @@ impl Windows {
                 elevated,
                 placement,
             } => {
+                let recipe = crate::terminal_recipe::Recipe::resolve(executable, args);
                 let before = win::windows()?;
                 if *mode != LaunchMode::AlwaysNew {
                     let mru = win::recent_from(&before);
                     let found = mru
                         .iter()
                         .chain(before.iter())
-                        .find(|w| matches(w, executable, *elevated));
+                        .find(|w| match &recipe {
+                            Some(recipe) => w.elevated == Some(*elevated) && recipe.matches_host(&w.executable),
+                            None => matches(w, executable, *elevated),
+                        });
                     if let Some(w) = found {
                         let effect = win::focus(&w.id, *mode == LaunchMode::Toggle, c)?;
                         if let Some(p) = existing_placement(placement.as_ref(), effect) {
@@ -762,19 +759,24 @@ impl Windows {
                     );
                 }
                 interrupted(c)?;
-                let probe = if crate::terminal::default_recipe(executable, args) {
+                let probe = if let Some(recipe) = &recipe {
+                    recipe.validate_privilege(*elevated)?;
                     Some(crate::terminal::Probe::prepare(cwd)?)
                 } else {
                     None
                 };
                 interrupted(c)?;
-                let direct_args = terminal_launch_args(executable, args);
                 let launch_args = probe
                     .as_ref()
-                    .map_or(direct_args.as_slice(), |probe| probe.args.as_slice());
-                let process = launch(executable, launch_args, cwd, *elevated)?;
+                    .map_or(args.as_slice(), |probe| probe.args.as_slice());
+                let launch_executable = recipe.as_ref().map_or(executable.as_str(), |recipe| recipe.executable.as_str());
+                let process = launch(launch_executable, launch_args, cwd, *elevated)?;
                 let result = match (probe, process) {
-                    (Some(probe), _process) => probe.wait(*elevated, c),
+                    (Some(probe), _process) => probe.wait(*elevated, c).and_then(|window| {
+                        ensure!(recipe.as_ref().is_some_and(|recipe| recipe.matches_host(&window.executable)),
+                            "Terminal delegated to a different package or executable");
+                        Ok(window)
+                    }),
                     (None, Some(process)) => correlate(&before, &process, executable, *elevated, c),
                     (None, None) => Err(anyhow!("Application launched without observable process")),
                 };
@@ -1320,14 +1322,6 @@ mod cursor_placement_tests {
 #[cfg(test)]
 mod mixed_workflow_tests {
     use super::*;
-    #[test]
-    fn terminal_default_recipe_requests_new_window_but_custom_args_are_preserved() {
-        assert_eq!(terminal_launch_args("wt.exe", &[]), ["--window", "new"]);
-        let custom = vec!["-w".into(), "last".into()];
-        assert_eq!(terminal_launch_args("wt.exe", &custom), custom);
-        assert!(terminal_launch_args("notepad.exe", &[]).is_empty());
-        assert!(terminal_launch_args("C:/custom/wt.exe", &[]).is_empty());
-    }
     #[test]
     fn terminal_alias_reuses_verified_host_at_requested_elevation() {
         let w = Window {

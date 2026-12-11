@@ -243,6 +243,8 @@ mod native {
             && automation.CompareElements(&elements[1], &current[1])?.as_bool() },
             "Terminal startup tab identities changed");
         socket.write_all(b"2")?;
+        socket.read_exact(&mut ack)?;
+        ensure!(ack == *b"3", "Terminal final proof was not accepted");
         Ok(())
     }
 }

@@ -14,6 +14,8 @@ mod terminal;
 #[cfg(windows)]
 mod terminal_protocol;
 #[cfg(windows)]
+mod terminal_recipe;
+#[cfg(windows)]
 mod ui;
 #[cfg(windows)]
 mod win;

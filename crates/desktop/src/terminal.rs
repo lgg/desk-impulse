@@ -180,7 +180,12 @@ impl Probe {
             ensure!(final_ack == *b"2" && recheck(&receipt, &w) && live(&w),
                 "Terminal user tab or window identity changed");
             c.check().map_err(|status| anyhow!("{status:?}"))?;
-            ensure!(Instant::now() < deadline, "Terminal verification timed out");
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(!remaining.is_zero(), "Terminal verification timed out");
+            // Release the helper only after the final owner check. Until this
+            // byte it keeps the console proxy and UIA elements alive.
+            socket.set_write_timeout(remaining.min(Duration::from_millis(100)));
+            socket.write_all(b"3")?;
             return Ok(w);
         }
     }
@@ -339,6 +344,8 @@ mod tests {
             socket.read_exact(&mut ack).unwrap();
             assert_eq!(ack, *b"1");
             socket.write_all(b"2").unwrap();
+            socket.read_exact(&mut ack).unwrap();
+            assert_eq!(ack, *b"3");
         });
         let stop = AtomicBool::new(false);
         let c = Control { cancelled: &stop, deadline: Instant::now() + Duration::from_secs(4) };
