@@ -1,0 +1,7 @@
+# Project execution instructions
+
+Read ROADMAP.md, docs/SCOPE.md, docs/ARCHITECTURE.md and issue #18 plus each issue #1–#14 before implementation. This is a standalone Rust Windows-first application, not a Flow Launcher plugin. Deliver the entire MVP, including snippets, not a scaffold. Keep all user-facing text externalizable in English locale resources. Match the visual brand and support System/Light/Dark with a true black dark canvas and restrained warm accent.
+
+Work autonomously, minimize interim reports, complete all code before launching full hosted CI. Local checks and targeted tests are encouraged; no repeated CI for small intermediate commits. GitHub-hosted Windows x64 only; no self-hosted, macOS/Linux jobs or installer. Build and publish the actual v0.1.0 portable ZIP and SHA256 after checks pass. Never claim a build, release or interactive test succeeded without evidence. Close issues with commit/test evidence; distinguish unavailable manual hardware tests.
+
+Do not implement #15–#17 in v0.1.0 beyond the required extensible contracts. Do not use fake success, TODOs that mask missing features, unsafe elevated IPC, clipboard history, auto-paste, telemetry, or public debugging ports. Do not change the default URL handler. Keep README and changelog truthful and version aligned. If a capability is constrained by Windows, report the limitation explicitly and provide safe behavior.
