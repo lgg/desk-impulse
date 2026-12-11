@@ -26,3 +26,5 @@ A worker waiting on an OS event needs an explicit shutdown wake, not a future un
 Do not treat an unsupported configuration schema as recoverable corruption: refuse downgrade writes and preserve primary and backup bytes. On connection loss, recheck liveness before subsequent external mutations, without claiming that already-issued operations can be revoked. Confirmed geometry changes count as partial completion even when restoring the window state fails.
 
 Preserve established configuration location across permission changes. Protect the active settings and recovery backup from export path collisions and future-schema backup rotation. Explicit browser profile selection must not silently choose between duplicate live identities. Audit user-facing documentation for obsolete guarantees along with source comments.
+
+Export is a separate create-new operation, not a settings save or backup rotation; never overwrite arbitrary existing files without an explicit overwrite contract. Enforce non-replacement at the actual publication API, not only a preflight check. Pinned external identities require complete relevant discovery and uniqueness before mutation.

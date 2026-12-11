@@ -263,6 +263,7 @@ fn action_from_endpoints(
     let mut selected_endpoint = None;
     if selected.is_some() || matches!(mode, BrowserMode::FocusOnly | BrowserMode::FocusOrOpen) {
         let scanned = inventory(es, selected.map(|s| s.profile.as_str()).or(profile), c)?;
+        if selected.is_some(){ensure!(scanned.complete,"Cannot verify pinned tab; browser inventory is incomplete");}
         let mut candidates: Vec<_> = scanned
             .profiles
             .iter()
@@ -281,6 +282,7 @@ fn action_from_endpoints(
             (&a.profile, &a.session, a.window, a.tab, ea.port)
                 .cmp(&(&b.profile, &b.session, b.window, b.tab, eb.port))
         });
+        if selected.is_some(){ensure!(candidates.len()<=1,"Pinned browser tab identity is ambiguous");}
         if let Some(&(e, t)) = candidates.first() {
             let result: TabId = serde_json::from_value(send_control(
                 e,
@@ -915,7 +917,8 @@ mod response_contract_tests {
 #[cfg(test)]
 mod inventory_decision_tests {
     use super::*;
-    fn profile_server(profile: &str, ok: bool) -> (Endpoint, std::thread::JoinHandle<()>) {
+    fn profile_server(profile:&str,ok:bool)->(Endpoint,std::thread::JoinHandle<()>){profile_server_result(profile,ok,json!([]))}
+    fn profile_server_result(profile:&str,ok:bool,result:Value)->(Endpoint,std::thread::JoinHandle<()>){
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let endpoint =
             Endpoint::new(listener.local_addr().unwrap().port(), profile.to_owned()).unwrap();
@@ -933,13 +936,29 @@ mod inventory_decision_tests {
             assert_eq!(req["body"]["op"], "list");
             write_socket_frame(
                 &mut socket,
-                &json!({"token":token,"ok":ok,"result":[],"error":"Unavailable"}),
+                &json!({"token":token,"ok":ok,"result":result,"error":"Unavailable"}),
                 Instant::now() + Duration::from_secs(2),
                 None,
             )
             .unwrap();
         });
         (endpoint, handle)
+    }
+    #[test]
+    fn pinned_tab_rejects_duplicate_exact_identity_across_live_endpoints(){
+        let tab=TabId{profile:"duplicate".into(),session:"session".into(),tab:1,window:1,url:"https://example.com/".into(),window_bounds:None,focused:true,created_window:false};
+        let (a,ta)=profile_server_result("duplicate",true,json!([tab.clone()]));let(b,tb)=profile_server_result("duplicate",true,json!([tab.clone()]));
+        let cancel=std::sync::atomic::AtomicBool::new(false);let c=Control{cancelled:&cancel,deadline:Instant::now()+Duration::from_secs(5)};
+        let result=action_from_endpoints(&[a,b],&tab.url,Some(&tab.profile),&BrowserMode::FocusOnly,&BrowserMode::NewTab,Some(&tab),&c);
+        assert!(matches!(result,Err(e) if e.to_string().contains("Pinned browser tab identity is ambiguous")));ta.join().unwrap();tb.join().unwrap();
+    }
+    #[test]
+    fn pinned_tab_rejects_incomplete_identity_discovery(){
+        let tab=TabId{profile:"duplicate".into(),session:"session".into(),tab:1,window:1,url:"https://example.com/".into(),window_bounds:None,focused:true,created_window:false};
+        let (a,ta)=profile_server_result("duplicate",true,json!([tab.clone()]));let(b,tb)=profile_server("duplicate",false);
+        let cancel=std::sync::atomic::AtomicBool::new(false);let c=Control{cancelled:&cancel,deadline:Instant::now()+Duration::from_secs(5)};
+        let result=action_from_endpoints(&[a,b],&tab.url,Some(&tab.profile),&BrowserMode::FocusOnly,&BrowserMode::NewTab,Some(&tab),&c);
+        assert!(matches!(result,Err(e) if e.to_string().contains("inventory is incomplete")));ta.join().unwrap();tb.join().unwrap();
     }
     #[test]
     fn explicit_duplicate_profile_is_rejected_before_network_mutation() {

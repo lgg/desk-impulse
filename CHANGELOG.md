@@ -2,6 +2,8 @@
 
 Post-release comment and reliability audit.
 
+- Publish exports without replacing existing files or rotating backups; reject incomplete or duplicate pinned browser tab identities.
+
 - Preserve existing configuration location and recovery data, protect live files from export collisions, and reject ambiguous explicit browser profile selection.
 
 - Check OS hotkey removal and rollback; block dispatch after incomplete rollback.
