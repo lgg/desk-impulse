@@ -6,7 +6,7 @@
   <p><a href="ROADMAP.md">Roadmap</a> · <a href="docs/SCOPE.md">MVP scope</a> · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="https://github.com/lgg/desk-impulse/issues/18">Development tracker</a></p>
   <table>
     <tr><th>Windows 10 / 11</th><th>macOS</th><th>Ubuntu</th></tr>
-    <tr><td>x64 Portable · v0.1.4</td><td>Planned</td><td>Planned</td></tr>
+    <tr><td>x64 Portable · v0.1.5</td><td>Planned</td><td>Planned</td></tr>
   </table>
 </div>
 

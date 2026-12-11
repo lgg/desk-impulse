@@ -1,3 +1,12 @@
+# DeskImpulse v0.1.5
+
+Unpublished runtime reliability candidate; supersedes v0.1.4.
+
+- Use monotonic invocation deadlines across queueing and native context resolution, including CLI requests.
+- Capture the settings revision before resolving CLI/hotkey context; recheck freshness at dispatch.
+- Bound shutdown waiting for CLI replies and publish the instance descriptor only after listener thread creation.
+- Verify IPC deadline/cancellation after frame parsing and the final socket write.
+
 # DeskImpulse v0.1.4
 
 Unpublished targeted reliability candidate; supersedes v0.1.3.

@@ -768,8 +768,12 @@ pub(crate) fn read_socket_frame(
                     if let Some(c) = control {
                         c.check().map_err(|s| anyhow!("{s:?}"))?;
                     }
+                    let value = serde_json::from_slice(&bytes)?;
+                    if let Some(c) = control {
+                        c.check().map_err(|s| anyhow!("{s:?}"))?;
+                    }
                     ensure!(Instant::now() < deadline, "IPC read deadline expired");
-                    return Ok(serde_json::from_slice(&bytes)?);
+                    return Ok(value);
                 }
             }
             Err(e)
@@ -863,6 +867,10 @@ pub(crate) fn write_socket_frame(
             Err(e) => return Err(e.into()),
         }
     }
+    if let Some(c) = control {
+        c.check().map_err(|s| anyhow!("{s:?}"))?;
+    }
+    ensure!(Instant::now() < deadline, "IPC write deadline expired");
     Ok(())
 }
 
