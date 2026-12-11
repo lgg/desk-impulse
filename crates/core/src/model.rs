@@ -297,6 +297,7 @@ pub enum DiagnosticCode {
     BrowserPlacementUnverified,
     WindowFailed,
     ClipboardFailed,
+    ClipboardCleared,
     LaunchFailed,
     BrowserFailed,
     CommandFailed,
@@ -317,6 +318,7 @@ impl DiagnosticCode {
                 "Window operation failed; check the selected window and permissions"
             }
             Self::ClipboardFailed => "Clipboard operation failed; check availability",
+            Self::ClipboardCleared=>"Clipboard was cleared, but Windows refused the new text",
             Self::LaunchFailed => {
                 "Application launch or focus failed; check executable and permissions"
             }

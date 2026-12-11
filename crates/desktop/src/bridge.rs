@@ -70,6 +70,13 @@ impl Endpoint {
             && crate::win::process_started(self.pid) == Some(self.started)
     }
 }
+pub fn publish_endpoint(path:&std::path::Path,endpoint:&Endpoint)->Result<()> {
+    let temp=path.with_extension(format!("{}.tmp",token()?));
+    let mut file=fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+    let written=file.write_all(&serde_json::to_vec(endpoint)?).and_then(|_|file.sync_all());drop(file);
+    let result=written.map_err(anyhow::Error::from).and_then(|_|crate::win::atomic_replace(&temp,path));
+    let cleanup=remove_if_present(&temp);result.and(cleanup)
+}
 pub fn read_endpoint(path: &std::path::Path) -> Result<Endpoint> {
     let file = fs::File::open(path)?;
     let meta = file.metadata()?;
@@ -489,7 +496,7 @@ pub fn native_host(origin: &str) -> Result<()> {
             let stdin = io::stdin();
             let mut input = stdin.lock();
             while let Ok(v) = native_read(&mut input) {
-                if tx.send(v).is_err() {
+                if tx.try_send(v).is_err() {
                     break;
                 }
             }
@@ -523,7 +530,7 @@ pub fn native_host(origin: &str) -> Result<()> {
     );
     let endpoint = Endpoint::new(listener.local_addr()?.port(), profile.clone())?;
     let path = dir()?.join(format!("{profile}-{}.json", std::process::id()));
-    fs::write(&path, serde_json::to_vec(&endpoint)?)?;
+    publish_endpoint(&path,&endpoint)?;
     struct Cleanup(PathBuf);
     impl Drop for Cleanup {
         fn drop(&mut self) {
@@ -578,6 +585,7 @@ pub fn native_host(origin: &str) -> Result<()> {
             Ok(v) => v,
             Err(_) => continue,
         };
+        if disconnected.load(std::sync::atomic::Ordering::Acquire){break;}
         if req["token"].as_str() != Some(endpoint.token.as_str()) {
             continue;
         }
@@ -961,5 +969,17 @@ mod manifest_tests {
         bad["allowed_origins"] = json!([format!("chrome-extension://{id}/extra")]);
         assert!(manifest_origin(&serde_json::to_vec(&bad).unwrap()).is_err());
         assert!(manifest_origin(&vec![b' '; 16 * 1024 + 1]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod endpoint_publication_tests{
+    use super::*;
+    #[test]fn endpoint_publication_replaces_complete_descriptor_and_leaves_no_temp(){
+        let root=std::env::temp_dir().join(format!("deskimpulse-endpoint-{}",token().unwrap()));fs::create_dir_all(&root).unwrap();let path=root.join("endpoint.json");
+        let a=Endpoint::new(1111,"test".into()).unwrap();let b=Endpoint::new(2222,"test".into()).unwrap();
+        publish_endpoint(&path,&a).unwrap();assert_eq!(read_endpoint(&path).unwrap().port,1111);
+        publish_endpoint(&path,&b).unwrap();assert_eq!(read_endpoint(&path).unwrap().token,b.token);
+        assert_eq!(fs::read_dir(&root).unwrap().count(),1);fs::remove_dir_all(root).unwrap();
     }
 }

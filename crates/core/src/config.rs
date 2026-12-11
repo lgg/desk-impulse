@@ -25,15 +25,15 @@ pub fn read(path: &Path) -> Result<Settings> {
 pub fn backup_path(path: &Path) -> PathBuf {
     path.with_extension("json.bak")
 }
+fn not_found(e:&anyhow::Error)->bool{e.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::NotFound)}
 pub fn load(path: &Path) -> Result<(Settings, bool)> {
-    if !path.exists() && !backup_path(path).exists() {
-        return Ok((Settings::default(), false));
-    }
-    match read(path) {
-        Ok(s) => Ok((s, false)),
-        Err(_) => read(&backup_path(path))
-            .map(|s| (s, true))
-            .context("Settings and recovery backup are unreadable"),
+    match read(path){
+        Ok(s)=>Ok((s,false)),
+        Err(primary)=>match read(&backup_path(path)){
+            Ok(s)=>Ok((s,true)),
+            Err(backup) if not_found(&primary)&&not_found(&backup)=>Ok((Settings::default(),false)),
+            Err(backup)=>Err(backup.context("Settings and recovery backup are unreadable")),
+        }
     }
 }
 pub fn save(path: &Path, s: &Settings, replace: impl Fn(&Path, &Path) -> Result<()>) -> Result<()> {
@@ -70,9 +70,7 @@ pub fn save(path: &Path, s: &Settings, replace: impl Fn(&Path, &Path) -> Result<
     written?;
     let previous = match read_bytes(path) {
         Ok(bytes) => Some(bytes),
-        Err(e)
-            if e.downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        Err(e) if not_found(&e) =>
         {
             None
         }
@@ -221,6 +219,7 @@ mod recovery_tests {
                 .as_nanos()
         ));
         let path = root.join("settings.json");
+        assert_eq!(load(&path).unwrap(),(Settings::default(),false));
         fs::create_dir_all(&path).unwrap();
         let calls = std::cell::Cell::new(0);
         assert!(save(&path, &Settings::default(), |_, _| {
@@ -230,6 +229,7 @@ mod recovery_tests {
         .is_err());
         assert_eq!(calls.get(), 0);
         assert!(path.is_dir());
+        assert!(load(&path).is_err());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         fs::remove_dir_all(root).unwrap();
     }
