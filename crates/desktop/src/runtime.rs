@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 pub enum Job {
-    Apply(Settings),
+    Apply(Arc<Settings>),
     Run(String, InvocationContext, Option<Sender<Outcome>>),
     RunUi(String, win::UiInvocation),
     Scan,
@@ -35,7 +35,7 @@ pub enum Event {
     SystemTheme(bool),
     ApplyFailed(String),
     Show,
-    Applied(Settings),
+    Applied(Arc<Settings>),
     Status(String),
     Outcome(String, Outcome),
     Inventory(
@@ -63,7 +63,7 @@ impl Drop for SettingsChange<'_> {
     }
 }
 fn revision_valid(current: u64, queued: u64) -> bool {
-    current == queued && current % 2 == 0
+    current == queued && current & 1 == 0
 }
 
 const MAX_OUTCOMES: usize = 100;
@@ -151,7 +151,7 @@ pub struct Client {
     pub cancel: Arc<AtomicBool>,
     pub shutdown: Arc<AtomicBool>,
     pub path: PathBuf,
-    pub initial: Settings,
+    pub initial: Arc<Settings>,
     pub visible: Arc<AtomicBool>,
     pub paused: bool,
     pub system_dark: bool,
@@ -358,7 +358,7 @@ fn start_hotkeys(
                         }) {
                             let ctx = win::capture_invocation("hotkey");
                             let revision = revision.load(Ordering::Acquire);
-                            if revision % 2 == 0
+                            if revision & 1 == 0
                                 && jobs
                                     .try_send(QueuedAction {
                                         job: Job::RunUi(r.action.clone(), ctx),
@@ -423,7 +423,7 @@ fn startup(enable: bool) -> Result<()> {
 }
 
 fn apply(
-    candidate: Settings,
+    candidate: Arc<Settings>,
     settings: &Arc<RwLock<Arc<Settings>>>,
     hot: &HotService,
     paused: bool,
@@ -434,12 +434,11 @@ fn apply(
         .read()
         .map_err(|_| anyhow!("Settings lock unavailable"))?
         .clone();
-    if !paused {
-        hot.set(candidate.triggers.clone())?;
-    }
+    let rebind=!paused&&(candidate.triggers!=previous.triggers||hot.blocked.load(Ordering::Acquire));
+    if rebind {hot.set(candidate.triggers.clone())?;}
     if candidate.autostart != previous.autostart {
         if let Err(e) = startup(candidate.autostart) {
-            if !paused {
+            if rebind {
                 hot.set(previous.triggers.clone()).map_err(|rollback| {
                     anyhow!("Startup update failed: {e}; hotkey rollback failed: {rollback}")
                 })?;
@@ -448,7 +447,7 @@ fn apply(
         }
     }
     if let Err(e) = config::save(path, &candidate, win::atomic_replace) {
-        let hot_result = if !paused {
+        let hot_result = if rebind {
             hot.set(previous.triggers.clone())
         } else {
             Ok(())
@@ -467,9 +466,8 @@ fn apply(
         }
         return Err(e);
     }
-    *settings
-        .write()
-        .map_err(|_| anyhow!("Settings lock unavailable"))? = Arc::new(candidate);
+    let old={let mut lock=settings.write().map_err(|_|anyhow!("Settings lock unavailable"))?;std::mem::replace(&mut *lock,candidate)};
+    drop(old);
     Ok(())
 }
 fn worker(
@@ -479,9 +477,9 @@ fn worker(
     hot: HotService,
     path: PathBuf,
     paused_state: Arc<AtomicBool>,
-    revision: Arc<AtomicU64>,
-    shutdown: Arc<AtomicBool>,
+    lifecycle: (Arc<AtomicU64>,Arc<AtomicBool>),
 ) {
+    let (revision,shutdown)=lifecycle;
     while let Ok(job) = rx.recv() {
         if shutdown.load(Ordering::Acquire) {
             break;
@@ -500,7 +498,7 @@ fn worker(
                     let _ = events.send(Event::Applied(s));
                 }
                 Job::Import(p) => {
-                    let s = config::read(&p)?;
+                    let s = Arc::new(config::read(&p)?);
                     apply(s.clone(), &settings, &hot, paused, &path)?;
                     let _ = events.send(Event::Applied(s));
                 }
@@ -569,6 +567,7 @@ fn inventory_worker(
     pending: Arc<std::sync::atomic::AtomicU8>,
     shutdown: Arc<AtomicBool>,
 ) {
+    let mut icon_cache=std::collections::BTreeMap::<String,Option<Vec<u8>>>::new();
     while let Ok(job) = rx.recv() {
         if shutdown.load(Ordering::Acquire) {
             break;
@@ -578,14 +577,10 @@ fn inventory_worker(
             match job {
                 Job::Scan => {
                     let windows = win::windows();
-                    let mut icons = std::collections::BTreeMap::new();
-                    for w in &windows {
-                        if !icons.contains_key(&w.executable) {
-                            if let Some(icon) = win::window_icon(&w.executable) {
-                                icons.insert(w.executable.clone(), icon);
-                            }
-                        }
-                    }
+                    let executables:std::collections::BTreeSet<_>=windows.iter().map(|w|w.executable.as_str()).filter(|s|!s.is_empty()).collect();
+                    icon_cache.retain(|exe,_|executables.contains(exe.as_str()));
+                    for exe in executables.into_iter().take(256){if shutdown.load(Ordering::Acquire){break;}icon_cache.entry(exe.to_owned()).or_insert_with(||win::window_icon(exe));}
+                    let icons=icon_cache.iter().filter_map(|(exe,icon)|icon.as_ref().map(|i|(exe.clone(),i.clone()))).collect();
                     let _ = events.send(Event::Inventory(windows, win::displays(), icons));
                 }
                 Job::Identify => {
@@ -705,9 +700,7 @@ fn action_worker(
                         let _ = tx.send(out.clone());
                     }
                     // Keep diagnostics free of raw OS/bridge errors that may contain paths or URLs.
-                    let safe = if matches!(out.status, Status::Success | Status::Partial) {
-                        out.message.clone()
-                    } else if [
+                    let safe = if matches!(out.status, Status::Success | Status::Partial) || [
                         "Window is missing",
                         "Window closed",
                         "Windows refused",
@@ -776,9 +769,10 @@ fn local_server(
     let port = endpoint.port;
     std::thread::Builder::new().name("ipc-listener".into()).spawn(move || {
         let clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runs=Arc::new(std::sync::atomic::AtomicUsize::new(0));
         for socket in listener.incoming() {
             if shutdown.load(Ordering::Acquire){break;}
-            let Ok(mut socket) = socket else { break };
+            let Ok(mut socket) = socket else { let _=events.send(Event::Status("Local IPC listener stopped".into())); break };
             if clients.fetch_add(1, Ordering::AcqRel) >= 8 {
                 clients.fetch_sub(1, Ordering::AcqRel);
                 continue;
@@ -793,6 +787,7 @@ fn local_server(
                 revision.clone(),
             );
             let slots = clients.clone();
+            let runs=runs.clone();let closing=shutdown.clone();
             if std::thread::Builder::new().name("ipc-client".into()).spawn(move || {
                 struct ClientSlot(Arc<std::sync::atomic::AtomicUsize>);
                 impl Drop for ClientSlot {
@@ -811,7 +806,7 @@ fn local_server(
                 ) else {
                     return;
                 };
-                if req["token"].as_str() != Some(endpoint.token.as_str()) {
+                if closing.load(Ordering::Acquire)||req["token"].as_str() != Some(endpoint.token.as_str()) {
                     return;
                 }
                 let body = &req["body"];
@@ -832,6 +827,8 @@ fn local_server(
                             .collect::<Vec<_>>()))
                     }
                     Some("run") => {
+                        if runs.fetch_add(1,Ordering::AcqRel)>=4{runs.fetch_sub(1,Ordering::AcqRel);bail!("Too many concurrent CLI actions");}
+                        let _run_slot=ClientSlot(runs);
                         let id = body["id"]
                             .as_str()
                             .ok_or_else(|| anyhow!("Action ID required"))?
@@ -842,7 +839,7 @@ fn local_server(
                             revision: revision.load(Ordering::Acquire),
                         })
                         .map_err(|_| anyhow!("Action queue is full"))?;
-                        let result = rx.recv_timeout(Duration::from_secs(300))?;
+                        let result = rx.recv_timeout(Duration::from_secs(310))?;
                         Ok(
                             json!({"status":result.status,"message":if result.status==Status::Success{"Action completed"}else{"Action did not fully complete"}}),
                         )
@@ -863,7 +860,7 @@ fn remote(body: Value) -> Result<Value> {
     let path = endpoint_path()?;
     let e: bridge::Endpoint = serde_json::from_slice(&fs::read(path)?)?;
     let timeout = if body["op"] == "run" {
-        Duration::from_secs(305)
+        Duration::from_secs(315)
     } else {
         Duration::from_secs(3)
     };
@@ -922,7 +919,8 @@ pub fn main() -> Result<()> {
     }
     let path = config_path()?;
     let (initial, recovered) = config::load(&path)?;
-    let settings = Arc::new(RwLock::new(Arc::new(initial.clone())));
+    let initial=Arc::new(initial);
+    let settings = Arc::new(RwLock::new(initial.clone()));
     let (cancel, visible) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(!args.iter().any(|a| a == "--tray"))),
@@ -986,8 +984,7 @@ pub fn main() -> Result<()> {
                 hot,
                 worker_path,
                 control_paused,
-                control_revision,
-                control_shutdown,
+                (control_revision,control_shutdown),
             )
         })?;
     let inventory_events = event_tx.clone();
@@ -1092,7 +1089,7 @@ mod dispatch_tests {
             cancel: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(AtomicBool::new(false)),
             path: PathBuf::new(),
-            initial: Settings::default(),
+            initial: Arc::new(Settings::default()),
             visible: Arc::new(AtomicBool::new(false)),
             paused: false,
             system_dark: false,
@@ -1116,7 +1113,7 @@ mod mailbox_tests {
         bus.set_waker(move || {
             count.fetch_add(1, Ordering::Relaxed);
         });
-        bus.send(Event::Applied(Settings::default())).unwrap();
+        bus.send(Event::Applied(Arc::new(Settings::default()))).unwrap();
         for n in 0..10000 {
             bus.send(Event::Outcome(n.to_string(), Outcome::success("done")))
                 .unwrap();
@@ -1154,7 +1151,7 @@ mod mailbox_tests {
             cancel: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(AtomicBool::new(false)),
             path: PathBuf::new(),
-            initial: Settings::default(),
+            initial: Arc::new(Settings::default()),
             visible: Arc::new(AtomicBool::new(false)),
             paused: false,
             system_dark: false,

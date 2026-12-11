@@ -34,8 +34,7 @@ pub fn load(path: &Path) -> Result<(Settings, bool)> {
 }
 pub fn save(path: &Path, s: &Settings, replace: impl Fn(&Path, &Path) -> Result<()>) -> Result<()> {
     s.validate()?;
-    let bytes = serde_json::to_vec_pretty(s)?;
-    ensure!(bytes.len() as u64 <= MAX_CONFIG, "Settings too large");
+
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -54,7 +53,7 @@ pub fn save(path: &Path, s: &Settings, replace: impl Fn(&Path, &Path) -> Result<
         }
     }
     let _cleanup = Cleanup(tmp.clone());
-    file.write_all(&bytes)?;
+    write_bounded_json(std::io::BufWriter::with_capacity(64*1024,&mut file),s,MAX_CONFIG)?;
     file.sync_all()?;
     drop(file);
     if read(path).is_ok() {
@@ -68,6 +67,15 @@ pub fn save(path: &Path, s: &Settings, replace: impl Fn(&Path, &Path) -> Result<
     replace(&tmp, path)
 }
 
+fn write_bounded_json(writer:impl Write,s:&Settings,limit:u64)->Result<()> {
+    struct Bounded<W>{inner:W,remaining:u64}
+    impl<W:Write> Write for Bounded<W>{
+        fn write(&mut self,buf:&[u8])->std::io::Result<usize>{if buf.len() as u64>self.remaining{return Err(std::io::Error::other("Settings too large"));}let n=self.inner.write(buf)?;self.remaining-=n as u64;Ok(n)}
+        fn flush(&mut self)->std::io::Result<()>{self.inner.flush()}
+    }
+    let mut bounded=Bounded{inner:writer,remaining:limit};
+    serde_json::to_writer_pretty(&mut bounded,s)?;bounded.flush()?;Ok(())
+}
 pub fn decode(bytes: &[u8]) -> Result<Settings> {
     ensure!(bytes.len() as u64 <= MAX_CONFIG, "Settings file too large");
     let mut value: serde_json::Value =
@@ -144,4 +152,9 @@ mod recovery_tests {
         assert_eq!(load(&path).unwrap(), (a, true));
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[cfg(test)]mod size_tests{
+    use super::*;
+    #[test]fn bounded_serializer_stops_before_exceeding_limit(){let mut bytes=Vec::new();assert!(write_bounded_json(&mut bytes,&Settings::default(),32).is_err());assert!(bytes.len()<=32);let mut full=Vec::new();write_bounded_json(&mut full,&Settings::default(),MAX_CONFIG).unwrap();assert_eq!(decode(&full).unwrap(),Settings::default());}
 }

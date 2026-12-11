@@ -44,3 +44,15 @@ test("unsafe URL schemes and credentials are rejected",async()=>{
   assert.equal(allowed("https://user:pass@example.com/"),false);
   setup();await assert.rejects(execute({op:"new_tab",url:"javascript:alert(1)"}));
 });
+
+test("overlapping operations fail without queuing a delayed mutation",async()=>{
+  setup();
+  const {dispatch}=require("./background.js");
+  let release;
+  chrome.tabs.query=()=>new Promise(resolve=>{release=resolve;});
+  const first=dispatch({op:"list"});
+  await assert.rejects(dispatch({op:"new_tab",url:"https://example.com/"}),/still running/);
+  release([]);
+  assert.deepEqual(await first,[]);
+  assert.equal(await dispatch({op:"ping"}),true);
+});

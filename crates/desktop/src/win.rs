@@ -1056,9 +1056,9 @@ fn record_keys() -> impl Iterator<Item = u32> {
 }
 fn modifiers() -> u32 {
     u32::from(held(0x12))
-        | u32::from(held(0x11)) * 2
-        | u32::from(held(0x10)) * 4
-        | u32::from(held(0x5b) || held(0x5c)) * 8
+        | (u32::from(held(0x11)) * 2)
+        | (u32::from(held(0x10)) * 4)
+        | (u32::from(held(0x5b) || held(0x5c)) * 8)
 }
 pub fn any_record_key() -> bool {
     modifiers() != 0 || record_keys().any(held) || escape_pressed()

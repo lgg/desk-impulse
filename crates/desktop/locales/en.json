@@ -173,5 +173,7 @@
   "Display identity is ambiguous; naming is disabled until a stable device ID is available.": "Display identity is ambiguous; naming is disabled until a stable device ID is available.",
   "Rebind display and dependent actions": "Rebind display and dependent actions",
   "Display rebound; save changes to apply": "Display rebound; save changes to apply",
-  "A settings transaction is already running": "A settings transaction is already running"
+  "A settings transaction is already running": "A settings transaction is already running",
+  "Saving settings; quit again to exit without waiting": "Saving settings; quit again to exit without waiting",
+  "Saved; newer edits are still unsaved": "Saved; newer edits are still unsaved"
 }

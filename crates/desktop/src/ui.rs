@@ -238,7 +238,7 @@ fn target_display(
 fn placement(ui: &mut Ui, p: &mut Option<Placement>, s: &Settings, ds: &[Display]) {
     let mut enabled = p.is_some();
     if ui.checkbox(&mut enabled, t("Smart placement")).changed() {
-        *p = enabled.then(|| Placement {
+        *p = enabled.then_some(Placement {
             display: DisplayTarget::Cursor,
             move_existing: false,
             size: None,
@@ -459,16 +459,15 @@ fn preview(ui: &mut Ui, layout: &Layout, count: usize, gap: i32, padding: i32) {
         }
     }
 }
+struct EditorInventory<'a>{windows:&'a [Window],displays:&'a [Display],tabs:&'a [TabId],icons:&'a std::collections::BTreeMap<String,egui::TextureHandle>}
 fn edit_action(
     ui: &mut Ui,
     a: &mut Action,
     s: &Settings,
-    windows: &[Window],
-    ds: &[Display],
-    tabs: &[TabId],
+    inventory: EditorInventory<'_>,
     query: &mut String,
-    icons: &std::collections::BTreeMap<String, egui::TextureHandle>,
 ) {
+    let EditorInventory{windows,displays:ds,tabs,icons}=inventory;
     match a {
         Action::Launch {
             executable,
@@ -865,8 +864,8 @@ fn edit_action(
 struct Desktop {
     client: Client,
     draft: Settings,
-    saved: Settings,
-    pending: Option<Settings>,
+    saved: Arc<Settings>,
+    pending: Option<Arc<Settings>>,
     page: usize,
     action: Option<String>,
     snippet: Option<String>,
@@ -889,6 +888,7 @@ struct Desktop {
     theme: Option<bool>,
     system_dark: bool,
     quit: bool,
+    quit_pending: bool,
     shown: bool,
     inventory_requested: bool,
     _tray: TrayIcon,
@@ -939,14 +939,14 @@ impl Desktop {
             .with_icon(icon)
             .build()?;
         let client_system_dark = client.system_dark;
-        let draft = client.initial.clone();
+        let draft = (*client.initial).clone();
         let paused = client.paused;
         let shown = client.visible.load(Ordering::Acquire);
         if shown {
             let _ = client.submit(Job::Scan);
         }
         Ok(Self {
-            saved: draft.clone(),
+            saved: client.initial.clone(),
             pending: None,
             draft,
             client,
@@ -972,6 +972,7 @@ impl Desktop {
             theme: None,
             system_dark: client_system_dark,
             quit: false,
+            quit_pending:false,
             shown,
             inventory_requested: shown,
             _tray: tray,
@@ -986,7 +987,7 @@ impl Desktop {
     fn submit(&mut self, job: Job) {
         let pending = match &job {
             Job::Apply(s) => Some(s.clone()),
-            Job::Import(_) => Some(self.draft.clone()),
+            Job::Import(_) => Some(Arc::new(self.draft.clone())),
             _ => None,
         };
         if pending.is_some() && self.pending.is_some() {
@@ -1003,7 +1004,7 @@ impl Desktop {
         }
     }
     fn dirty(&self) -> bool {
-        self.draft != self.saved
+        self.draft != *self.saved
     }
     fn theme(&mut self, ctx: &egui::Context) {
         let dark = match self.draft.theme {
@@ -1038,7 +1039,7 @@ impl Desktop {
         };
         v.selection.bg_fill = ACCENT.gamma_multiply(if dark { 0.6 } else { 0.4 });
         v.selection.stroke =
-            egui::Stroke::new(1.0, if dark { Color32::WHITE } else { Color32::BLACK });
+            egui::Stroke::new(1.0_f32, if dark { Color32::WHITE } else { Color32::BLACK });
         v.hyperlink_color = if dark {
             Color32::from_rgb(255, 178, 114)
         } else {
@@ -1066,16 +1067,17 @@ impl Desktop {
                 }
                 Event::SystemTheme(dark) => self.system_dark = dark,
                 Event::Applied(s) => {
-                    if self.pending.as_ref() == Some(&self.draft) {
-                        self.draft = s.clone();
+                    if self.pending.as_deref() == Some(&self.draft) && self.draft != *s {
+                        self.draft = (*s).clone();
                     }
                     self.pending = None;
                     self.saved = s;
-                    self.status = t("Saved");
+                    if self.quit_pending&&self.dirty(){self.quit_pending=false;self.status=t("Saved; newer edits are still unsaved");}else{self.status=t("Saved");}
                 }
                 Event::Status(s) => self.status = s,
                 Event::ApplyFailed(s) => {
                     self.pending = None;
+                    self.quit_pending=false;
                     self.status = s;
                 }
                 Event::Outcome(id, out) => {
@@ -1094,18 +1096,10 @@ impl Desktop {
                 Event::Inventory(w, d, icons) => {
                     self.windows = w;
                     self.displays = d;
-                    self.icons = icons
-                        .into_iter()
+                    self.icons.retain(|exe,_|icons.contains_key(exe));
+                    for (exe,bytes) in icons.into_iter()
                         .filter(|(_, bytes)| bytes.len() == 24 * 24 * 4)
-                        .map(|(exe, bytes)| {
-                            let tex = ctx.load_texture(
-                                format!("window-{exe}"),
-                                egui::ColorImage::from_rgba_unmultiplied([24, 24], &bytes),
-                                Default::default(),
-                            );
-                            (exe, tex)
-                        })
-                        .collect();
+                        { self.icons.entry(exe.clone()).or_insert_with(||ctx.load_texture(format!("window-{exe}"),egui::ColorImage::from_rgba_unmultiplied([24,24],&bytes),Default::default())); }
                     self.status = t("Inventory refreshed");
                 }
                 Event::Tabs(tabs) => {
@@ -1210,11 +1204,8 @@ impl Desktop {
             ui,
             &mut edited,
             &self.draft,
-            &self.windows,
-            &self.displays,
-            &self.tabs,
+            EditorInventory{windows:&self.windows,displays:&self.displays,tabs:&self.tabs,icons:&self.icons},
             &mut self.picker_filter,
-            &self.icons,
         );
         self.draft.actions[index].action = edited;
         ui.separator();
@@ -1550,6 +1541,7 @@ impl Desktop {
                 self.draft.triggers.retain(|t| t.id != id);
             }
             self.recording = None;
+            self.record_new=false;
             win::RECORDING.store(false, Ordering::Release);
             return;
         }
@@ -1600,21 +1592,24 @@ impl Desktop {
             self.record_new = false;
             win::RECORDING.store(false, Ordering::Release);
         }
-        ctx.request_repaint_after(Duration::from_millis(25));
+        if self.recording.is_some(){ctx.request_repaint_after(Duration::from_millis(25));}
     }
 }
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.events(ctx);
+        if self.quit_pending&&self.pending.is_none(){self.quit=true;self.client.stop();ctx.send_viewport_cmd(egui::ViewportCommand::Close);return;}
         while let Ok(e) = self.menu_events.try_recv() {
             if e.id == self.open.id().clone() {
                 self.client.visible.store(true, Ordering::Release);
             } else if e.id == self.pause.id().clone() {
                 self.submit(Job::Pause(!self.paused));
             } else if e.id == self.exit.id().clone() {
-                self.quit = true;
-                self.client.stop();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                if self.pending.is_some()&&!self.quit_pending {
+                    self.quit_pending=true;self.client.visible.store(true,Ordering::Release);
+                    self.status=t("Saving settings; quit again to exit without waiting");
+                }else{self.quit=true;self.client.stop();ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
+
             }
         }
         while let Ok(e) = self.tray_events.try_recv() {
@@ -1670,13 +1665,13 @@ impl eframe::App for Desktop {
                     )
                     .clicked()
                 {
-                    self.submit(Job::Apply(self.draft.clone()));
+                    self.submit(Job::Apply(Arc::new(self.draft.clone())));
                 }
                 if ui
                     .add_enabled(dirty, egui::Button::new(t("Discard changes")))
                     .clicked()
                 {
-                    self.draft = self.saved.clone();
+                    self.draft = (*self.saved).clone();
                 }
             });
             if !wide {

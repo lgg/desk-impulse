@@ -2,6 +2,9 @@
 
 Code audit, responsiveness and reliability update.
 
+- Share applied configuration snapshots, stream bounded JSON writes, skip unchanged hotkey registration and reuse cached application icons.
+- Protect settings saves during normal quit, reserve IPC capacity for short commands and bound native Chrome pipe writes.
+
 - Give clipboard owner a real Win32 message loop; preserve shutdown cancellation across queued actions and check cancellation during native window verification.
 
 - Bound and coalesce UI notifications; eliminate idle forwarding thread and tray pointer-motion wakes.

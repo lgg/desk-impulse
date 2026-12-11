@@ -1,5 +1,5 @@
 //! Native messaging host and authenticated per-user loopback transport.
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Result};
 use desk_impulse_core::{engine::Control, *};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -317,7 +317,8 @@ pub fn native_host(origin: &str) -> Result<()> {
     let (tx, rx) = mpsc::sync_channel::<Value>(8);
     let wake_port = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0));
     let wake = wake_port.clone();
-    std::thread::spawn(move || {
+    let disconnected=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));let reader_closed=disconnected.clone();
+    std::thread::Builder::new().name("chrome-native-reader".into()).spawn(move || {
         let stdin = io::stdin();
         let mut input = stdin.lock();
         while let Ok(v) = native_read(&mut input) {
@@ -325,12 +326,13 @@ pub fn native_host(origin: &str) -> Result<()> {
                 break;
             }
         }
+        reader_closed.store(true,std::sync::atomic::Ordering::Release);
         drop(tx);
         let port = wake.load(std::sync::atomic::Ordering::Acquire);
         if port != 0 {
-            let _ = TcpStream::connect(("127.0.0.1", port));
+            let _ = TcpStream::connect_timeout(&SocketAddr::from(([127,0,0,1],port)),Duration::from_millis(100));
         }
-    });
+    })?;
     let hello = rx.recv_timeout(Duration::from_secs(10))?;
     let profile = hello["profile"]
         .as_str()
@@ -345,6 +347,7 @@ pub fn native_host(origin: &str) -> Result<()> {
         listener.local_addr()?.port(),
         std::sync::atomic::Ordering::Release,
     );
+    ensure!(!disconnected.load(std::sync::atomic::Ordering::Acquire),"Browser disconnected during handshake");
     let endpoint = Endpoint {
         port: listener.local_addr()?.port(),
         token: token()?,
@@ -359,14 +362,12 @@ pub fn native_host(origin: &str) -> Result<()> {
         }
     }
     let _cleanup = Cleanup(path);
-    let stdout = io::stdout();
-    let mut output = stdout.lock();
-    native_write(&mut output, &json!({"op":"ready"}))?;
+    let (write_tx,write_rx)=mpsc::sync_channel::<(Value,mpsc::Sender<Result<()>>)>(1);
+    std::thread::Builder::new().name("chrome-native-writer".into()).spawn(move||{let stdout=io::stdout();let mut output=stdout.lock();while let Ok((message,ack))=write_rx.recv(){let result=native_write(&mut output,&message);let failed=result.is_err();let _=ack.send(result);if failed{break;}}})?;
+    let send_native=|message:Value|->Result<()>{let(tx,rx)=mpsc::channel();write_tx.try_send((message,tx)).map_err(|_|anyhow!("Native writer unavailable"))?;rx.recv_timeout(Duration::from_secs(2)).map_err(|_|anyhow!("Native pipe write deadline expired"))?};
+    send_native(json!({"op":"ready"}))?;
     loop {
-        match rx.try_recv() {
-            Err(mpsc::TryRecvError::Disconnected) => break,
-            _ => {}
-        }
+        if matches!(rx.try_recv(),Err(mpsc::TryRecvError::Disconnected)){break;}
         if installed_id().ok().as_deref()
             != Some(
                 origin
@@ -419,13 +420,13 @@ pub fn native_host(origin: &str) -> Result<()> {
         let id = token()?;
         let mut request = body.clone();
         request["request"] = Value::String(id.clone());
-        native_write(&mut output, &request)?;
+        send_native(request)?;
         let deadline = Instant::now() + Duration::from_secs(10);
         let response = loop {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(v) if v["request"] == id => break v,
                 Ok(_) => continue,
-                Err(_) => break json!({"ok":false,"error":"Browser response timed out"}),
+                Err(_) => break json!({"ok":false,"error":"Browser response timed out","timeout":true}),
             }
         };
         let reply = json!({"token":endpoint.token,"ok":response["ok"],"result":response["result"],"error":response["error"]});
@@ -435,6 +436,7 @@ pub fn native_host(origin: &str) -> Result<()> {
             Instant::now() + Duration::from_secs(2),
             None,
         );
+        if response["timeout"]==true {break;}
     }
     Ok(())
 }
