@@ -870,7 +870,8 @@ fn inventory_worker(
                         .iter()
                         .filter_map(|(exe, icon)| icon.as_ref().map(|i| (exe.clone(), i.clone())))
                         .collect();
-                    let _ = events.send(Event::Inventory(windows, win::displays(), icons));
+                    let displays = win::displays()?;
+                    let _ = events.send(Event::Inventory(windows, displays, icons));
                 }
                 Job::Identify => {
                     win::identify_displays()?;

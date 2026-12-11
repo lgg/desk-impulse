@@ -23,7 +23,7 @@ impl Control<'_> {
 pub trait Platform {
     fn snapshot(&self, source: &str) -> InvocationContext;
     fn windows(&self, recent: bool) -> Vec<Window>;
-    fn displays(&self) -> Vec<Display>;
+    fn displays(&self) -> Result<Vec<Display>>;
     fn condition(
         &mut self,
         condition: &Condition,
@@ -242,8 +242,8 @@ mod tests {
         fn windows(&self, _: bool) -> Vec<Window> {
             vec![]
         }
-        fn displays(&self) -> Vec<Display> {
-            vec![]
+        fn displays(&self) -> Result<Vec<Display>> {
+            Ok(vec![])
         }
         fn condition(
             &mut self,
@@ -459,8 +459,8 @@ mod regression_tests {
         fn windows(&self, _: bool) -> Vec<Window> {
             vec![]
         }
-        fn displays(&self) -> Vec<Display> {
-            vec![]
+        fn displays(&self) -> Result<Vec<Display>> {
+            Ok(vec![])
         }
         fn condition(
             &mut self,
@@ -643,8 +643,8 @@ mod repeated_output_tests {
         fn windows(&self, _: bool) -> Vec<Window> {
             vec![]
         }
-        fn displays(&self) -> Vec<Display> {
-            vec![]
+        fn displays(&self) -> Result<Vec<Display>> {
+            Ok(vec![])
         }
         fn condition(
             &mut self,

@@ -30,7 +30,7 @@ fn interrupted(c: &Control<'_>) -> Result<()> {
     c.check().map_err(|s| anyhow!("{s:?}"))
 }
 fn named(id: &str) -> Result<Display> {
-    let mut ds = win::displays().into_iter().filter(|d| d.id == id);
+    let mut ds = win::displays()?.into_iter().filter(|d| d.id == id);
     let d = ds
         .next()
         .ok_or_else(|| anyhow!("Target display is disconnected"))?;
@@ -56,7 +56,7 @@ fn target(t: &DisplayTarget, ctx: &InvocationContext, w: Option<&Window>) -> Res
             &w.ok_or_else(|| anyhow!("Existing window required"))?
                 .display,
         ),
-        DisplayTarget::Primary => win::displays()
+        DisplayTarget::Primary => win::displays()?
             .into_iter()
             .find(|d| d.primary)
             .ok_or_else(|| anyhow!("Primary display missing")),
@@ -360,7 +360,7 @@ impl Windows {
         let ids = workflow_layout_targets(selection, outputs)?;
         let mixed = ids.iter().any(|id| matches!(id, LayoutWindow::Browser(_)));
         let live = win::windows();
-        let displays = win::displays();
+        let displays = win::displays()?;
         let needle = selection.executable_filter.to_lowercase();
         let mut prepared = Vec::new();
         for id in ids {
@@ -400,7 +400,7 @@ impl Windows {
         prepared.truncate(selection.count);
         ensure!(
             displays.iter().any(|d| d == display)
-                && same_display_topology(&displays, &win::displays()),
+                && same_display_topology(&displays, &win::displays()?),
             "Layout displays changed during preparation"
         );
         let count = prepared.len();
@@ -432,7 +432,9 @@ impl Windows {
             if c.check().is_err() {
                 break;
             }
-            if !same_display_topology(&displays, &win::displays()) {
+            if !win::displays()
+                .is_ok_and(|current| same_display_topology(&displays, &current))
+            {
                 failed += 1;
                 break;
             }
@@ -696,7 +698,7 @@ impl Windows {
                 {
                     let created = tab.created_window;
                     let result = (|| -> Result<TabId> {
-                        let ds = win::displays();
+                        let ds = win::displays()?;
                         let target_id = match &p.display {
                             DisplayTarget::Existing => None,
                             DisplayTarget::Named(id) => Some(id.clone()),
@@ -858,6 +860,7 @@ impl Windows {
                     !self.undo.is_empty() || !self.browser_undo.is_empty(),
                     "No layout operation to undo"
                 );
+                let displays = win::displays()?;
                 let (mut ok, mut placed, mut failed) = (0, 0, Vec::new());
                 for w in self.undo.drain(..) {
                     if c.check().is_err()
@@ -875,7 +878,6 @@ impl Windows {
                     }
                 }
                 self.undo = failed;
-                let displays = win::displays();
                 let mut browser_failed = Vec::new();
                 for entry in self.browser_undo.drain(..) {
                     let result = (|| -> Result<()> {
@@ -931,7 +933,7 @@ impl Platform for Windows {
             win::windows()
         }
     }
-    fn displays(&self) -> Vec<Display> {
+    fn displays(&self) -> Result<Vec<Display>> {
         win::displays()
     }
     fn condition(
