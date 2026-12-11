@@ -108,7 +108,7 @@ fn matches(w: &Window, exe: &str, elevated: bool) -> bool {
             || (!wanted.contains('.') && candidate == format!("{wanted}.exe"))
             || (wanted == "wt.exe" && candidate == "windowsterminal.exe"))
 }
-fn move_near(w: &Window, p: &Placement, ctx: &InvocationContext) -> Result<()> {
+fn move_near(w: &Window, p: &Placement, ctx: &InvocationContext,c:&Control<'_>) -> Result<()> {
     let d = target(&p.display, ctx, Some(w))?;
     let size = p.size.unwrap_or([w.rect.w, w.rect.h]);
     let cursor = if d.work.contains(ctx.cursor) {
@@ -116,7 +116,7 @@ fn move_near(w: &Window, p: &Placement, ctx: &InvocationContext) -> Result<()> {
     } else {
         [d.work.x + d.work.w / 2, d.work.y + d.work.h / 2]
     };
-    win::place(&w.id, geometry::near_cursor(d.work, cursor, size, p.center))
+    win::place(&w.id, geometry::near_cursor(d.work, cursor, size, p.center),c)
 }
 fn launch(exe: &str, args: &[String], cwd: &str, elevated: bool) -> Result<Launched> {
     if elevated {
@@ -204,9 +204,9 @@ impl Windows {
                 )
                 .with_output(Output::Windows(verified));
             }
-            if win::place(&w.id, *r).is_ok() {
+            if win::place(&w.id, *r,c).is_ok() {
                 undo.push(w.clone());
-                if preserve && win::restore_state(w).is_err() {
+                if preserve && win::restore_state(w,c).is_err() {
                     fail += 1;
                 } else {
                     ok += 1;
@@ -261,10 +261,10 @@ impl Windows {
             } => {
                 let w = selected(window, ctx, o)?;
                 let minimizing = *toggle && win::is_foreground(&w.id);
-                win::focus(&w.id, *toggle)?;
+                win::focus(&w.id, *toggle,c)?;
                 if let Some(p) = placement {
                     if p.move_existing && !minimizing {
-                        move_near(&w, p, ctx)?;
+                        move_near(&w, p, ctx,c)?;
                     }
                 }
                 Ok(Outcome::success("Window action completed").with_output(Output::Window(w.id)))
@@ -286,10 +286,10 @@ impl Windows {
                         .find(|w| matches(w, executable, *elevated));
                     if let Some(w) = found {
                         let minimizing = *mode == LaunchMode::Toggle && win::is_foreground(&w.id);
-                        win::focus(&w.id, *mode == LaunchMode::Toggle)?;
+                        win::focus(&w.id, *mode == LaunchMode::Toggle,c)?;
                         if let Some(p) = placement {
                             if p.move_existing && !minimizing {
-                                move_near(w, p, ctx)?;
+                                move_near(w, p, ctx,c)?;
                             }
                         }
                         return Ok(Outcome::success("Existing window selected")
@@ -312,9 +312,9 @@ impl Windows {
                     }
                 };
                 if let Some(p) = placement {
-                    move_near(&w, p, ctx)?;
+                    move_near(&w, p, ctx,c)?;
                 }
-                win::focus(&w.id, false)?;
+                win::focus(&w.id, false,c)?;
                 Ok(Outcome::success("New application window verified")
                     .with_output(Output::Window(w.id)))
             }
@@ -434,7 +434,7 @@ impl Windows {
                         .as_ref()
                         .filter(|_| created_window || p.move_existing)
                     {
-                        if move_near(w, p, ctx).is_err() {
+                        if move_near(w, p, ctx,c).is_err() {
                             return Ok(Outcome::new(
                                 Status::Partial,
                                 "Browser tab opened, window placement failed",
@@ -589,8 +589,8 @@ impl Windows {
                 for w in self.undo.drain(..) {
                     if c.check().is_err()
                         || named(&w.display).is_err()
-                        || win::place(&w.id, w.rect).is_err()
-                        || win::restore_state(&w).is_err()
+                        || win::place(&w.id, w.rect,c).is_err()
+                        || win::restore_state(&w,c).is_err()
                     {
                         failed.push(w)
                     } else {

@@ -149,6 +149,7 @@ pub struct Client {
     revision: Arc<AtomicU64>,
     pub events: EventBus,
     pub cancel: Arc<AtomicBool>,
+    pub shutdown: Arc<AtomicBool>,
     pub path: PathBuf,
     pub initial: Settings,
     pub visible: Arc<AtomicBool>,
@@ -156,7 +157,9 @@ pub struct Client {
     pub system_dark: bool,
 }
 impl Client {
+    pub fn stop(&self) { self.shutdown.store(true,Ordering::Release); self.cancel.store(true,Ordering::Release); }
     pub fn submit(&self, job: Job) -> bool {
+        if self.shutdown.load(Ordering::Acquire){return false;}
         let bit = inventory_bit(&job);
         if bit != 0 {
             if self.inventory_pending.fetch_or(bit, Ordering::AcqRel) & bit != 0 {
@@ -306,6 +309,7 @@ fn start_hotkeys(
                     return;
                 }
             };
+            let _clipboard_owner=match win::ClipboardOwner::create(){Ok(owner)=>Some(owner),Err(e)=>{let _=events.send(Event::Status(format!("Clipboard owner unavailable: {e}")));None}};
             win::seed_foreground();
             let _ = ready_tx.send(Ok(unsafe { win::GetCurrentThreadId() }));
             let mut active = HashMap::<Hotkey, Registration>::new();
@@ -465,8 +469,10 @@ fn worker(
     path: PathBuf,
     paused_state: Arc<AtomicBool>,
     revision: Arc<AtomicU64>,
+    shutdown:Arc<AtomicBool>,
 ) {
     while let Ok(job) = rx.recv() {
+        if shutdown.load(Ordering::Acquire){break;}
         let settings_job = matches!(&job, Job::Apply(_) | Job::Import(_));
         let paused = paused_state.load(Ordering::Acquire);
         let _change = if settings_job || matches!(&job, Job::Pause(_)) {
@@ -548,8 +554,10 @@ fn inventory_worker(
     rx: Receiver<Job>,
     events: EventBus,
     pending: Arc<std::sync::atomic::AtomicU8>,
+    shutdown:Arc<AtomicBool>,
 ) {
     while let Ok(job) = rx.recv() {
+        if shutdown.load(Ordering::Acquire){break;}
         let bit = inventory_bit(&job);
         let result: Result<()> = (|| {
             match job {
@@ -570,9 +578,8 @@ fn inventory_worker(
                     let _ = events.send(Event::Status("Displays identified".into()));
                 }
                 Job::Tabs => {
-                    let scan_cancel = AtomicBool::new(false);
                     let c = Control {
-                        cancelled: &scan_cancel,
+                        cancelled: &shutdown,
                         deadline: Instant::now() + Duration::from_secs(15),
                     };
                     let tabs = bridge::tabs(&c)?;
@@ -589,6 +596,12 @@ fn inventory_worker(
         }
     }
 }
+fn begin_action(cancel:&AtomicBool,shutdown:&AtomicBool)->bool {
+    if shutdown.load(Ordering::Acquire){return false;}
+    cancel.store(false,Ordering::Release);
+    if shutdown.load(Ordering::Acquire){cancel.store(true,Ordering::Release);return false;}
+    true
+}
 fn action_worker(
     rx: Receiver<QueuedAction>,
     events: EventBus,
@@ -596,9 +609,11 @@ fn action_worker(
     cancel: Arc<AtomicBool>,
     paused_state: Arc<AtomicBool>,
     revision: Arc<AtomicU64>,
+    shutdown:Arc<AtomicBool>,
 ) {
     let mut platform = Windows::default();
     while let Ok(queued) = rx.recv() {
+        if shutdown.load(Ordering::Acquire){break;}
         let queued_revision = queued.revision;
         let job = queued.job;
         let job = match job {
@@ -641,7 +656,7 @@ fn action_worker(
                         );
                         return Ok(());
                     }
-                    cancel.store(false, Ordering::Release);
+                    if !begin_action(&cancel,&shutdown){continue_run_rejected(response,&events,&id,"Application is shutting down");return Ok(());}
                     let s = settings
                         .read()
                         .map_err(|_| anyhow!("Settings lock unavailable"))?
@@ -718,7 +733,8 @@ fn local_server(
     settings: Arc<RwLock<Arc<Settings>>>,
     visible: Arc<AtomicBool>,
     events: EventBus,
-) -> Result<PathBuf> {
+    shutdown:Arc<AtomicBool>,
+) -> Result<(PathBuf,u16)> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let endpoint = bridge::Endpoint {
         port: listener.local_addr()?.port(),
@@ -727,10 +743,12 @@ fn local_server(
     };
     let path = endpoint_path()?;
     fs::write(&path, serde_json::to_vec(&endpoint)?)?;
-    std::thread::spawn(move || {
+    let port=endpoint.port;
+    std::thread::Builder::new().name("ipc-listener".into()).spawn(move || {
         let clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         for socket in listener.incoming() {
-            let Ok(mut socket) = socket else { continue };
+            if shutdown.load(Ordering::Acquire){break;}
+            let Ok(mut socket) = socket else { break };
             if clients.fetch_add(1, Ordering::AcqRel) >= 8 {
                 clients.fetch_sub(1, Ordering::AcqRel);
                 continue;
@@ -808,8 +826,8 @@ fn local_server(
                 let _ = bridge::write_socket_frame(&mut socket,&reply,Instant::now()+Duration::from_secs(2),None);
             }).is_err(){slots.fetch_sub(1,Ordering::AcqRel);}
         }
-    });
-    Ok(path)
+    })?;
+    Ok((path,port))
 }
 fn remote(body: Value) -> Result<Value> {
     let path = endpoint_path()?;
@@ -884,6 +902,7 @@ pub fn main() -> Result<()> {
     let (inventory_tx, inventory_rx) = mpsc::sync_channel(3);
     let inventory_pending = Arc::new(std::sync::atomic::AtomicU8::new(0));
     let revision = Arc::new(AtomicU64::new(0));
+    let shutdown=Arc::new(AtomicBool::new(false));
     let event_tx = EventBus::default();
     let event_rx = event_tx.clone();
     let system_dark = win::system_dark();
@@ -911,12 +930,13 @@ pub fn main() -> Result<()> {
         let _ = event_tx.send(Event::Status("Recovered settings from backup".into()));
     }
     let paused_state = Arc::new(AtomicBool::new(paused));
-    let endpoint = local_server(
+    let (endpoint,ipc_port) = local_server(
         action_tx.clone(),
         revision.clone(),
         settings.clone(),
         visible.clone(),
         event_tx.clone(),
+        shutdown.clone(),
     )?;
     let worker_path = path.clone();
     let (control_events, control_settings, control_paused, control_revision) = (
@@ -925,6 +945,7 @@ pub fn main() -> Result<()> {
         paused_state.clone(),
         revision.clone(),
     );
+    let control_shutdown=shutdown.clone();
     std::thread::Builder::new()
         .name("settings-worker".into())
         .spawn(move || {
@@ -936,14 +957,17 @@ pub fn main() -> Result<()> {
                 worker_path,
                 control_paused,
                 control_revision,
+                control_shutdown,
             )
         })?;
     let inventory_events = event_tx.clone();
     let inventory_state = inventory_pending.clone();
+    let inventory_shutdown=shutdown.clone();
     std::thread::Builder::new()
         .name("inventory-worker".into())
-        .spawn(move || inventory_worker(inventory_rx, inventory_events, inventory_state))?;
+        .spawn(move || inventory_worker(inventory_rx, inventory_events, inventory_state,inventory_shutdown))?;
     let (action_cancel, action_revision) = (cancel.clone(), revision.clone());
+    let action_shutdown=shutdown.clone();
     std::thread::Builder::new()
         .name("action-worker".into())
         .spawn(move || {
@@ -954,6 +978,7 @@ pub fn main() -> Result<()> {
                 action_cancel,
                 paused_state,
                 action_revision,
+                action_shutdown,
             )
         })?;
     let client = Client {
@@ -964,6 +989,7 @@ pub fn main() -> Result<()> {
         revision,
         events: event_rx,
         cancel,
+        shutdown:shutdown.clone(),
         path,
         initial,
         visible,
@@ -973,8 +999,10 @@ pub fn main() -> Result<()> {
     let shutdown_events = client.events.clone();
     let shutdown_cancel = client.cancel.clone();
     let result = ui::run(client);
+    shutdown.store(true,Ordering::Release);
     shutdown_cancel.store(true, Ordering::Release);
     shutdown_events.close();
+    let _=std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127,0,0,1],ipc_port)),Duration::from_millis(100));
     let _ = fs::remove_file(endpoint);
     drop(mutex);
     result
@@ -1022,6 +1050,7 @@ mod dispatch_tests {
             revision: Arc::new(AtomicU64::new(0)),
             events,
             cancel: Arc::new(AtomicBool::new(false)),
+            shutdown:Arc::new(AtomicBool::new(false)),
             path: PathBuf::new(),
             initial: Settings::default(),
             visible: Arc::new(AtomicBool::new(false)),
@@ -1083,6 +1112,7 @@ mod mailbox_tests {
             revision: Arc::new(AtomicU64::new(0)),
             events: EventBus::default(),
             cancel: Arc::new(AtomicBool::new(false)),
+            shutdown:Arc::new(AtomicBool::new(false)),
             path: PathBuf::new(),
             initial: Settings::default(),
             visible: Arc::new(AtomicBool::new(false)),
@@ -1098,5 +1128,15 @@ mod mailbox_tests {
         assert!(matches!(rx.try_recv().unwrap(), Job::Scan));
         assert!(matches!(rx.try_recv().unwrap(), Job::Tabs));
         assert!(rx.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]mod shutdown_tests{
+    use super::*;
+    #[test]fn shutdown_cannot_be_cleared_by_next_action(){
+        let cancel=AtomicBool::new(true);let shutdown=AtomicBool::new(false);
+        assert!(begin_action(&cancel,&shutdown));assert!(!cancel.load(Ordering::Acquire));
+        shutdown.store(true,Ordering::Release);cancel.store(true,Ordering::Release);
+        for _ in 0..100 {assert!(!begin_action(&cancel,&shutdown));assert!(cancel.load(Ordering::Acquire));}
     }
 }

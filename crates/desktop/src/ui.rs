@@ -1613,7 +1613,7 @@ impl eframe::App for Desktop {
                 self.submit(Job::Pause(!self.paused));
             } else if e.id == self.exit.id().clone() {
                 self.quit = true;
-                self.client.cancel.store(true, Ordering::Release);
+                self.client.stop();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }

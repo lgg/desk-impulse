@@ -31,3 +31,5 @@ The theme watcher uses registry change notifications rather than periodic repain
 Control/action queue saturation and settings revision invalidation are covered by dispatch regressions. Tray-only startup defers inventory loading until the UI is opened.
 
 Third-pass regressions cover 10,000-event backpressure, duplicate inventory submissions and native registry persistence. Verify idle CPU and private working set on real hardware, including a stalled external app and Chrome disconnect; the hosted suite does not measure those conditions.
+
+Fourth pass: check cancellation during window placement/focus, shutdown with queued hotkeys and a connected IPC client, and clipboard ownership transfer to/from other apps. Automated tests cover the shutdown flag and the private clipboard owner message loop; physical clipboard contention remains manual.

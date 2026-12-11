@@ -2,6 +2,8 @@
 
 Code audit, responsiveness and reliability update.
 
+- Give clipboard owner a real Win32 message loop; preserve shutdown cancellation across queued actions and check cancellation during native window verification.
+
 - Bound and coalesce UI notifications; eliminate idle forwarding thread and tray pointer-motion wakes.
 - Deduplicate inventory requests and isolate them from settings and actions; use native registry writes and lower-cost window identity queries.
 - Fail closed on expired hotkey registration requests.
