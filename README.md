@@ -6,7 +6,7 @@
   <p><a href="ROADMAP.md">Roadmap</a> · <a href="docs/SCOPE.md">MVP scope</a> · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="https://github.com/lgg/desk-impulse/issues/18">Development tracker</a></p>
   <table>
     <tr><th>Windows 10 / 11</th><th>macOS</th><th>Ubuntu</th></tr>
-    <tr><td>x64 Portable · v0.1.7</td><td>Planned</td><td>Planned</td></tr>
+    <tr><td><a href="https://github.com/lgg/desk-impulse/releases/tag/v0.1.7">x64 Portable · v0.1.7</a></td><td>Planned</td><td>Planned</td></tr>
   </table>
 </div>
 
@@ -34,7 +34,7 @@ See the [user guide](docs/USER-GUIDE.md), [complete scope](docs/SCOPE.md), [road
 
 ## Download
 
-[GitHub Releases](https://github.com/lgg/desk-impulse/releases) is the authoritative source for the Windows x64 portable ZIP and SHA256. Choose the latest published version; review its QA evidence and release notes. Extract the entire archive and run DeskImpulse.exe. No installer or Flow Launcher dependency.
+[GitHub Releases](https://github.com/lgg/desk-impulse/releases) is the authoritative source for the Windows x64 portable ZIP and SHA256. The latest verified published release is v0.1.7 (121 automated tests); master targets the unpublished v0.1.8 candidate. Review the QA evidence and release notes. Extract the entire archive and run DeskImpulse.exe. No installer or Flow Launcher dependency.
 
 ## Development
 

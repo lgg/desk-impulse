@@ -1,6 +1,14 @@
+# DeskImpulse v0.1.8
+
+Unpublished targeted audit candidate.
+
+- Keep confirmed partial Chrome layout geometry for safe Undo, including partial restoration and post-update display verification failure.
+- Reject incomplete native monitor enumeration and unverified DPI instead of treating fallback geometry as authoritative.
+- Reconcile documentation with the published v0.1.7 release.
+
 # DeskImpulse v0.1.7
 
-Unpublished workflow reliability candidate.
+Published 2026-12-11. Windows CI run 48862286292 passed 96 Rust and 25 JavaScript tests; publication run 48864598467 reused the verified artifact.
 
 - Arrange native and Chrome workflow outputs together through typed window references, with no browser-to-HWND inference.
 - Verify browser session, tab, window, display mapping and bounds before/after layout; restore verified browser geometry through Undo.

@@ -469,6 +469,9 @@ pub fn identity(hwnd: Hwnd) -> Option<WindowId> {
 pub fn valid(id: &WindowId) -> bool {
     identity(id.handle as Hwnd).as_ref() == Some(id)
 }
+fn checked_monitor_dpi(result: i32, x: u32, y: u32) -> Option<u32> {
+    (result == 0 && x > 0 && x == y).then_some(x)
+}
 fn monitor_info(m: Handle) -> Option<Display> {
     unsafe {
         let mut info: MonitorInfo = std::mem::zeroed();
@@ -497,9 +500,10 @@ fn monitor_info(m: Handle) -> Option<Display> {
         } else {
             String::new()
         };
-        let mut x = 96;
-        let mut y = 96;
-        let _ = GetDpiForMonitor(m, 0, &mut x, &mut y);
+        let mut x = 0;
+        let mut y = 0;
+        let result = GetDpiForMonitor(m, 0, &mut x, &mut y);
+        let dpi = checked_monitor_dpi(result, x, y)?;
         Some(Display {
             id: if id.is_empty() {
                 format!("session:{label}")
@@ -509,28 +513,46 @@ fn monitor_info(m: Handle) -> Option<Display> {
             label,
             area: info.monitor.into(),
             work: info.work.into(),
-            dpi: x,
+            dpi,
             primary: info.flags & 1 != 0,
         })
     }
 }
-pub fn displays() -> Vec<Display> {
+fn complete_displays(completed: bool, list: Vec<Display>) -> Result<Vec<Display>> {
+    ensure!(completed, "Display enumeration incomplete");
+    ensure!(
+        !list.is_empty()
+            && list.iter().filter(|d| d.primary).count() == 1
+            && list.iter().all(|d| {
+                d.area.valid()
+                    && d.work.valid()
+                    && d.dpi > 0
+                    && !d.id.is_empty()
+                    && list.iter().filter(|other| other.id == d.id).count() == 1
+            }),
+        "Display inventory invalid or ambiguous"
+    );
+    Ok(list)
+}
+pub fn displays() -> Result<Vec<Display>> {
     extern "system" fn cb(m: Handle, _: Handle, _: *mut R, data: isize) -> Bool {
-        if let Some(d) = monitor_info(m) {
-            unsafe { (&mut *(data as *mut Vec<Display>)).push(d) }
-        }
+        let Some(d) = monitor_info(m) else {
+            return 0;
+        };
+        // SAFETY: EnumDisplayMonitors invokes the callback synchronously with the live list.
+        unsafe { (&mut *(data as *mut Vec<Display>)).push(d) }
         1
     }
     let mut list = Vec::new();
-    unsafe {
+    let completed = unsafe {
         EnumDisplayMonitors(
             0,
             std::ptr::null(),
             cb,
             (&mut list as *mut Vec<Display>) as isize,
-        );
-    }
-    list
+        )
+    };
+    complete_displays(completed != 0, list)
 }
 fn display_of(hwnd: Hwnd) -> Option<Display> {
     if hwnd == 0 {
@@ -883,6 +905,17 @@ pub fn place(id: &WindowId, r: Rect, c: &desk_impulse_core::engine::Control<'_>)
         "Window is missing or invalid geometry"
     );
     let h = id.handle as Hwnd;
+    let dpi = monitor_info(unsafe {
+        MonitorFromPoint(
+            Point {
+                x: r.x + r.w / 2,
+                y: r.y + r.h / 2,
+            },
+            2,
+        )
+    })
+    .ok_or_else(|| anyhow!("Target display DPI unavailable"))?
+    .dpi;
     unsafe {
         if IsIconic(h) != 0 || IsZoomed(h) != 0 {
             show_checked(id, 9, c)?;
@@ -918,15 +951,6 @@ pub fn place(id: &WindowId, r: Rect, c: &desk_impulse_core::engine::Control<'_>)
             bail!("Non-resizable window cannot fit target")
         }
         if resize {
-            let dpi = monitor_info(MonitorFromPoint(
-                Point {
-                    x: r.x + r.w / 2,
-                    y: r.y + r.h / 2,
-                },
-                2,
-            ))
-            .map(|d| d.dpi)
-            .unwrap_or(96);
             let mut m = MinMaxInfo::default();
             m.min_track.x = GetSystemMetricsForDpi(34, dpi);
             m.min_track.y = GetSystemMetricsForDpi(35, dpi);
@@ -1342,8 +1366,7 @@ pub fn system_dark() -> bool {
     rc == 0 && value == 0
 }
 pub fn identify_displays() -> Result<()> {
-    let displays = displays();
-    ensure!(!displays.is_empty(), "No displays available");
+    let displays = displays()?;
     let mut overlays = Vec::new();
     let font = unsafe {
         CreateFontW(
@@ -2192,5 +2215,45 @@ mod snapshot_cursor_tests {
         let pid = std::process::id();
         assert_eq!(live_process_birth(pid).unwrap(), process_started(pid));
         assert!(live_process_birth(0).is_err());
+    }
+}
+
+#[cfg(test)]
+mod display_inventory_tests {
+    use super::*;
+    #[test]
+    fn dpi_must_be_confirmed_and_consistent() {
+        assert_eq!(checked_monitor_dpi(0, 144, 144), Some(144));
+        assert_eq!(checked_monitor_dpi(-1, 96, 96), None);
+        assert_eq!(checked_monitor_dpi(0, 0, 0), None);
+        assert_eq!(checked_monitor_dpi(0, 96, 144), None);
+    }
+    #[test]
+    fn failed_enumeration_cannot_return_partial_inventory() {
+        let area = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let primary = Display {
+            id: "primary".into(),
+            area,
+            work: area,
+            dpi: 96,
+            primary: true,
+            ..Default::default()
+        };
+        assert!(complete_displays(true, vec![primary.clone()]).is_ok());
+        assert!(complete_displays(false, vec![primary.clone()]).is_err());
+        assert!(complete_displays(true, vec![primary.clone(), primary.clone()]).is_err());
+        let invalid = Display {
+            id: "secondary".into(),
+            primary: false,
+            dpi: 0,
+            ..primary.clone()
+        };
+        assert!(complete_displays(true, vec![primary, invalid]).is_err());
+        assert!(complete_displays(true, vec![]).is_err());
     }
 }
