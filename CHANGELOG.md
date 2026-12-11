@@ -1,3 +1,12 @@
+# DeskImpulse v0.1.7
+
+Unpublished workflow reliability candidate.
+
+- Arrange native and Chrome workflow outputs together through typed window references, with no browser-to-HWND inference.
+- Verify browser session, tab, window, display mapping and bounds before/after layout; restore verified browser geometry through Undo.
+- Default Windows Terminal launch requests a new window explicitly with its documented CLI; custom arguments are unchanged. Delegated HWND correlation remains unresolved.
+- Add mixed-output, stale identity, geometry and undo regression tests.
+
 # DeskImpulse v0.1.6
 
 Unpublished audit candidate.

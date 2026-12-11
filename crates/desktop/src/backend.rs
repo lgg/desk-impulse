@@ -10,6 +10,21 @@ use std::{collections::BTreeMap, path::Path, process::Command, time::Duration};
 #[derive(Default)]
 pub struct Windows {
     undo: Vec<Window>,
+    browser_undo: Vec<BrowserUndo>,
+}
+struct BrowserUndo {
+    tab: TabId,
+    original: bridge::BrowserLayoutSnapshot,
+    applied: bridge::BrowserLayoutSnapshot,
+}
+enum PreparedLayout {
+    Native(Window),
+    Browser(Box<PreparedBrowserLayout>),
+}
+struct PreparedBrowserLayout {
+    tab: TabId,
+    endpoint: bridge::Endpoint,
+    original: bridge::BrowserLayoutSnapshot,
 }
 fn interrupted(c: &Control<'_>) -> Result<()> {
     c.check().map_err(|s| anyhow!("{s:?}"))
@@ -93,6 +108,18 @@ fn basename(s: &str) -> String {
         .unwrap_or_default()
         .to_string_lossy()
         .to_lowercase()
+}
+fn terminal_launch_args(executable: &str, args: &[String]) -> Vec<String> {
+    if args.is_empty()
+        && matches!(
+            basename(executable).as_str(),
+            "wt" | "wt.exe" | "windowsterminal.exe"
+        )
+    {
+        vec!["--window".into(), "new".into()]
+    } else {
+        args.to_vec()
+    }
 }
 fn matches(w: &Window, exe: &str, elevated: bool) -> bool {
     let candidate = basename(&w.executable);
@@ -238,6 +265,43 @@ fn correlate(
     }
     bail!("No unambiguous new window from launched process")
 }
+fn same_display_topology(expected: &[Display], actual: &[Display]) -> bool {
+    expected.len() == actual.len()
+        && expected
+            .iter()
+            .all(|d| actual.iter().filter(|other| *other == d).count() == 1)
+        && actual
+            .iter()
+            .all(|d| expected.iter().filter(|other| *other == d).count() == 1)
+}
+fn workflow_layout_targets(
+    selection: &WindowSelection,
+    outputs: &BTreeMap<String, Output>,
+) -> Result<Vec<LayoutWindow>> {
+    let mut result = Vec::new();
+    for id in &selection.outputs {
+        let targets = match outputs.get(id) {
+            Some(Output::Window(w)) => vec![LayoutWindow::Native(w.clone())],
+            Some(Output::Browser { tab, .. }) => vec![LayoutWindow::Browser(tab.clone())],
+            Some(Output::Windows(ws)) => ws.iter().cloned().map(LayoutWindow::Native).collect(),
+            Some(Output::Layout(ws)) => ws.clone(),
+            _ => bail!("Required workflow window output missing"),
+        };
+        for target in targets {
+            let duplicate = result.iter().any(|existing| match (existing, &target) {
+                (LayoutWindow::Native(a), LayoutWindow::Native(b)) => a == b,
+                (LayoutWindow::Browser(a), LayoutWindow::Browser(b)) => {
+                    a.profile == b.profile && a.session == b.session && a.window == b.window
+                }
+                _ => false,
+            });
+            if !duplicate {
+                result.push(target);
+            }
+        }
+    }
+    Ok(result)
+}
 impl Windows {
     fn apply(&mut self, moves: Vec<(Window, Rect)>, preserve: bool, c: &Control<'_>) -> Outcome {
         if moves.is_empty() {
@@ -250,6 +314,7 @@ impl Windows {
             if let Err(status) = c.check() {
                 if !undo.is_empty() {
                     self.undo = undo;
+                    self.browser_undo.clear();
                 }
                 return Outcome::new(
                     status,
@@ -275,12 +340,163 @@ impl Windows {
         }
         if !undo.is_empty() {
             self.undo = undo;
+            self.browser_undo.clear();
         }
         Outcome::new(
             layout_status(placed, fail),
             format!("{ok} moved, {fail} failed"),
         )
         .with_output(Output::Windows(verified))
+    }
+    fn arrange_outputs(
+        &mut self,
+        selection: &WindowSelection,
+        layout: &Layout,
+        spacing: (i32, i32),
+        display: &Display,
+        outputs: &BTreeMap<String, Output>,
+        c: &Control<'_>,
+    ) -> Result<Outcome> {
+        let ids = workflow_layout_targets(selection, outputs)?;
+        let mixed = ids.iter().any(|id| matches!(id, LayoutWindow::Browser(_)));
+        let live = win::windows();
+        let displays = win::displays();
+        let needle = selection.executable_filter.to_lowercase();
+        let mut prepared = Vec::new();
+        for id in ids {
+            interrupted(c)?;
+            match id {
+                LayoutWindow::Native(id) => {
+                    let w = live
+                        .iter()
+                        .find(|w| w.id == id)
+                        .ok_or_else(|| anyhow!("Workflow output window is no longer live"))?;
+                    if mixed {
+                        ensure!(
+                            !w.executable.is_empty() && basename(&w.executable) != "chrome.exe",
+                            "Native Chrome output cannot be mixed with browser window IDs"
+                        );
+                    }
+                    if (selection.include_minimized || !w.minimized)
+                        && (needle.is_empty() || w.executable.to_lowercase().contains(&needle))
+                    {
+                        prepared.push(PreparedLayout::Native(w.clone()));
+                    }
+                }
+                LayoutWindow::Browser(tab) => {
+                    if !needle.is_empty() && !"chrome.exe".contains(&needle) {
+                        continue;
+                    }
+                    let endpoint = bridge::layout_endpoint(&tab, c)?;
+                    let original = bridge::layout_snapshot(&endpoint, &tab, &displays, c)?;
+                    prepared.push(PreparedLayout::Browser(Box::new(PreparedBrowserLayout {
+                        tab,
+                        endpoint,
+                        original,
+                    })));
+                }
+            }
+        }
+        prepared.truncate(selection.count);
+        ensure!(
+            displays.iter().any(|d| d == display)
+                && same_display_topology(&displays, &win::displays()),
+            "Layout displays changed during preparation"
+        );
+        let count = prepared.len();
+        let cells = geometry::cells(display.work, layout, count, spacing.0, spacing.1)?;
+        if prepared
+            .iter()
+            .all(|window| matches!(window, PreparedLayout::Native(_)))
+        {
+            let moves = prepared
+                .into_iter()
+                .zip(cells)
+                .filter_map(|(window, cell)| match window {
+                    PreparedLayout::Native(w) => Some((w, cell)),
+                    PreparedLayout::Browser(_) => None,
+                })
+                .collect();
+            let mut outcome = self.apply(moves, false, c);
+            if count < selection.count && outcome.status == Status::Success {
+                outcome.status = Status::Partial;
+            }
+            return Ok(outcome);
+        }
+        let mut native_undo = Vec::new();
+        let mut browser_undo = Vec::new();
+        let mut verified = Vec::new();
+        let mut failed = 0;
+        let mut attempted = false;
+        for (window, cell) in prepared.into_iter().zip(cells) {
+            if c.check().is_err() {
+                break;
+            }
+            if !same_display_topology(&displays, &win::displays()) {
+                failed += 1;
+                break;
+            }
+            attempted = true;
+            match window {
+                PreparedLayout::Native(w) => {
+                    if win::place(&w.id, cell, c).is_ok() {
+                        verified.push(LayoutWindow::Native(w.id.clone()));
+                    } else {
+                        failed += 1;
+                    }
+                    if win::valid(&w.id) {
+                        native_undo.push(w);
+                    }
+                }
+                PreparedLayout::Browser(browser) => {
+                    let PreparedBrowserLayout {
+                        tab,
+                        endpoint,
+                        original,
+                    } = *browser;
+                    let result = bridge::layout_set(
+                        &endpoint,
+                        &tab,
+                        bridge::BrowserLayoutMutation {
+                            displays: &displays,
+                            target: &display.id,
+                            expected: original.bounds,
+                            cell: Some(cell),
+                            restore: None,
+                        },
+                        c,
+                    );
+                    match result {
+                        Ok(applied) => {
+                            verified.push(LayoutWindow::Browser(tab.clone()));
+                            browser_undo.push(BrowserUndo {
+                                tab,
+                                original,
+                                applied,
+                            });
+                        }
+                        Err(_) => failed += 1,
+                    }
+                }
+            }
+        }
+        if attempted {
+            self.undo = native_undo;
+            self.browser_undo = browser_undo;
+        }
+        let status = c.check().err().unwrap_or_else(|| {
+            if verified.is_empty() {
+                Status::Failed
+            } else if failed > 0 || count < selection.count {
+                Status::Partial
+            } else {
+                Status::Success
+            }
+        });
+        Ok(
+            Outcome::new(status, "Workflow layout completed with verified outputs")
+                .with_output(Output::Layout(verified)),
+        )
     }
     fn perform(
         &mut self,
@@ -348,7 +564,8 @@ impl Windows {
                     );
                 }
                 interrupted(c)?;
-                let Some(p) = launch(executable, args, cwd, *elevated)? else {
+                let launch_args = terminal_launch_args(executable, args);
+                let Some(p) = launch(executable, &launch_args, cwd, *elevated)? else {
                     return Ok(Outcome::new(
                         Status::Partial,
                         "Application launched without observable process",
@@ -545,40 +762,10 @@ impl Windows {
                 padding,
             } => {
                 let d = target(display, ctx, None)?;
-                let all = if selection.rule == Selection::WorkflowOutputs {
-                    let mut ids = Vec::new();
-                    for id in &selection.outputs {
-                        match o.get(id) {
-                            Some(Output::Window(w))
-                            | Some(Output::Browser {
-                                window: Some(w), ..
-                            }) => {
-                                if !ids.contains(w) {
-                                    ids.push(w.clone())
-                                }
-                            }
-                            Some(Output::Windows(ws)) => {
-                                for w in ws {
-                                    if !ids.contains(w) {
-                                        ids.push(w.clone())
-                                    }
-                                }
-                            }
-                            _ => bail!("Required workflow window output missing"),
-                        }
-                    }
-                    let live = win::windows();
-                    let mut result = Vec::new();
-                    for id in ids {
-                        result.push(
-                            live.iter()
-                                .find(|w| w.id == id)
-                                .ok_or_else(|| anyhow!("Workflow output window is no longer live"))?
-                                .clone(),
-                        );
-                    }
-                    result
-                } else if selection.rule == Selection::Recent {
+                if selection.rule == Selection::WorkflowOutputs {
+                    return self.arrange_outputs(selection, layout, (*gap, *padding), &d, o, c);
+                }
+                let all = if selection.rule == Selection::Recent {
                     win::recent()
                 } else {
                     win::windows()
@@ -667,7 +854,10 @@ impl Windows {
                 Ok(self.apply(moves, true, c))
             }
             Action::Undo => {
-                ensure!(!self.undo.is_empty(), "No layout operation to undo");
+                ensure!(
+                    !self.undo.is_empty() || !self.browser_undo.is_empty(),
+                    "No layout operation to undo"
+                );
                 let (mut ok, mut placed, mut failed) = (0, 0, Vec::new());
                 for w in self.undo.drain(..) {
                     if c.check().is_err()
@@ -685,9 +875,46 @@ impl Windows {
                     }
                 }
                 self.undo = failed;
+                let displays = win::displays();
+                let mut browser_failed = Vec::new();
+                for entry in self.browser_undo.drain(..) {
+                    let result = (|| -> Result<()> {
+                        interrupted(c)?;
+                        let endpoint = bridge::layout_endpoint(&entry.tab, c)?;
+                        let current =
+                            bridge::layout_snapshot(&endpoint, &entry.tab, &displays, c)?;
+                        ensure!(
+                            current.bounds == entry.applied.bounds
+                                && current.display == entry.applied.display
+                                && current.work == entry.applied.work,
+                            "Browser layout changed after application"
+                        );
+                        bridge::layout_set(
+                            &endpoint,
+                            &entry.tab,
+                            bridge::BrowserLayoutMutation {
+                                displays: &displays,
+                                target: &entry.original.display,
+                                expected: current.bounds,
+                                cell: None,
+                                restore: Some(&entry.original),
+                            },
+                            c,
+                        )?;
+                        Ok(())
+                    })();
+                    if result.is_ok() {
+                        placed += 1;
+                        ok += 1;
+                    } else {
+                        browser_failed.push(entry);
+                    }
+                }
+                self.browser_undo = browser_failed;
+                let remaining = self.undo.len() + self.browser_undo.len();
                 Ok(Outcome::new(
-                    layout_status(placed, self.undo.len()),
-                    format!("{ok} restored; {} remaining", self.undo.len()),
+                    layout_status(placed, remaining),
+                    format!("{ok} restored; {remaining} remaining"),
                 ))
             }
             Action::Workflow { .. } => bail!("Workflow must run through action engine"),
@@ -823,5 +1050,94 @@ mod cursor_placement_tests {
         };
         let ctx = InvocationContext::default();
         assert_eq!(placement_cursor(&ctx, area), [500, 400]);
+    }
+}
+
+#[cfg(test)]
+mod mixed_workflow_tests {
+    use super::*;
+    #[test]
+    fn terminal_default_recipe_requests_new_window_but_custom_args_are_preserved() {
+        assert_eq!(terminal_launch_args("wt.exe", &[]), ["--window", "new"]);
+        let custom = vec!["-w".into(), "last".into()];
+        assert_eq!(terminal_launch_args("wt.exe", &custom), custom);
+        assert!(terminal_launch_args("notepad.exe", &[]).is_empty());
+    }
+    #[test]
+    fn layout_topology_rejects_changed_geometry_and_duplicate_displays() {
+        let a = Display {
+            id: "a".into(),
+            dpi: 96,
+            ..Default::default()
+        };
+        let b = Display {
+            id: "b".into(),
+            dpi: 144,
+            ..Default::default()
+        };
+        assert!(same_display_topology(
+            &[a.clone(), b.clone()],
+            &[b.clone(), a.clone()]
+        ));
+        assert!(!same_display_topology(
+            &[a.clone(), b.clone()],
+            &[a.clone(), a.clone()]
+        ));
+        let changed = Display {
+            dpi: 120,
+            ..b.clone()
+        };
+        assert!(!same_display_topology(&[a.clone(), b], &[a, changed]));
+    }
+    #[test]
+    fn mixed_workflow_outputs_keep_order_and_deduplicate_browser_window_identity() {
+        let tab = TabId {
+            profile: "profile".into(),
+            session: "session".into(),
+            window: 4,
+            tab: 1,
+            url: "https://example.com/".into(),
+            window_bounds: None,
+            focused: false,
+            created_window: true,
+        };
+        let other_tab = TabId {
+            tab: 2,
+            ..tab.clone()
+        };
+        let native = WindowId {
+            handle: 10,
+            ..Default::default()
+        };
+        let outputs = BTreeMap::from([
+            ("native".into(), Output::Window(native.clone())),
+            (
+                "browser".into(),
+                Output::Browser {
+                    tab: tab.clone(),
+                    window: None,
+                },
+            ),
+            (
+                "duplicate".into(),
+                Output::Browser {
+                    tab: other_tab,
+                    window: None,
+                },
+            ),
+        ]);
+        let mut selection = WindowSelection {
+            rule: Selection::WorkflowOutputs,
+            count: 2,
+            executable_filter: String::new(),
+            include_minimized: false,
+            outputs: vec!["native".into(), "browser".into(), "duplicate".into()],
+        };
+        assert_eq!(
+            workflow_layout_targets(&selection, &outputs).unwrap(),
+            vec![LayoutWindow::Native(native), LayoutWindow::Browser(tab)]
+        );
+        selection.outputs.push("missing".into());
+        assert!(workflow_layout_targets(&selection, &outputs).is_err());
     }
 }

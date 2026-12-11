@@ -133,12 +133,71 @@ async function place(m) {
   checkDeadline(m);
   return result;
 }
+function sameRect(a,b) {
+  return a && b && ["x","y","w","h"].every(k=>Number.isSafeInteger(a[k])&&a[k]===b[k]);
+}
+function inside(r,a) {
+  return r && ["x","y","w","h"].every(k=>Number.isSafeInteger(r[k])) &&
+    r.w>0 && r.h>0 && r.x>=a.x && r.y>=a.y && r.x+r.w<=a.x+a.w && r.y+r.h<=a.y+a.h;
+}
+function mappedDisplay(displays,browserDisplays,id) {
+  const native=unique(displays.filter(d=>d.id===id),"Layout display missing or ambiguous");
+  const browser=unique(browserDisplays.filter(d=>matchesDisplay(native,d)),"Layout display mapping not unique");
+  unique(displays.filter(d=>matchesDisplay(d,browser)),"Layout display mapping not unique");
+  return {native,work:rect(browser.workArea)};
+}
+async function normalLayoutWindow(m) {
+  await exactTab(m);
+  const w=await chrome.windows.get(m.window);
+  const t=await exactTab(m);
+  checkDeadline(m);
+  if (w.id!==m.window || w.state!=="normal" || (w.type&&w.type!=="normal")) throw Error("Layout requires exact normal browser window");
+  return {tab:asTab(t),bounds:activeBounds(w)};
+}
+async function layoutOperation(m) {
+  const p=m.layout;
+  if (!p || !Array.isArray(p.displays)) throw Error("Missing layout displays");
+  const browserDisplays=await chrome.system.display.getInfo();
+  const observed=await normalLayoutWindow(m);
+  const current=observed.bounds;
+  if (m.op==="layout_snapshot") {
+    const browser=unique(browserDisplays.filter(d=>inside(current,rect(d.workArea))),"Browser window not contained in a unique work area");
+    const native=unique(p.displays.filter(d=>matchesDisplay(d,browser)),"Layout display mapping not unique");
+    const mapped=mappedDisplay(p.displays,browserDisplays,native.id);
+    return {tab:observed.tab,bounds:current,display:mapped.native.id,work:mapped.work};
+  }
+  if (!sameRect(current,p.expected)) throw Error("Browser window geometry changed before layout");
+  const {native,work}=mappedDisplay(p.displays,browserDisplays,p.target);
+  let desired;
+  if (p.restore!==null) {
+    if (!sameRect(work,p.restore.work)) throw Error("Original browser work area changed");
+    desired=p.restore.bounds;
+  } else {
+    if (!inside(p.cell,native.work)) throw Error("Layout cell outside target work area");
+    const scale=native.dpi/96;
+    const x=work.x+Math.round((p.cell.x-native.work.x)/scale);
+    const y=work.y+Math.round((p.cell.y-native.work.y)/scale);
+    desired={x,y,w:work.x+Math.round((p.cell.x+p.cell.w-native.work.x)/scale)-x,
+      h:work.y+Math.round((p.cell.y+p.cell.h-native.work.y)/scale)-y};
+  }
+  if (!inside(desired,work)) throw Error("Mapped layout cell outside target work area");
+  const refreshed=mappedDisplay(p.displays,await chrome.system.display.getInfo(),p.target);
+  if (!sameRect(refreshed.work,work)) throw Error("Layout display changed before mutation");
+  if (!sameRect((await normalLayoutWindow(m)).bounds,current)) throw Error("Browser window geometry changed before layout");
+  checkDeadline(m);
+  await chrome.windows.update(m.window,{left:desired.x,top:desired.y,width:desired.w,height:desired.h});
+  const confirmed=mappedDisplay(p.displays,await chrome.system.display.getInfo(),p.target);
+  const actual=await normalLayoutWindow(m);
+  if (!sameRect(confirmed.work,work)||!sameRect(actual.bounds,desired)) throw Error("Browser rejected layout cell");
+  return {tab:actual.tab,bounds:actual.bounds,display:native.id,work};
+}
 async function execute(m) {
   checkDeadline(m);
   if (m.op === "ping") return true;
   if (m.op === "list") return (await chrome.tabs.query({})).filter(t=>t.id!=null&&typeof (t.pendingUrl||t.url)==="string").map(asTab);
   if (!allowed(m.url)) throw Error("Only HTTP(S) URLs without credentials are allowed");
   if (m.op === "place") return place(m);
+  if (m.op==="layout_snapshot" || m.op==="layout_set") return layoutOperation(m);
   if (m.op === "focus") {
     const t=await exactTab(m);
     checkDeadline(m);

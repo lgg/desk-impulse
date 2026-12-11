@@ -12,3 +12,5 @@ Limitations to verify: physical window placement after new Chrome window creatio
 If connection attempts stop after five retries, click the DeskImpulse extension icon to reconnect. The companion does not retry indefinitely when the native host is unavailable.
 
 If an invalid or unreadable bridge descriptor prevents discovery, close Chrome profiles and DeskImpulse, then restart them. If a damaged descriptor persists, inspect the JSON descriptors under %LOCALAPPDATA%/DeskImpulse/bridge and remove only the confirmed abandoned or damaged descriptor with the corresponding native host stopped. Do not remove settings or the native-host manifest. Discovery intentionally refuses to select another profile while metadata cannot be verified.
+
+The v0.1.7 companion supports exact-window workflow layout and verified Undo for normal Chrome windows fully contained in a uniquely mapped work area. Reload the companion after upgrading. No browser-to-native HWND inference is used; stale sessions, changed tabs, ambiguous displays and changed geometry fail safely.

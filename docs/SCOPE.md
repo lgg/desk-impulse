@@ -1,6 +1,6 @@
 # DeskImpulse — v0.1.0 scope
 
-Status: Windows portable v0.1.5 is publicly released; v0.1.6 is an unpublished audit candidate. Physical acceptance and the delegated Terminal / Chrome native workflow identity limitations remain open. Standalone local-first Windows 10/11 x64 Portable Rust app; no dependency on Flow Launcher. English UI only for v0.1.0, with all user-facing strings externalized into locale resources. macOS/Ubuntu are planned, not supported in this release.
+Status: Windows portable v0.1.5 is publicly released; v0.1.7 is an unpublished audit candidate. Physical acceptance and delegated Terminal HWND correlation remain open; browser workflow layout uses exact browser window IDs rather than HWND inference. Standalone local-first Windows 10/11 x64 Portable Rust app; no dependency on Flow Launcher. English UI only for v0.1.0, with all user-facing strings externalized into locale resources. macOS/Ubuntu are planned, not supported in this release.
 
 ## Product experience
 

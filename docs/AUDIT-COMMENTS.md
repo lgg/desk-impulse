@@ -75,3 +75,9 @@ The CLI invocation used wall-clock expiry and captured settings revision after n
 ## v0.1.6 release audit
 
 Endpoint enumeration formerly discarded all descriptor errors. It now distinguishes a provably exited or replaced process from invalid metadata and unverified process access. Invalid discovery fails closed. Native and browser placement no longer use a failed cursor lookup as a real point at the origin. Master validation can reuse a successful identical-tree artifact after checking its ZIP checksum; PR tests remain strict. Added regression tests; not run on Windows in this pass. The previously documented delegated Terminal and browser HWND constraints remain open until a verifiable native identity contract and real acceptance are available.
+
+## v0.1.7 native workflow pass
+
+Chrome layout no longer depends on a fabricated HWND: exact session/profile/tab/window identity and a verified Chrome display mapping drive normal-window layout directly. Undo uses the original snapshot only for a verified change and checks applied geometry before restoration. Windows Terminal default launch explicitly requests a new window; the documented CLI has no returned HWND, so delegated correlation remains open. See https://learn.microsoft.com/en-us/windows/terminal/command-line-arguments and https://developer.chrome.com/docs/extensions/reference/api/windows. Added production-path regression cases. CI deferred by request.
+
+Further static review preserved the original native-only layout path, added mixed-layout topology rechecks before each mutation and verifies Chrome topology before and after each window update. The 25 browser test cases passed using a mock V8 harness (not Node CLI or real Chrome); Rust and native acceptance remain unexecuted. Unverified browser moves are not included in Undo, and a newer attempted mixed layout cannot leave unrelated older Undo entries active.

@@ -185,3 +185,67 @@ test("missing cursor uses explicit target work-area center",()=>{
   const {placementBounds}=require("./background.js");
   assert.deepEqual(placementBounds({displays:[native],target:"monitor",cursor:null,size:[800,600],center:true},[display],{x:0,y:0,w:800,h:600}),{left:560,top:220,width:800,height:600});
 });
+
+test("workflow layout uses exact unfocused browser window and restores original bounds",async()=>{
+  const {calls}=setup();
+  chrome.system={display:{getInfo:async()=>[display]}};
+  const req={session:null,tab:1,window:3,url:"https://example.com/?x=1#one"};
+  const original=await execute({...req,op:"layout_snapshot",layout:{displays:[native]}});
+  const cell={x:960,y:0,w:960,h:1040};
+  const placed=await execute({...req,op:"layout_set",layout:{displays:[native],target:"monitor",expected:original.bounds,cell,restore:null}});
+  assert.deepEqual(placed.bounds,cell);
+  assert.deepEqual(calls.at(-1),["window",3,{left:960,top:0,width:960,height:1040}]);
+  const restored=await execute({...req,op:"layout_set",layout:{displays:[native],target:"monitor",expected:placed.bounds,cell:null,restore:original}});
+  assert.deepEqual(restored.bounds,original.bounds);
+});
+test("workflow layout rejects stale session, changed geometry and ambiguous mapping before mutation",async()=>{
+  const {calls}=setup();
+  chrome.system={display:{getInfo:async()=>[display]}};
+  const req={session:null,tab:1,window:3,url:"https://example.com/?x=1#one"};
+  const original=await execute({...req,op:"layout_snapshot",layout:{displays:[native]}});
+  const layout={displays:[native],target:"monitor",expected:original.bounds,cell:{x:0,y:0,w:800,h:600},restore:null};
+  await assert.rejects(execute({...req,session:"stale",op:"layout_set",layout}),/session changed/);
+  await assert.rejects(execute({...req,op:"layout_set",layout:{...layout,expected:{...original.bounds,x:99}}}),/geometry changed/);
+  chrome.system.display.getInfo=async()=>[display,display];
+  await assert.rejects(execute({...req,op:"layout_set",layout}),/not unique/);
+  assert.equal(calls.length,0);
+});
+test("workflow layout refuses non-normal window and verifies rejected geometry",async()=>{
+  const {calls}=setup();
+  chrome.system={display:{getInfo:async()=>[display]}};
+  const req={session:null,tab:1,window:3,url:"https://example.com/?x=1#one"};
+  const original=await execute({...req,op:"layout_snapshot",layout:{displays:[native]}});
+  const get=chrome.windows.get;
+  chrome.windows.get=async id=>({...await get(id),state:"maximized"});
+  const layout={displays:[native],target:"monitor",expected:original.bounds,cell:{x:0,y:0,w:800,h:600},restore:null};
+  await assert.rejects(execute({...req,op:"layout_set",layout}),/normal browser window/);
+  assert.equal(calls.length,0);
+  chrome.windows.get=get;
+  const update=chrome.windows.update;
+  chrome.windows.update=async(id,p)=>update(id,{...p,width:p.width+10});
+  await assert.rejects(execute({...req,op:"layout_set",layout}),/rejected layout cell/);
+});
+
+test("workflow layout refuses topology changes between preflight and mutation",async()=>{
+  const {calls}=setup();
+  chrome.system={display:{getInfo:async()=>[display]}};
+  const req={session:null,tab:1,window:3,url:"https://example.com/?x=1#one"};
+  const original=await execute({...req,op:"layout_snapshot",layout:{displays:[native]}});
+  let checks=0;
+  chrome.system.display.getInfo=async()=>++checks===1?[display]:[display,display];
+  await assert.rejects(execute({...req,op:"layout_set",layout:{displays:[native],target:"monitor",expected:original.bounds,cell:{x:0,y:0,w:800,h:600},restore:null}}),/not unique/);
+  assert.equal(calls.length,0);
+});
+test("workflow layout maps adjacent mixed-DPI cells without overlap",async()=>{
+  setup();
+  const scaledNative={id:"scaled",primary:false,dpi:144,area:{x:1920,y:0,w:1920,h:1080},work:{x:1920,y:0,w:1920,h:1080}};
+  const scaledBrowser={isPrimary:false,bounds:{left:1920,top:0,width:1280,height:720},workArea:{left:1920,top:0,width:1280,height:720}};
+  const displays=[native,scaledNative];
+  chrome.system={display:{getInfo:async()=>[display,scaledBrowser]}};
+  const req={session:null,tab:1,window:3,url:"https://example.com/?x=1#one"};
+  const original=await execute({...req,op:"layout_snapshot",layout:{displays}});
+  const first=await execute({...req,op:"layout_set",layout:{displays,target:"scaled",expected:original.bounds,cell:{x:1920,y:0,w:961,h:1080},restore:null}});
+  const second=await execute({...req,op:"layout_set",layout:{displays,target:"scaled",expected:first.bounds,cell:{x:2881,y:0,w:959,h:1080},restore:null}});
+  assert.equal(first.bounds.x+first.bounds.w,second.bounds.x);
+  assert.equal(second.bounds.x+second.bounds.w,3200);
+});

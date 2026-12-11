@@ -281,6 +281,11 @@ pub enum Status {
     Timeout,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum LayoutWindow {
+    Native(WindowId),
+    Browser(TabId),
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Output {
     Window(WindowId),
     Tab(TabId),
@@ -289,6 +294,7 @@ pub enum Output {
         window: Option<WindowId>,
     },
     Windows(Vec<WindowId>),
+    Layout(Vec<LayoutWindow>),
     ExitCode(i32),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
