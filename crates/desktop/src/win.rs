@@ -222,13 +222,17 @@ pub fn wake_settings_window(hwnd: Hwnd, restore: bool) {
 
 pub fn choose_json_file(owner: Hwnd, save: bool) -> Result<Option<std::path::PathBuf>> {
     use windows_sys::Win32::UI::Controls::Dialogs::{
-        CommDlgExtendedError, GetOpenFileNameW, GetSaveFileNameW, OPENFILENAMEW,
-        OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+        CommDlgExtendedError, GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+        OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
     let mut buffer = vec![0_u16; 32768];
     let filter = wide("JSON settings (*.json)\0*.json\0");
     let extension = wide("json");
-    let title = wide(if save { "Choose a new JSON backup file" } else { "Open JSON settings" });
+    let title = wide(if save {
+        "Choose a new JSON backup file"
+    } else {
+        "Open JSON settings"
+    });
     if save {
         let default = wide("DeskImpulse-backup.json");
         buffer[..default.len()].copy_from_slice(&default);
@@ -247,16 +251,25 @@ pub fn choose_json_file(owner: Hwnd, save: bool) -> Result<Option<std::path::Pat
         dialog.Flags |= OFN_FILEMUSTEXIST;
     }
     let accepted = unsafe {
-        if save { GetSaveFileNameW(&mut dialog) } else { GetOpenFileNameW(&mut dialog) }
+        if save {
+            GetSaveFileNameW(&mut dialog)
+        } else {
+            GetOpenFileNameW(&mut dialog)
+        }
     };
     if accepted == 0 {
         let error = unsafe { CommDlgExtendedError() };
         ensure!(error == 0, "Windows file dialog failed (code {error})");
         return Ok(None);
     }
-    let length = buffer.iter().position(|value| *value == 0).unwrap_or(buffer.len());
+    let length = buffer
+        .iter()
+        .position(|value| *value == 0)
+        .unwrap_or(buffer.len());
     ensure!(length > 0, "No file selected");
-    Ok(Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]))))
+    Ok(Some(std::path::PathBuf::from(
+        std::ffi::OsString::from_wide(&buffer[..length]),
+    )))
 }
 
 pub fn alert(title: &str, message: &str) {

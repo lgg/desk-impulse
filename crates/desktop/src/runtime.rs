@@ -149,7 +149,9 @@ impl EventBus {
                 }
                 pending
             } else if let Event::ControlFinished(kind, ..) = &event {
-                s.queue.iter().position(|e| matches!(e, Event::ControlFinished(other, ..) if other == kind))
+                s.queue
+                    .iter()
+                    .position(|e| matches!(e, Event::ControlFinished(other, ..) if other == kind))
             } else if matches!(&event, Event::Outcome(..)) {
                 if s.queue
                     .iter()
@@ -990,7 +992,9 @@ fn worker(
             Job::Export(_) | Job::ExportDraft(..) => {
                 "Settings export failed; check validity, choose a new file and check permissions"
             }
-            Job::Pause(_) | Job::TogglePause => "Shortcut state could not be changed; check conflicts or restart",
+            Job::Pause(_) | Job::TogglePause => {
+                "Shortcut state could not be changed; check conflicts or restart"
+            }
             Job::Register(_) => {
                 "Native host registration failed; check extension ID and permissions"
             }
@@ -1009,8 +1013,12 @@ fn worker(
             None
         };
         let success_message = match &job {
-            Job::Export(_) => "Settings exported; file contains private snippets and action parameters",
-            Job::ExportDraft(..) => "Draft exported; keep the private file and restart to reload external settings",
+            Job::Export(_) => {
+                "Settings exported; file contains private snippets and action parameters"
+            }
+            Job::ExportDraft(..) => {
+                "Draft exported; keep the private file and restart to reload external settings"
+            }
             Job::Register(_) => "Native host registered. Reload the Chrome extension.",
             Job::Unregister => "Native host unregistered",
             _ => "Shortcut state updated",
@@ -1085,8 +1093,14 @@ fn worker(
             });
         } else if let Some(kind) = control_kind {
             let message = if kind == ControlKind::Pause {
-                if effective_paused { "Shortcuts paused" } else { "Shortcuts active" }
-            } else { success_message };
+                if effective_paused {
+                    "Shortcuts paused"
+                } else {
+                    "Shortcuts active"
+                }
+            } else {
+                success_message
+            };
             let _ = events.send(Event::ControlFinished(kind, true, message.into()));
         }
     }
@@ -1169,7 +1183,11 @@ fn inventory_worker(
             }
             Job::Identify(displays) => {
                 win::identify_displays(&displays)?;
-                Ok(Event::ControlFinished(ControlKind::Identify, true, "Displays identified".into()))
+                Ok(Event::ControlFinished(
+                    ControlKind::Identify,
+                    true,
+                    "Displays identified".into(),
+                ))
             }
             Job::Tabs(_) => {
                 let c = Control {
@@ -2016,7 +2034,9 @@ mod mailbox_tests {
         let bus = EventBus::default();
         let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = wakes.clone();
-        bus.set_waker(move || { count.fetch_add(1, Ordering::Relaxed); });
+        bus.set_waker(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
         bus.send(Event::Status("pending".into())).unwrap();
         bus.send(Event::Show).unwrap();
         assert_eq!(wakes.load(Ordering::Relaxed), 2);
@@ -2025,10 +2045,26 @@ mod mailbox_tests {
     #[test]
     fn independent_control_completions_are_not_coalesced_away() {
         let bus = EventBus::default();
-        bus.send(Event::ControlFinished(ControlKind::Chrome, true, "registered".into())).unwrap();
-        bus.send(Event::ControlFinished(ControlKind::Export, false, "failed".into())).unwrap();
-        assert!(matches!(bus.try_recv(), Ok(Event::ControlFinished(ControlKind::Chrome, true, _))));
-        assert!(matches!(bus.try_recv(), Ok(Event::ControlFinished(ControlKind::Export, false, _))));
+        bus.send(Event::ControlFinished(
+            ControlKind::Chrome,
+            true,
+            "registered".into(),
+        ))
+        .unwrap();
+        bus.send(Event::ControlFinished(
+            ControlKind::Export,
+            false,
+            "failed".into(),
+        ))
+        .unwrap();
+        assert!(matches!(
+            bus.try_recv(),
+            Ok(Event::ControlFinished(ControlKind::Chrome, true, _))
+        ));
+        assert!(matches!(
+            bus.try_recv(),
+            Ok(Event::ControlFinished(ControlKind::Export, false, _))
+        ));
     }
     #[test]
     fn event_storm_is_bounded_and_keeps_settings_completion() {
