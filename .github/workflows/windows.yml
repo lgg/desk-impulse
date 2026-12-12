@@ -51,7 +51,7 @@ jobs:
             if (Test-Path dist) { Remove-Item dist -Recurse -Force -ErrorAction Stop }
             gh run download $run.databaseId --name desk-impulse-windows-x64 --dir dist
             if ($LASTEXITCODE -ne 0) { continue }
-            if (!(Test-Path dist/tested-tree.txt) -or !(Test-Path dist/tested-commit.txt) -or !(Test-Path dist/coverage/rust.lcov) -or !(Test-Path dist/coverage/rustsec.json) -or !(Test-Path dist/coverage/browser.txt) -or !(Test-Path dist/coverage/release.txt) -or !(Test-Path dist/coverage/dependencies.txt)) { continue }
+            if (!(Test-Path dist/tested-tree.txt) -or !(Test-Path dist/tested-commit.txt) -or !(Test-Path dist/coverage/rust.lcov) -or !(Test-Path dist/coverage/rustsec.json) -or !(Test-Path dist/coverage/browser.txt) -or !(Test-Path dist/coverage/release.txt) -or !(Test-Path dist/coverage/dependencies.txt) -or !(Test-Path dist/coverage/rustsec-windows.json)) { continue }
             if ((Get-Content dist/tested-tree.txt -Raw).Trim() -ne $tree) { continue }
             $testedCommit = (Get-Content dist/tested-commit.txt -Raw).Trim()
             if ($testedCommit -notmatch '^[0-9a-f]{40}$') { throw 'Invalid tested commit identity' }
@@ -95,10 +95,13 @@ jobs:
           cargo clippy --workspace --all-targets --locked -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force dist/coverage | Out-Null
+          cargo metadata --locked --filter-platform x86_64-pc-windows-msvc --format-version 1 | Set-Content dist/coverage/windows-metadata.json -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo audit --target-arch x86_64 --target-os windows --json | Set-Content dist/coverage/rustsec.json -Encoding utf8
-          if ($LASTEXITCODE -ne 0) { Get-Content dist/coverage/rustsec.json; throw 'RustSec found vulnerabilities or audit failed' }
-          Get-Content dist/coverage/rustsec.json
-          cargo tree --locked --target x86_64-pc-windows-msvc -e normal,build | Set-Content dist/coverage/dependencies.txt -Encoding utf8
+          $auditExit = $LASTEXITCODE
+          node scripts/audit-target.cjs dist/coverage/rustsec.json dist/coverage/windows-metadata.json Cargo.lock $auditExit dist/coverage/rustsec-windows.json
+          if ($LASTEXITCODE -ne 0) { throw 'Windows RustSec gate failed; inspect complete and target-resolved reports' }
+          cargo tree --locked --target x86_64-pc-windows-msvc -e normal,build,dev | Set-Content dist/coverage/dependencies.txt -Encoding utf8
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo llvm-cov --workspace --locked --lcov --output-path dist/coverage/rust.lcov
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -109,7 +112,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --experimental-test-coverage --test browser/chrome/background.test.cjs | Tee-Object -FilePath dist/coverage/browser.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --experimental-test-coverage --test scripts/release-reconcile.test.cjs | Tee-Object -FilePath dist/coverage/release.txt
+          node --experimental-test-coverage --test scripts/release-reconcile.test.cjs scripts/audit-target.test.cjs | Tee-Object -FilePath dist/coverage/release.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git diff --exit-code
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -210,7 +213,7 @@ jobs:
             if (Test-Path dist) { Remove-Item dist -Recurse -Force -ErrorAction Stop }
             gh run download $run.databaseId --name desk-impulse-windows-x64 --dir dist
             if ($LASTEXITCODE -ne 0) { continue }
-            if (!(Test-Path dist/tested-tree.txt) -or !(Test-Path dist/tested-commit.txt) -or !(Test-Path dist/coverage/rust.lcov) -or !(Test-Path dist/coverage/rustsec.json) -or !(Test-Path dist/coverage/browser.txt) -or !(Test-Path dist/coverage/release.txt) -or !(Test-Path dist/coverage/dependencies.txt)) { continue }
+            if (!(Test-Path dist/tested-tree.txt) -or !(Test-Path dist/tested-commit.txt) -or !(Test-Path dist/coverage/rust.lcov) -or !(Test-Path dist/coverage/rustsec.json) -or !(Test-Path dist/coverage/browser.txt) -or !(Test-Path dist/coverage/release.txt) -or !(Test-Path dist/coverage/dependencies.txt) -or !(Test-Path dist/coverage/rustsec-windows.json)) { continue }
             if ((Get-Content dist/tested-tree.txt -Raw).Trim() -ne $tree) { continue }
             $testedCommit = (Get-Content dist/tested-commit.txt -Raw).Trim()
             if ($testedCommit -notmatch '^[0-9a-f]{40}$') { throw 'Invalid tested commit identity' }
