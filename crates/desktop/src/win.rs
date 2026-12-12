@@ -606,7 +606,11 @@ fn complete_displays(completed: bool, list: Vec<Display>) -> Result<Vec<Display>
 type DisplaySnapshot = std::sync::Arc<Vec<Display>>;
 static DISPLAY_SNAPSHOT: OnceLock<std::sync::RwLock<Option<DisplaySnapshot>>> = OnceLock::new();
 fn display_snapshot() -> Option<std::sync::Arc<Vec<Display>>> {
-    DISPLAY_SNAPSHOT.get_or_init(Default::default).try_read().ok()?.clone()
+    DISPLAY_SNAPSHOT
+        .get_or_init(Default::default)
+        .try_read()
+        .ok()?
+        .clone()
 }
 pub fn displays() -> Result<Vec<Display>> {
     struct Scan {
@@ -1009,7 +1013,11 @@ pub enum FocusEffect {
     RestoredWithoutActivation,
 }
 
-fn focus_denied_effect(restored: bool, still_live: bool, still_restored: bool) -> Result<FocusEffect> {
+fn focus_denied_effect(
+    restored: bool,
+    still_live: bool,
+    still_restored: bool,
+) -> Result<FocusEffect> {
     if restored && still_live && still_restored {
         Ok(FocusEffect::RestoredWithoutActivation)
     } else {
@@ -1583,7 +1591,10 @@ pub fn system_dark() -> bool {
     rc == 0 && value == 0
 }
 fn identify_plan<'a>(expected: &'a [Display], current: &[Display]) -> Result<&'a [Display]> {
-    ensure!(crate::backend::same_display_topology(expected, current), "Display topology changed before identification");
+    ensure!(
+        crate::backend::same_display_topology(expected, current),
+        "Display topology changed before identification"
+    );
     Ok(expected)
 }
 pub fn identify_displays(expected: &[Display]) -> Result<()> {
@@ -1640,7 +1651,9 @@ pub fn identify_displays(expected: &[Display]) -> Result<()> {
     let mut next_check = std::time::Instant::now();
     while std::time::Instant::now() < end {
         if std::time::Instant::now() >= next_check {
-            if !self::displays().is_ok_and(|current| crate::backend::same_display_topology(displays, &current)) {
+            if !self::displays()
+                .is_ok_and(|current| crate::backend::same_display_topology(displays, &current))
+            {
                 topology_valid = false;
                 break;
             }
@@ -1666,8 +1679,10 @@ pub fn identify_displays(expected: &[Display]) -> Result<()> {
             DeleteObject(font);
         }
     }
-    ensure!(topology_valid && crate::backend::same_display_topology(displays, &self::displays()?),
-        "Display topology changed during identification");
+    ensure!(
+        topology_valid && crate::backend::same_display_topology(displays, &self::displays()?),
+        "Display topology changed during identification"
+    );
     ensure!(count == displays.len(), "Some display overlays failed");
     Ok(())
 }
@@ -1873,8 +1888,14 @@ pub fn resolve_executable(exe: &str) -> Result<std::path::PathBuf> {
 }
 #[link(name = "kernel32")]
 extern "system" {
-    fn SearchPathW(path: *const u16, file: *const u16, extension: *const u16,
-        capacity: u32, buffer: *mut u16, file_part: *mut *mut u16) -> u32;
+    fn SearchPathW(
+        path: *const u16,
+        file: *const u16,
+        extension: *const u16,
+        capacity: u32,
+        buffer: *mut u16,
+        file_part: *mut *mut u16,
+    ) -> u32;
 }
 pub fn resolve_application_image(exe: &str) -> Result<Option<std::path::PathBuf>> {
     let path = resolve_executable(exe)?;
@@ -1886,8 +1907,14 @@ pub fn resolve_application_image(exe: &str) -> Result<Option<std::path::PathBuf>
     let extension = wide(".exe");
     let mut buffer = vec![0u16; 32768];
     let len = unsafe {
-        SearchPathW(std::ptr::null(), file.as_ptr(), extension.as_ptr(),
-            buffer.len() as u32, buffer.as_mut_ptr(), std::ptr::null_mut())
+        SearchPathW(
+            std::ptr::null(),
+            file.as_ptr(),
+            extension.as_ptr(),
+            buffer.len() as u32,
+            buffer.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
     } as usize;
     if len == 0 || len >= buffer.len() {
         return Ok(None);
@@ -1980,22 +2007,35 @@ pub fn seed_foreground() {
 }
 
 fn captured_display(monitor: Handle, topology: &[Display]) -> Option<Display> {
-    if monitor == 0 { return None; }
+    if monitor == 0 {
+        return None;
+    }
     let mut info: MonitorInfo = unsafe { std::mem::zeroed() };
     info.size = std::mem::size_of::<MonitorInfo>() as u32;
-    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 { return None; }
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return None;
+    }
     let label = string(&info.device);
-    let mut matched = topology.iter().filter(|d| d.label == label
-        && d.area == Rect::from(info.monitor) && d.work == Rect::from(info.work)
-        && d.primary == (info.flags & 1 != 0) && !d.id.starts_with("session:"));
+    let mut matched = topology.iter().filter(|d| {
+        d.label == label
+            && d.area == Rect::from(info.monitor)
+            && d.work == Rect::from(info.work)
+            && d.primary == (info.flags & 1 != 0)
+            && !d.id.starts_with("session:")
+    });
     let chosen = matched.next()?;
     matched.next().is_none().then(|| chosen.clone())
 }
-fn confirmed_capture(captured: Option<Display>, topology: Option<&[Display]>, current: &[Display]) -> Option<Display> {
+fn confirmed_capture(
+    captured: Option<Display>,
+    topology: Option<&[Display]>,
+    current: &[Display],
+) -> Option<Display> {
     let captured = captured?;
     let topology = topology?;
     (crate::backend::same_display_topology(topology, current)
-        && current.iter().filter(|d| *d == &captured).count() == 1).then_some(captured)
+        && current.iter().filter(|d| *d == &captured).count() == 1)
+        .then_some(captured)
 }
 pub struct UiInvocation {
     cursor: [i32; 2],
@@ -2038,7 +2078,9 @@ pub fn capture_invocation(source: &str) -> UiInvocation {
     let cursor_monitor = cursor_monitor_with(point, cursor_available, |point| unsafe {
         MonitorFromPoint(point, 2)
     });
-    let cursor_display = topology.as_ref().and_then(|d| captured_display(cursor_monitor, d));
+    let cursor_display = topology
+        .as_ref()
+        .and_then(|d| captured_display(cursor_monitor, d));
     let foreground_display = topology.as_ref().and_then(|d| {
         let id = foreground.as_ref()?;
         captured_display(unsafe { MonitorFromWindow(id.handle as Hwnd, 0) }, d)
@@ -2074,7 +2116,9 @@ fn resolve_ui_invocation_with(
     let topology = seed.topology.as_ref().map(|d| d.as_slice());
     let foreground_display = if foreground.is_some() {
         confirmed_capture(seed.foreground_display.clone(), topology, &current)
-    } else { None };
+    } else {
+        None
+    };
     let cursor_display = confirmed_capture(seed.cursor_display.clone(), topology, &current);
     if expired(&seed) {
         return None;
@@ -2662,8 +2706,15 @@ mod focus_denial_regressions {
     use super::*;
     #[test]
     fn only_observed_live_restoration_is_partial() {
-        assert_eq!(focus_denied_effect(true, true, true).unwrap(), FocusEffect::RestoredWithoutActivation);
-        for (restored, live, state) in [(false,true,true),(true,false,true),(true,true,false)] {
+        assert_eq!(
+            focus_denied_effect(true, true, true).unwrap(),
+            FocusEffect::RestoredWithoutActivation
+        );
+        for (restored, live, state) in [
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
             assert!(focus_denied_effect(restored, live, state).is_err());
         }
     }
@@ -2674,10 +2725,19 @@ mod captured_display_regressions {
     use super::*;
     #[test]
     fn captured_monitor_is_retained_and_changed_topology_is_rejected() {
-        let a = Display { id:"a".into(), ..Default::default() };
-        let b = Display { id:"b".into(), ..Default::default() };
+        let a = Display {
+            id: "a".into(),
+            ..Default::default()
+        };
+        let b = Display {
+            id: "b".into(),
+            ..Default::default()
+        };
         let before = vec![a.clone(), b.clone()];
-        assert_eq!(confirmed_capture(Some(a.clone()), Some(&before), &[b.clone(), a.clone()]), Some(a.clone()));
+        assert_eq!(
+            confirmed_capture(Some(a.clone()), Some(&before), &[b.clone(), a.clone()]),
+            Some(a.clone())
+        );
         assert!(confirmed_capture(Some(a.clone()), Some(&before), &[b]).is_none());
         assert!(confirmed_capture(Some(a), None, &before).is_none());
     }
@@ -2688,10 +2748,19 @@ mod identify_plan_regressions {
     use super::*;
     #[test]
     fn identify_uses_ui_order_and_rejects_changed_membership() {
-        let a = Display { id:"a".into(), ..Default::default() };
-        let b = Display { id:"b".into(), ..Default::default() };
+        let a = Display {
+            id: "a".into(),
+            ..Default::default()
+        };
+        let b = Display {
+            id: "b".into(),
+            ..Default::default()
+        };
         let expected = vec![a.clone(), b.clone()];
-        assert_eq!(identify_plan(&expected, &[b.clone(),a.clone()]).unwrap(), expected.as_slice());
+        assert_eq!(
+            identify_plan(&expected, &[b.clone(), a.clone()]).unwrap(),
+            expected.as_slice()
+        );
         assert!(identify_plan(&expected, &[a]).is_err());
         assert!(identify_plan(std::slice::from_ref(&b), &expected).is_err());
     }

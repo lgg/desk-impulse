@@ -1111,7 +1111,9 @@ impl Desktop {
     fn refresh_windows(&mut self) {
         // Already accepted ordinary scan: do not invalidate or pretend a second
         // request was queued. A manual refresh explicitly cancels pending rebind.
-        if self.window_request.is_some() && self.pending_rebind.is_none() { return; }
+        if self.window_request.is_some() && self.pending_rebind.is_none() {
+            return;
+        }
         self.invalidate_windows();
         self.next_request = self.next_request.wrapping_add(1);
         let request = self.next_request;
@@ -1125,7 +1127,9 @@ impl Desktop {
     }
 
     fn refresh_tabs(&mut self) {
-        if self.tabs_request.is_some() { return; }
+        if self.tabs_request.is_some() {
+            return;
+        }
         self.tabs.clear();
         self.next_request = self.next_request.wrapping_add(1);
         let request = self.next_request;
@@ -1259,8 +1263,7 @@ impl Desktop {
                     self.history.truncate(100);
                 }
                 Event::Inventory(request, w, d, icons) => {
-                    if !inventory_reply_matches(request, self.window_request)
-                    {
+                    if !inventory_reply_matches(request, self.window_request) {
                         continue;
                     }
                     self.window_request = None;
@@ -1294,8 +1297,7 @@ impl Desktop {
                     }
                 }
                 Event::InventoryFailed(request, message) => {
-                    if !inventory_reply_matches(request, self.window_request)
-                    {
+                    if !inventory_reply_matches(request, self.window_request) {
                         continue;
                     }
                     self.invalidate_windows();
@@ -1303,14 +1305,18 @@ impl Desktop {
                     self.status = t(&message);
                 }
                 Event::TabsFailed(request, message) => {
-                    if self.tabs_request != Some(request) { continue; }
+                    if self.tabs_request != Some(request) {
+                        continue;
+                    }
                     self.tabs_request = None;
                     self.tabs.clear();
                     self.tabs_state = InventoryState::Failed;
                     self.status = t(&message);
                 }
                 Event::Tabs(request, tabs) => {
-                    if self.tabs_request != Some(request) { continue; }
+                    if self.tabs_request != Some(request) {
+                        continue;
+                    }
                     self.tabs_request = None;
                     self.tabs_state = InventoryState::Ready;
                     self.tabs = tabs;
@@ -1426,7 +1432,10 @@ impl Desktop {
             delete = ui.button(t("Delete")).clicked();
             run = ui
                 .add_enabled(
-                    self.saved.actions.iter().any(|a| a.id == id && !a.action.requires_workflow()),
+                    self.saved
+                        .actions
+                        .iter()
+                        .any(|a| a.id == id && !a.action.requires_workflow()),
                     egui::Button::new(t("Run saved action")),
                 )
                 .clicked();
@@ -1622,8 +1631,13 @@ impl Desktop {
             if ui.button(t("Refresh displays")).clicked() {
                 self.refresh_windows();
             }
-            if ui.add_enabled(self.inventory_state == InventoryState::Ready && !self.displays.is_empty(),
-                egui::Button::new(t("Identify displays"))).clicked() {
+            if ui
+                .add_enabled(
+                    self.inventory_state == InventoryState::Ready && !self.displays.is_empty(),
+                    egui::Button::new(t("Identify displays")),
+                )
+                .clicked()
+            {
                 self.submit(Job::Identify(self.displays.clone()));
             }
         });
@@ -1759,10 +1773,22 @@ impl Desktop {
         ));
         text_field(ui, "Extension ID", &mut self.extension_id);
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(!self.client.read_only, egui::Button::new(t("Register native host"))).clicked() {
+            if ui
+                .add_enabled(
+                    !self.client.read_only,
+                    egui::Button::new(t("Register native host")),
+                )
+                .clicked()
+            {
                 self.submit(Job::Register(self.extension_id.clone()));
             }
-            if ui.add_enabled(!self.client.read_only, egui::Button::new(t("Unregister native host"))).clicked() {
+            if ui
+                .add_enabled(
+                    !self.client.read_only,
+                    egui::Button::new(t("Unregister native host")),
+                )
+                .clicked()
+            {
                 self.submit(Job::Unregister);
             }
             if ui.button(t("Refresh tabs")).clicked() {
@@ -1776,7 +1802,11 @@ impl Desktop {
         ));
         text_field(ui, "JSON file path", &mut self.path);
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(!self.client.read_only, egui::Button::new(t("Import"))).clicked() && !self.path.trim().is_empty() {
+            if ui
+                .add_enabled(!self.client.read_only, egui::Button::new(t("Import")))
+                .clicked()
+                && !self.path.trim().is_empty()
+            {
                 self.submit(Job::Import(PathBuf::from(&self.path)));
             }
             if ui.button(t("Export")).clicked() && !self.path.trim().is_empty() {
@@ -1936,7 +1966,9 @@ impl eframe::App for Desktop {
                 ui.image((self.brand.id(), Vec2::splat(30.0)));
                 ui.heading(RichText::new("DeskImpulse").size(23.0).strong());
                 ui.label(RichText::new(env!("CARGO_PKG_VERSION")).weak());
-                if self.client.read_only { ui.label(t("Read-only settings: persistent changes are disabled")); }
+                if self.client.read_only {
+                    ui.label(t("Read-only settings: persistent changes are disabled"));
+                }
                 if ui
                     .button(t(if self.paused { "Resume" } else { "Pause" }))
                     .clicked()
@@ -2022,7 +2054,13 @@ impl eframe::App for Desktop {
                         }
                     } else {
                         ui.label(t("Unsaved settings will be lost if discarded."));
-                        if ui.add_enabled(!self.client.read_only, egui::Button::new(t("Save and quit"))).clicked() {
+                        if ui
+                            .add_enabled(
+                                !self.client.read_only,
+                                egui::Button::new(t("Save and quit")),
+                            )
+                            .clicked()
+                        {
                             self.submit(Job::Apply(Arc::new(self.draft.clone())));
                             if self.pending.is_some() {
                                 self.quit_pending = true;

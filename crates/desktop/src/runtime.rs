@@ -81,8 +81,8 @@ fn revision_valid(current: u64, queued: u64) -> bool {
 const MAX_OUTCOMES: usize = 100;
 fn inventory_generation(event: &Event) -> Option<(u8, u64)> {
     match event {
-        Event::Inventory(Some(id), ..) | Event::InventoryFailed(Some(id), _) => Some((1,*id)),
-        Event::Tabs(id, _) | Event::TabsFailed(id, _) => Some((2,*id)),
+        Event::Inventory(Some(id), ..) | Event::InventoryFailed(Some(id), _) => Some((1, *id)),
+        Event::Tabs(id, _) | Event::TabsFailed(id, _) => Some((2, *id)),
         _ => None,
     }
 }
@@ -106,8 +106,13 @@ impl EventBus {
             }
             let empty = s.queue.is_empty();
             let index = if let Some((family, generation)) = inventory_generation(&event) {
-                let pending = s.queue.iter().position(|e| inventory_generation(e).is_some_and(|(f,_)| f == family));
-                if pending.is_some_and(|i| inventory_generation(&s.queue[i]).is_some_and(|(_,id)| id > generation)) {
+                let pending = s
+                    .queue
+                    .iter()
+                    .position(|e| inventory_generation(e).is_some_and(|(f, _)| f == family));
+                if pending.is_some_and(|i| {
+                    inventory_generation(&s.queue[i]).is_some_and(|(_, id)| id > generation)
+                }) {
                     return Ok(());
                 }
                 pending
@@ -663,9 +668,11 @@ fn validate_settings_files(path: &Path) -> Result<()> {
     use std::os::windows::fs::MetadataExt;
     for candidate in [path.to_path_buf(), config::backup_path(path)] {
         match fs::symlink_metadata(candidate) {
-            Ok(meta) => ensure!(meta.is_file() && meta.file_attributes() & 0x400 == 0,
-                "Settings and backup must be regular non-reparse files"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Ok(meta) => ensure!(
+                meta.is_file() && meta.file_attributes() & 0x400 == 0,
+                "Settings and backup must be regular non-reparse files"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
     }
@@ -675,14 +682,23 @@ fn validate_settings_files(path: &Path) -> Result<()> {
 fn settings_access(path: &Path, explicit_read_only: bool) -> Result<Option<fs::File>> {
     validate_settings_files(path)?;
     if explicit_read_only {
-        ensure!(existing_config(path)?, "Read-only mode requires existing settings");
+        ensure!(
+            existing_config(path)?,
+            "Read-only mode requires existing settings"
+        );
         return Ok(None);
     }
     match lock_settings(path) {
         Ok(lock) => Ok(Some(lock)),
-        Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|e|
-            matches!(e.raw_os_error(), Some(5 | 19)) || (e.raw_os_error().is_none() && e.kind() == std::io::ErrorKind::PermissionDenied))
-            && existing_config(path)? => Ok(None),
+        Err(error)
+            if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                matches!(e.raw_os_error(), Some(5 | 19))
+                    || (e.raw_os_error().is_none()
+                        && e.kind() == std::io::ErrorKind::PermissionDenied)
+            }) && existing_config(path)? =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(error),
     }
 }
@@ -869,7 +885,10 @@ fn hotkeys_unavailable(paused: &AtomicBool, blocked: &AtomicBool) -> bool {
     paused.load(Ordering::Acquire) || blocked.load(Ordering::Acquire)
 }
 pub fn writes_settings(job: &Job) -> bool {
-    matches!(job, Job::Apply(_) | Job::Import(_) | Job::Register(_) | Job::Unregister)
+    matches!(
+        job,
+        Job::Apply(_) | Job::Import(_) | Job::Register(_) | Job::Unregister
+    )
 }
 
 fn worker(
@@ -890,7 +909,11 @@ fn worker(
         let settings_job = matches!(&job, Job::Apply(_) | Job::Import(_));
         if read_only && writes_settings(&job) {
             let message = "Read-only settings: persistent changes are disabled".into();
-            let _ = events.send(if settings_job { Event::ApplyFailed(message) } else { Event::Status(message) });
+            let _ = events.send(if settings_job {
+                Event::ApplyFailed(message)
+            } else {
+                Event::Status(message)
+            });
             continue;
         }
         let failure = match &job {
@@ -2387,7 +2410,10 @@ mod read_only_tests {
     use super::*;
     #[test]
     fn read_only_access_never_creates_lock_and_excludes_all_persistent_jobs() {
-        let dir = std::env::temp_dir().join(format!("desk-impulse-readonly-{}", bridge::token().unwrap()));
+        let dir = std::env::temp_dir().join(format!(
+            "desk-impulse-readonly-{}",
+            bridge::token().unwrap()
+        ));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         assert!(settings_access(&path, true).is_err());
@@ -2412,11 +2438,21 @@ mod inventory_coalescing_regressions {
     #[test]
     fn late_success_cannot_replace_newer_failure_or_other_request_family() {
         let bus = EventBus::default();
-        bus.send(Event::InventoryFailed(Some(3), "new".into())).unwrap();
-        bus.send(Event::Inventory(Some(2), vec![], vec![], Default::default())).unwrap();
+        bus.send(Event::InventoryFailed(Some(3), "new".into()))
+            .unwrap();
+        bus.send(Event::Inventory(
+            Some(2),
+            vec![],
+            vec![],
+            Default::default(),
+        ))
+        .unwrap();
         bus.send(Event::Tabs(2, vec![])).unwrap();
         bus.send(Event::TabsFailed(3, "new".into())).unwrap();
-        assert!(matches!(bus.try_recv().unwrap(), Event::InventoryFailed(Some(3), _)));
+        assert!(matches!(
+            bus.try_recv().unwrap(),
+            Event::InventoryFailed(Some(3), _)
+        ));
         assert!(matches!(bus.try_recv().unwrap(), Event::TabsFailed(3, _)));
         assert!(bus.try_recv().is_err());
     }

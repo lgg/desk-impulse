@@ -56,7 +56,12 @@ fn not_found(e: &anyhow::Error) -> bool {
 pub fn load(path: &Path) -> Result<(Settings, bool)> {
     match read(path) {
         Ok(s) => Ok((s, false)),
-        Err(primary) if incompatible(&primary) || (!not_found(&primary) && !primary.is::<serde_json::Error>()) => Err(primary),
+        Err(primary)
+            if incompatible(&primary)
+                || (!not_found(&primary) && !primary.is::<serde_json::Error>()) =>
+        {
+            Err(primary)
+        }
         Err(primary) => match read(&backup_path(path)) {
             Ok(s) => Ok((s, true)),
             Err(backup) if not_found(&primary) && not_found(&backup) => {
@@ -206,7 +211,8 @@ pub fn decode(bytes: &[u8]) -> Result<Settings> {
     // corruption. Never silently recover an older backup over these bytes.
     let s: Settings = serde_json::from_value(value)
         .map_err(|_| IncompatibleSettings("Invalid or unsupported settings fields".into()))?;
-    s.validate().map_err(|error| IncompatibleSettings(error.to_string()))?;
+    s.validate()
+        .map_err(|error| IncompatibleSettings(error.to_string()))?;
     Ok(s)
 }
 #[cfg(test)]
@@ -423,26 +429,64 @@ mod compatibility_tests {
     use crate::*;
     #[test]
     fn formerly_accepted_workflow_never_falls_back_or_overwrites_either_file() {
-        let root = std::env::temp_dir().join(format!("deskimpulse-compat-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let root = std::env::temp_dir().join(format!(
+            "deskimpulse-compat-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         fs::create_dir_all(&root).unwrap();
         let path = root.join("settings.json");
-        let focus = |id: &str, window| ActionSpec { id:id.into(), name:id.into(), action:Action::Focus { window, toggle:false, placement:None } };
-        let step = |id: &str| Step { action:id.into(), condition:Condition::Always, continue_on_error:false, timeout_ms:1000 };
-        let old = Settings { actions: vec![focus("producer", WindowTarget::Foreground), focus("consumer", WindowTarget::Output("producer".into())),
-            ActionSpec { id:"flow".into(), name:"flow".into(), action:Action::Workflow {steps:vec![step("consumer"),step("producer")]} }], ..Settings::default() };
+        let focus = |id: &str, window| ActionSpec {
+            id: id.into(),
+            name: id.into(),
+            action: Action::Focus {
+                window,
+                toggle: false,
+                placement: None,
+            },
+        };
+        let step = |id: &str| Step {
+            action: id.into(),
+            condition: Condition::Always,
+            continue_on_error: false,
+            timeout_ms: 1000,
+        };
+        let old = Settings {
+            actions: vec![
+                focus("producer", WindowTarget::Foreground),
+                focus("consumer", WindowTarget::Output("producer".into())),
+                ActionSpec {
+                    id: "flow".into(),
+                    name: "flow".into(),
+                    action: Action::Workflow {
+                        steps: vec![step("consumer"), step("producer")],
+                    },
+                },
+            ],
+            ..Settings::default()
+        };
         let primary = serde_json::to_vec(&old).unwrap();
         let backup = serde_json::to_vec(&Settings::default()).unwrap();
         fs::write(&path, &primary).unwrap();
         fs::write(backup_path(&path), &backup).unwrap();
         assert!(load(&path).unwrap_err().is::<IncompatibleSettings>());
-        assert!(save(&path, &Settings::default(), |_,_| panic!("must not replace")).unwrap_err().is::<IncompatibleSettings>());
-        assert_eq!(fs::read(&path).unwrap(),primary);
-        assert_eq!(fs::read(backup_path(&path)).unwrap(),backup);
-        fs::write(&path,&backup).unwrap();
-        fs::write(backup_path(&path),&primary).unwrap();
-        assert!(save(&path,&Settings::default(),|_,_|panic!("must not replace backup")).is_err());
-        assert_eq!(fs::read(backup_path(&path)).unwrap(),primary);
+        assert!(save(&path, &Settings::default(), |_, _| panic!(
+            "must not replace"
+        ))
+        .unwrap_err()
+        .is::<IncompatibleSettings>());
+        assert_eq!(fs::read(&path).unwrap(), primary);
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), backup);
+        fs::write(&path, &backup).unwrap();
+        fs::write(backup_path(&path), &primary).unwrap();
+        assert!(save(&path, &Settings::default(), |_, _| panic!(
+            "must not replace backup"
+        ))
+        .is_err());
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), primary);
         fs::remove_dir_all(root).unwrap();
     }
 }
