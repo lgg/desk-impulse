@@ -125,6 +125,8 @@ jobs:
           $exe = Resolve-Path target/x86_64-pc-windows-msvc/release/desk-impulse.exe
           $p = Start-Process -FilePath $exe -ArgumentList '--self-test' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Executable self-test failed: $($p.ExitCode)" }
+          $failure = Start-Process -FilePath $exe -ArgumentList '--run' -Wait -PassThru
+          if ($failure.ExitCode -ne 1) { throw "Invalid CLI invocation must exit 1, got $($failure.ExitCode)" }
           $version = Start-Process -FilePath $exe -ArgumentList "--version" -RedirectStandardOutput "$env:RUNNER_TEMP/deskimpulse-version.txt" -Wait -PassThru
           if ($version.ExitCode -ne 0 -or (Get-Content "$env:RUNNER_TEMP/deskimpulse-version.txt" -Raw).Trim() -ne "DeskImpulse 0.1.14") { throw "Executable version mismatch" }
       - name: Package portable release and dependency notices

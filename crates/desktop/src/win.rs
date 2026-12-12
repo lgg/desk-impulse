@@ -202,13 +202,17 @@ pub fn alert(title: &str, message: &str) {
         MessageBoxW(0, wide(message).as_ptr(), wide(title).as_ptr(), 0x10);
     }
 }
-pub fn dpi_init() -> Result<()> {
-    unsafe {
-        SetProcessDpiAwarenessContext(-4);
-        ensure!(AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), -4) != 0,
-            "Per-monitor DPI awareness v2 unavailable");
-    }
+fn verify_dpi_context(set: impl FnOnce() -> bool, effective: impl FnOnce() -> bool) -> Result<()> {
+    // Windows may refuse to set an already established correct context.
+    let _ = set();
+    ensure!(effective(), "Per-monitor DPI awareness v2 unavailable");
     Ok(())
+}
+pub fn dpi_init() -> Result<()> {
+    verify_dpi_context(
+        || unsafe { SetProcessDpiAwarenessContext(-4) != 0 },
+        || unsafe { AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), -4) != 0 },
+    )
 }
 pub struct Owned(pub Handle);
 impl Drop for Owned {
@@ -948,15 +952,26 @@ impl Hook {
         Ok(Self(handles))
     }
 }
+fn invalidate_identity_observer(
+    lost: &AtomicBool,
+    generations: &Mutex<HashMap<Hwnd, u64>>,
+    history: &Mutex<Vec<WindowId>>,
+) {
+    lost.store(true, Ordering::Release);
+    if let Ok(mut generations) = generations.lock() {
+        generations.clear();
+    }
+    if let Ok(mut history) = history.lock() {
+        history.clear();
+    }
+}
 impl Drop for Hook {
     fn drop(&mut self) {
-        IDENTITY_LOST.store(true, Ordering::Release);
-        if let Ok(mut generations) = GENERATIONS.get_or_init(Default::default).lock() {
-            generations.clear();
-        }
-        if let Ok(mut history) = HISTORY.get_or_init(Default::default).lock() {
-            history.clear();
-        }
+        invalidate_identity_observer(
+            &IDENTITY_LOST,
+            GENERATIONS.get_or_init(Default::default),
+            HISTORY.get_or_init(Default::default),
+        );
         for h in self.0 {
             unsafe {
                 UnhookWinEvent(h);
@@ -1638,6 +1653,21 @@ fn identify_plan<'a>(expected: &'a [Display], current: &[Display]) -> Result<&'a
     );
     Ok(expected)
 }
+fn retain_positioned_overlay(
+    handle: Hwnd,
+    position: impl FnOnce(Hwnd) -> bool,
+    destroy: impl FnOnce(Hwnd),
+) -> Option<Hwnd> {
+    if handle == 0 {
+        return None;
+    }
+    if position(handle) {
+        Some(handle)
+    } else {
+        destroy(handle);
+        None
+    }
+}
 pub fn identify_displays(expected: &[Display]) -> Result<()> {
     let displays = identify_plan(expected, &displays()?)?;
     let mut overlays = Vec::new();
@@ -1679,20 +1709,22 @@ pub fn identify_displays(expected: &[Display]) -> Result<()> {
                 std::ptr::null(),
             )
         };
-        if h != 0 {
-            let positioned = unsafe {
+        let positioned = retain_positioned_overlay(
+            h,
+            |h| unsafe {
                 SendMessageW(h, 0x30, font as usize, 1);
                 let mut actual = R::default();
                 SetWindowPos(h, -1, x, y, 180, 110, 0x10 | 0x40) != 0
                     && IsWindowVisible(h) != 0
                     && GetWindowRect(h, &mut actual) != 0
                     && Rect::from(actual) == (Rect { x, y, w: 180, h: 110 })
-            };
-            if positioned {
-                overlays.push(h);
-            } else {
-                unsafe { DestroyWindow(h); }
-            }
+            },
+            |h| unsafe {
+                DestroyWindow(h);
+            },
+        );
+        if let Some(h) = positioned {
+            overlays.push(h);
         }
     }
     let end = std::time::Instant::now() + Duration::from_secs(2);
@@ -2920,5 +2952,47 @@ mod command_and_file_identity_tests {
         assert!(same_file_path(&original, &alias));
         assert!(!same_file_path(&original, &unrelated));
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod native_prerequisite_tests {
+    use super::*;
+
+    #[test]
+    fn dpi_requires_effective_context_even_when_set_succeeds() {
+        assert!(verify_dpi_context(|| true, || true).is_ok());
+        assert!(verify_dpi_context(|| false, || true).is_ok());
+        assert!(verify_dpi_context(|| true, || false).is_err());
+        assert!(verify_dpi_context(|| false, || false).is_err());
+    }
+
+    #[test]
+    fn failed_overlay_position_destroys_created_window() {
+        let mut destroyed = Vec::new();
+        assert_eq!(
+            retain_positioned_overlay(17, |_| false, |h| destroyed.push(h)),
+            None
+        );
+        assert_eq!(destroyed, [17]);
+        assert_eq!(
+            retain_positioned_overlay(18, |_| true, |_| panic!("live overlay")),
+            Some(18)
+        );
+        assert_eq!(
+            retain_positioned_overlay(0, |_| panic!("not created"), |_| panic!("not created")),
+            None
+        );
+    }
+
+    #[test]
+    fn observer_loss_clears_generation_and_activation_history() {
+        let lost = AtomicBool::new(false);
+        let generations = Mutex::new(HashMap::from([(17, 100)]));
+        let history = Mutex::new(vec![WindowId { handle: 17, generation: 100, ..Default::default() }]);
+        invalidate_identity_observer(&lost, &generations, &history);
+        assert!(lost.load(Ordering::Acquire));
+        assert!(generations.lock().unwrap().is_empty());
+        assert!(history.lock().unwrap().is_empty());
     }
 }

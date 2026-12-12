@@ -158,7 +158,7 @@ pub fn save(path: &Path, s: &Settings, mut replace: impl FnMut(&Path, &Path) -> 
 pub struct SettingsConflict;
 impl std::fmt::Display for SettingsConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Settings changed on disk; draft not committed. Export saved settings separately or copy your edits, then restart to reload the external changes.")
+        f.write_str("Settings changed on disk; draft not committed. Export your valid draft to a new file, then restart to reload external changes.")
     }
 }
 impl std::error::Error for SettingsConflict {}

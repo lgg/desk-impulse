@@ -29,6 +29,7 @@ pub enum Job {
     Pause(bool),
     Import(PathBuf),
     Export(PathBuf),
+    ExportDraft(PathBuf, Arc<Settings>),
     Register(String),
     Unregister,
     Shutdown,
@@ -932,8 +933,8 @@ fn worker(
                 "Settings could not be saved or applied; check values, disk and permissions"
             }
             Job::Import(_) => "Settings import failed; check file format and permissions",
-            Job::Export(_) => {
-                "Settings export failed; choose a new file and check disk permissions"
+            Job::Export(_) | Job::ExportDraft(..) => {
+                "Settings export failed; check validity, choose a new file and check permissions"
             }
             Job::Pause(_) => "Shortcut state could not be changed; check conflicts or restart",
             Job::Register(_) => {
@@ -969,6 +970,13 @@ fn worker(
                     let _ = events.send(Event::Status(
                         "Settings exported; file contains private snippets and action parameters"
                             .into(),
+                    ));
+                }
+                Job::ExportDraft(p, draft) => {
+                    safe_export(&p, &path)?;
+                    config::export_new(&p, &draft, win::atomic_publish_new)?;
+                    let _ = events.send(Event::Status(
+                        "Draft exported; keep the private file and restart to reload external settings".into(),
                     ));
                 }
                 Job::Pause(v) => {
@@ -1737,6 +1745,11 @@ pub fn main() -> Result<()> {
     };
     if recovered {
         let _ = event_tx.send(Event::Status("Recovered settings from backup".into()));
+    }
+    if initial.has_enabled_external_triggers() {
+        let _ = event_tx.send(Event::Status(
+            "Saved external triggers are unsupported and inactive".into(),
+        ));
     }
     let _ = event_tx.send(Event::StartupVerified(startup_matches_saved(&initial)));
     let paused_state = Arc::new(AtomicBool::new(paused));

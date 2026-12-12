@@ -204,5 +204,9 @@
   "Oversized argument retained; remove or replace it before running": "Oversized argument retained; remove or replace it before running",
   "Layout does not fit the requested count or preview work area": "Layout does not fit the requested count or preview work area",
   "Clear": "Clear",
-  "Draft changed; cancel and confirm the import again.": "Draft changed; cancel and confirm the import again."
+  "Draft changed; cancel and confirm the import again.": "Draft changed; cancel and confirm the import again.",
+  "Export valid draft": "Export valid draft",
+  "Saved; external triggers are unsupported and inactive": "Saved; external triggers are unsupported and inactive",
+  "Saved external triggers are unsupported and inactive": "Saved external triggers are unsupported and inactive",
+  "Draft exported; keep the private file and restart to reload external settings": "Draft exported; keep the private file and restart to reload external settings"
 }

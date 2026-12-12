@@ -578,6 +578,24 @@ struct EditorInventory<'a> {
     tabs: &'a [TabId],
     icons: &'a std::collections::BTreeMap<String, egui::TextureHandle>,
 }
+fn apply_launch_preset(
+    preset: (&str, bool),
+    reset: bool,
+    executable: &mut String,
+    args: &mut Vec<String>,
+    cwd: &mut String,
+    mode: &mut LaunchMode,
+    elevated: &mut bool,
+) {
+    *executable = preset.0.into();
+    *elevated = preset.1;
+    *mode = LaunchMode::FocusOrLaunch;
+    if reset {
+        args.clear();
+        cwd.clear();
+    }
+}
+
 fn edit_action(
     ui: &mut Ui,
     a: &mut Action,
@@ -613,13 +631,15 @@ fn edit_action(
                             (false, "Apply preset; keep custom arguments and directory"),
                         ] {
                             if ui.button(t(description)).clicked() {
-                                *executable = exe.into();
-                                *elevated = admin;
-                                *mode = LaunchMode::FocusOrLaunch;
-                                if reset {
-                                    args.clear();
-                                    cwd.clear();
-                                }
+                                apply_launch_preset(
+                                    (exe, admin),
+                                    reset,
+                                    executable,
+                                    args,
+                                    cwd,
+                                    mode,
+                                    elevated,
+                                );
                                 ui.close_menu();
                             }
                         }
@@ -1033,11 +1053,9 @@ fn adopt_committed_draft(
     pending: Option<&PendingSettings>,
     committed: &Settings,
 ) -> bool {
-    if pending.is_some_and(|p| p.submitted_draft() == draft) {
-        if draft != committed {
-            *draft = committed.clone();
-            return true;
-        }
+    if pending.is_some_and(|p| p.submitted_draft() == draft) && draft != committed {
+        *draft = committed.clone();
+        return true;
     }
     false
 }
@@ -1348,7 +1366,11 @@ impl Desktop {
                         self.quit_prompt = true;
                         self.status = t("Saved; newer edits are still unsaved");
                     } else {
-                        self.status = t("Saved");
+                        self.status = if self.saved.has_enabled_external_triggers() {
+                            t("Saved; external triggers are unsupported and inactive")
+                        } else {
+                            t("Saved")
+                        };
                     }
                 }
                 Event::Status(s) => self.status = s,
@@ -1490,7 +1512,9 @@ impl Desktop {
         text_field(ui, "Search actions", &mut self.filter);
         let filtered = self.action_search.matching(&self.filter, self.draft.actions.iter().map(|a| a.name.as_str()));
         let mut first = std::collections::HashMap::new();
-        for trigger in &self.draft.triggers {
+        for trigger in self.draft.triggers.iter().filter(|trigger| {
+            trigger.enabled && matches!(trigger.kind, TriggerKind::Hotkey(_))
+        }) {
             first
                 .entry(trigger.action.as_str())
                 .or_insert(&trigger.kind);
@@ -1932,6 +1956,16 @@ impl Desktop {
             }
             if ui.button(t("Export")).clicked() && !self.path.trim().is_empty() {
                 self.submit(Job::Export(PathBuf::from(&self.path)));
+            }
+            if ui
+                .add_enabled(self.dirty(), egui::Button::new(t("Export valid draft")))
+                .clicked()
+                && !self.path.trim().is_empty()
+            {
+                self.submit(Job::ExportDraft(
+                    PathBuf::from(&self.path),
+                    Arc::new(self.draft.clone()),
+                ));
             }
         });
         ui.separator();
@@ -2513,5 +2547,44 @@ mod settings_transaction_regressions {
         );
         cache.invalidate();
         assert_eq!(cache.matching("", ["new"].into_iter()), &[0]);
+    }
+}
+
+#[cfg(test)]
+mod preset_regressions {
+    use super::*;
+
+    #[test]
+    fn standard_preset_resets_only_when_explicitly_requested() {
+        let mut executable = "old.exe".to_owned();
+        let mut args = vec!["custom".to_owned()];
+        let mut cwd = "old-directory".to_owned();
+        let mut mode = LaunchMode::AlwaysNew;
+        let mut elevated = false;
+        apply_launch_preset(
+            ("wt.exe", true),
+            false,
+            &mut executable,
+            &mut args,
+            &mut cwd,
+            &mut mode,
+            &mut elevated,
+        );
+        assert_eq!(executable, "wt.exe");
+        assert_eq!(args, ["custom"]);
+        assert_eq!(cwd, "old-directory");
+        assert_eq!(mode, LaunchMode::FocusOrLaunch);
+        assert!(elevated);
+        apply_launch_preset(
+            ("wt.exe", false),
+            true,
+            &mut executable,
+            &mut args,
+            &mut cwd,
+            &mut mode,
+            &mut elevated,
+        );
+        assert!(args.is_empty() && cwd.is_empty());
+        assert!(!elevated);
     }
 }

@@ -634,6 +634,13 @@ impl Action {
     }
 }
 impl Settings {
+    pub fn has_enabled_external_triggers(&self) -> bool {
+        self.triggers
+            .iter()
+            .any(|trigger| trigger.enabled && matches!(trigger.kind, TriggerKind::External(_)))
+    }
+
+
     pub fn remove_action(&mut self, id: &str) -> Result<()> {
         ensure!(
             !self
@@ -1450,5 +1457,32 @@ mod pinned_policy_regression {
             }
             assert!(settings.validate().is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod external_trigger_compatibility_tests {
+    use super::*;
+
+    #[test]
+    fn imported_external_trigger_is_preserved_and_flagged_as_inactive() {
+        let mut settings = Settings::default();
+        settings.actions.push(ActionSpec {
+            id: "action".into(),
+            name: "Action".into(),
+            action: Action::Undo,
+        });
+        settings.triggers.push(TriggerSpec {
+            id: "external".into(),
+            enabled: true,
+            kind: TriggerKind::External("future-provider".into()),
+            action: "action".into(),
+        });
+        assert!(settings.has_enabled_external_triggers());
+        let decoded = crate::config::decode(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(decoded, settings);
+        assert!(decoded.has_enabled_external_triggers());
+        settings.triggers[0].enabled = false;
+        assert!(!settings.has_enabled_external_triggers());
     }
 }
