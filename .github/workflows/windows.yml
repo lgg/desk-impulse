@@ -100,7 +100,7 @@ jobs:
           Get-Content dist/coverage/rustsec.json
           cargo llvm-cov --workspace --locked --lcov --output-path dist/coverage/rust.lcov
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo llvm-cov report --summary-only | Set-Content dist/coverage/rust-summary.txt -Encoding utf8
+          cargo llvm-cov report | Set-Content dist/coverage/rust-summary.txt -Encoding utf8
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Content dist/coverage/rust-summary.txt
           node --check browser/chrome/background.js

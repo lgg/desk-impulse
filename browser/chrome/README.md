@@ -22,3 +22,7 @@ The desktop uses one ordered guarded Undo batch for native and browser layout ch
 Reload the companion together with the matching native host. Mixed workflow layout uses the versioned exact browser state request (`layout_state_v1`) before snapshot preparation; older companions cannot perform that operation. Excluded minimized browser windows are skipped and included non-normal windows are rejected explicitly. Smart placement rechecks mapped work area and normal window state after mutation.
 
 The tracked layout request distinguishes pre-mutation rejection from observed effects and uncertain results. Observation may be retried without replaying the mutation. A lost transport reply remains uncertain on the desktop. Update the desktop/native host and companion together. If native-host registration or revocation fails, resolve the reported permissions or file conflict and retry setup/unregister; effective authorization requires both the manifest and the registered path.
+
+### v0.1.14 candidate protocol
+
+The host advertises paged inventory support; the desktop checks snapshot IDs, offsets and completion before using the inventory. Older hosts retain the original inventory path. Mutation receipts distinguish rejection before issuance from uncertain or observed outcomes. Request-scoped cancellation stops subsequent mutations when observed, but cannot undo a mutation already sent to Chrome. Recheck actual browser state before repeating an uncertain operation. The candidate protocol still requires final Windows/Chrome validation.
