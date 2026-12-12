@@ -18,3 +18,5 @@ The v0.1.7 companion supports exact-window workflow layout and verified Undo for
 Update both the desktop executable and companion together for v0.1.8: the layout mutation response now reports observed bounds and whether the requested cell was fully verified. Confirmed partial geometry can be undone safely; missing identity or geometry cannot be guessed.
 
 The desktop uses one ordered guarded Undo batch for native and browser layout changes. No-op or failed requests without confirmed changes preserve previous recovery. Both components should be updated together; [latest published portable release](https://github.com/lgg/desk-impulse/releases/latest) is the authoritative download.
+
+Reload the companion together with the matching native host. Mixed workflow layout uses the versioned exact browser state request (`layout_state_v1`) before snapshot preparation; older companions cannot perform that operation. Excluded minimized browser windows are skipped and included non-normal windows are rejected explicitly. Smart placement rechecks mapped work area and normal window state after mutation.
