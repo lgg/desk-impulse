@@ -1,4 +1,16 @@
-const { test } = require("node:test");
+const { test: registerTest } = require("node:test");
+// Mock Chrome operations have no real latency contract. Advance a controlled
+// clock explicitly in deadline regressions instead of depending on runner speed.
+let clock;
+function test(name, fn) {
+  registerTest(name, async () => {
+    const realNow=Date.now;
+    clock=1700000000000;
+    Date.now=()=>clock;
+    try { await fn(); }
+    finally { Date.now=realNow; }
+  });
+}
 const assert = require("node:assert/strict");
 const {execute:productionExecute,dispatch:productionDispatch,allowed}=require("./background.js");
 const execute=m=>productionExecute({expires_at_ms:Date.now()+1000,...m});
@@ -340,4 +352,28 @@ test("smart placement rejects changed display mapping and post-mutation state",a
   const update=chrome.windows.update;
   chrome.windows.update=async(id,options)=>update(id,{...options,state:"maximized"});
   await assert.rejects(execute(req),/state changed/);
+});
+
+test("deadline expires exactly during asynchronous discovery without mutation",async()=>{
+  const {calls}=setup();
+  const getAll=chrome.windows.getAll;
+  chrome.windows.getAll=async options=>{
+    const windows=await getAll(options);
+    clock+=1000;
+    return windows;
+  };
+  await assert.rejects(execute({op:"new_tab",url:"https://example.com/"}),/expired/);
+  assert.equal(calls.length,0);
+});
+test("deadline expires after a browser mutation without reporting success",async()=>{
+  const {calls}=setup();
+  const create=chrome.windows.create;
+  chrome.windows.create=async options=>{
+    const result=await create(options);
+    clock+=1000;
+    calls.push(["created",result.id]);
+    return result;
+  };
+  await assert.rejects(execute({op:"new_window",url:"https://example.com/"}),/expired/);
+  assert.deepEqual(calls,[["created",4]]);
 });
