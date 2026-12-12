@@ -1,4 +1,16 @@
-const { test } = require("node:test");
+const { test: registerTest } = require("node:test");
+// Mock Chrome operations have no real latency contract. Advance a controlled
+// clock explicitly in deadline regressions instead of depending on runner speed.
+let clock;
+function test(name, fn) {
+  registerTest(name, async () => {
+    const realNow=Date.now;
+    clock=1700000000000;
+    Date.now=()=>clock;
+    try { await fn(); }
+    finally { Date.now=realNow; }
+  });
+}
 const assert = require("node:assert/strict");
 const {execute:productionExecute,dispatch:productionDispatch,allowed}=require("./background.js");
 const execute=m=>productionExecute({expires_at_ms:Date.now()+1000,...m});
@@ -315,4 +327,53 @@ test("partial restoration reports new guard geometry for a second undo attempt",
   const completed=await execute({...req,op:"layout_set_v2",layout:{...restore,expected:partial.bounds}});
   assert.equal(completed.matched,true);
   assert.deepEqual(completed.bounds,original.bounds);
+});
+
+test("layout state identifies minimized browser without moving it",async()=>{
+  const {calls}=setup();
+  const get=chrome.windows.get;
+  chrome.windows.get=async id=>({...await get(id),state:"minimized"});
+  const req={op:"layout_state_v1",session:null,tab:1,window:3,url:"https://example.com/?x=1#one"};
+  assert.equal((await execute(req)).state,"minimized");
+  assert.equal(calls.length,0);
+  await assert.rejects(execute({...req,window:4}),/changed/);
+});
+test("smart placement rejects changed display mapping and post-mutation state",async()=>{
+  const url="https://example.com/?x=1#one";
+  const req={op:"place",session:null,tab:1,window:3,url,placement:{displays:[native],target:"monitor",cursor:[900,500],size:[800,600],center:true}};
+  setup();
+  await execute({op:"focus",session:null,tab:1,window:3,url});
+  let reads=0;
+  chrome.system={display:{getInfo:async()=>++reads===1?[display]:[{...display,workArea:{...display.workArea,height:1000}}]}};
+  await assert.rejects(execute(req),/mapping|display/i);
+  setup();
+  await execute({op:"focus",session:null,tab:1,window:3,url});
+  chrome.system={display:{getInfo:async()=>[display]}};
+  const update=chrome.windows.update;
+  chrome.windows.update=async(id,options)=>update(id,{...options,state:"maximized"});
+  await assert.rejects(execute(req),/state changed/);
+});
+
+test("deadline expires exactly during asynchronous discovery without mutation",async()=>{
+  const {calls}=setup();
+  const getAll=chrome.windows.getAll;
+  chrome.windows.getAll=async options=>{
+    const windows=await getAll(options);
+    clock+=1000;
+    return windows;
+  };
+  await assert.rejects(execute({op:"new_tab",url:"https://example.com/"}),/expired/);
+  assert.equal(calls.length,0);
+});
+test("deadline expires after a browser mutation without reporting success",async()=>{
+  const {calls}=setup();
+  const create=chrome.windows.create;
+  chrome.windows.create=async options=>{
+    const result=await create(options);
+    clock+=1000;
+    calls.push(["created",result.id]);
+    return result;
+  };
+  await assert.rejects(execute({op:"new_window",url:"https://example.com/"}),/expired/);
+  assert.deepEqual(calls,[["created",4]]);
 });

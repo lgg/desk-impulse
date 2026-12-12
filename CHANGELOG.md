@@ -1,5 +1,13 @@
 # DeskImpulse v0.1.13 (audit candidate)
 
+### Independent post-merge audit (#33)
+
+- Resolve the actual enabled Terminal alias from its bounded AppExecLink metadata and registered package; verify the exact package host for reuse, custom arguments and receipts. Check only that package's default-profile elevation settings. Reject unknown alias formats rather than guessing.
+- Serialize desktop persistence per Windows account across sessions; hold an exclusive settings-directory lock for the runtime lifetime. Keep IPC authentication and descriptor discovery per logon/session. Preserve a verified result despite a failed transport ACK; recover named-pipe instances after immediate client disconnect.
+- Prepare ordered workflow outputs only until the eligible deduplicated count is reached; filter excluded minimized Chrome windows without mutation, and reject unsupported included browser states explicitly. Recheck Chrome and native display topology and browser state after smart placement.
+- Invalidate failed/pending inventories, require a correlated fresh scan before display rebinding, validate structurally compatible preceding workflow producers, and remove inactive layout dependencies when changing selection mode. Updated Chrome companion documentation.
+
+
 - Replace production loopback TCP IPC with local Windows named pipes, user DACLs, kernel peer PID and effective token verification, session/logon isolation and bounded cancellable overlapped I/O. Reject legacy protocol endpoints; restart old hosts after upgrade.
 - Verify both Terminal tabs on the actual owner HWND, including the selected user tab, before accepting a version-matched helper receipt. Support the standard registered alias and explicit registered Terminal package paths without custom arguments; reject known automatic elevation conflicts and verify UAC linked-token identity.
 - Include all accumulated v0.1.12 audit fixes below. Unsupported delegation remains partial without a guessed HWND. See the audit matrix and manual Windows QA; native validation and release publication require evidence.

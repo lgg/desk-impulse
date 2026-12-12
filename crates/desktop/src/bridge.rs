@@ -262,7 +262,17 @@ fn send_inner(
         reply["token"].as_str() == Some(e.token.as_str()),
         "Invalid bridge authentication"
     );
-    write_socket_frame(&mut socket, &json!({"ack": e.token}), deadline, control)?;
+    finish_response(reply, || {
+        let ack_deadline = deadline.min(Instant::now() + Duration::from_millis(50));
+        write_socket_frame(&mut socket, &json!({"ack": e.token}), ack_deadline, control)
+    })
+}
+fn finish_response(reply: Value, acknowledge: impl FnOnce() -> Result<()>) -> Result<Value> {
+    ensure!(reply["ok"].is_boolean(), "Invalid bridge response");
+    // The authenticated outcome is established before transport acknowledgement.
+    if let Err(error) = acknowledge() {
+        eprintln!("DeskImpulse response acknowledgement failed: {}", error);
+    }
     ensure!(
         reply["ok"].as_bool() == Some(true),
         "Browser rejected action: {}",
@@ -270,6 +280,7 @@ fn send_inner(
     );
     Ok(reply["result"].clone())
 }
+
 fn send_control(e: &Endpoint, mut body: Value, c: &Control<'_>) -> Result<Value> {
     c.check().map_err(|s| anyhow!("{s:?}"))?;
     let remaining = c
@@ -282,9 +293,10 @@ fn send_control(e: &Endpoint, mut body: Value, c: &Control<'_>) -> Result<Value>
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis() as u64;
     body["expires_at_ms"] = json!(now.saturating_add(remaining.as_millis() as u64));
-    let result = send_inner(e, body, Instant::now() + remaining, Some(c));
-    c.check().map_err(|s| anyhow!("{s:?}"))?;
-    result
+    // A verified response remains evidence even when its ACK failed.
+    // The engine still enforces the action deadline, and every subsequent
+    // request rechecks cancellation before performing any mutation.
+    send_inner(e, body, Instant::now() + remaining, Some(c))
 }
 struct Inventory {
     profiles: Vec<(Endpoint, Vec<TabId>)>,
@@ -546,6 +558,41 @@ fn layout_request(
         c,
     )
 }
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BrowserWindowState {
+    Normal,
+    Minimized,
+    Maximized,
+    Fullscreen,
+    #[serde(rename = "locked-fullscreen")]
+    LockedFullscreen,
+}
+
+pub fn layout_state(
+    endpoint: &Endpoint,
+    tab: &TabId,
+    c: &Control<'_>,
+) -> Result<BrowserWindowState> {
+    #[derive(Deserialize)]
+    struct Observed {
+        tab: TabId,
+        state: BrowserWindowState,
+    }
+    let observed: Observed = serde_json::from_value(layout_request(
+        endpoint,
+        tab,
+        "layout_state_v1",
+        Value::Null,
+        c,
+    )?)?;
+    ensure!(
+        layout_identity_matches(&observed.tab, tab),
+        "Browser layout identity changed"
+    );
+    Ok(observed.state)
+}
+
 pub fn layout_snapshot(
     endpoint: &Endpoint,
     tab: &TabId,
@@ -867,6 +914,7 @@ pub fn native_host(origin: &str) -> Result<()> {
                 | "new_window"
                 | "replace"
                 | "place"
+                | "layout_state_v1"
                 | "layout_snapshot"
                 | "layout_set_v2"
         ) {
@@ -879,6 +927,7 @@ pub fn native_host(origin: &str) -> Result<()> {
                 | "new_window"
                 | "replace"
                 | "place"
+                | "layout_state_v1"
                 | "layout_snapshot"
                 | "layout_set_v2"
         ) && !body["url"].as_str().is_some_and(valid_web_url)
@@ -1502,5 +1551,24 @@ mod serialization_bound_tests {
         let mut output = Vec::new();
         assert!(native_write(&mut output, &value).is_err());
         assert!(output.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod ack_tests {
+    use super::*;
+    #[test]
+    fn authenticated_result_survives_failed_ack() {
+        assert_eq!(
+            finish_response(json!({"ok":true,"result":42}), || anyhow::bail!("closed")).unwrap(),
+            json!(42)
+        );
+        assert!(
+            finish_response(json!({"ok":false,"error":"rejected"}), || anyhow::bail!(
+                "closed"
+            ))
+            .is_err()
+        );
+        assert!(finish_response(json!({"result":42}), || panic!("malformed response")).is_err());
     }
 }

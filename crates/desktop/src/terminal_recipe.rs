@@ -19,17 +19,20 @@ const FAMILIES: [&str; 3] = [
     "Microsoft.WindowsTerminalCanary_8wekyb3d8bbwe",
 ];
 const MAX_SETTINGS: u64 = 2 * 1024 * 1024;
-const REPARSE_POINT: u32 = 0x400;
 const APPEXECLINK: u32 = 0x8000_001b;
 const INSUFFICIENT_BUFFER: u32 = 122;
 
 #[link(name = "kernel32")]
 extern "system" {
-    fn GetFileInformationByHandleEx(
+    fn DeviceIoControl(
         handle: *mut std::ffi::c_void,
-        class: u32,
-        info: *mut std::ffi::c_void,
-        size: u32,
+        code: u32,
+        input: *const std::ffi::c_void,
+        input_size: u32,
+        output: *mut std::ffi::c_void,
+        output_size: u32,
+        returned: *mut u32,
+        overlapped: *mut std::ffi::c_void,
     ) -> i32;
 }
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -49,20 +52,89 @@ fn same_path(a: &Path, b: &Path) -> bool {
 fn local_appdata() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
 }
-fn standard_alias() -> Option<PathBuf> {
+// AppExecLink version 3 payload: package family, entry point, executable,
+// application type. Unknown versions or malformed data are not inferred.
+fn alias_identity(bytes: &[u8]) -> Option<(String, PathBuf)> {
+    if u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) != APPEXECLINK {
+        return None;
+    }
+    let size = usize::from(u16::from_le_bytes(bytes.get(4..6)?.try_into().ok()?));
+    let payload = bytes.get(8..8 + size)?;
+    if payload.len() < 4
+        || u32::from_le_bytes(payload[..4].try_into().ok()?) != 3
+        || (payload.len() - 4) % 2 != 0
+    {
+        return None;
+    }
+    let utf: Vec<u16> = payload[4..]
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    if utf.last() != Some(&0) {
+        return None;
+    }
+    let fields: Vec<String> = utf[..utf.len() - 1]
+        .split(|c| *c == 0)
+        .map(String::from_utf16)
+        .collect::<std::result::Result<_, _>>()
+        .ok()?;
+    let [family, entry, executable, kind] = fields.as_slice() else {
+        return None;
+    };
+    if !FAMILIES
+        .iter()
+        .any(|known| family.eq_ignore_ascii_case(known))
+        || !entry
+            .split_once('!')
+            .is_some_and(|(owner, app)| owner.eq_ignore_ascii_case(family) && !app.is_empty())
+        || kind != "0"
+    {
+        return None;
+    }
+    let executable = PathBuf::from(executable);
+    if !executable.is_absolute()
+        || !executable.file_name()?.to_str().is_some_and(|name| {
+            name.eq_ignore_ascii_case("wt.exe") || name.eq_ignore_ascii_case("WindowsTerminal.exe")
+        })
+    {
+        return None;
+    }
+    Some((
+        family.clone(),
+        executable.with_file_name("WindowsTerminal.exe"),
+    ))
+}
+
+fn standard_alias() -> Option<(PathBuf, PathBuf, String)> {
     let path = local_appdata()?.join(r"Microsoft\WindowsApps\wt.exe");
-    // Open the alias itself, not its execution target. FileAttributeTagInfo
-    // distinguishes an App Execution Alias from an arbitrary EXE/symlink.
     let file = fs::OpenOptions::new()
-        .access_mode(0x80)
+        .access_mode(0)
         .custom_flags(0x0020_0000)
         .open(&path)
         .ok()?;
-    let mut tag = [0u32; 2];
+    let mut buffer = vec![0u8; 16384];
+    let mut returned = 0;
+    // SAFETY: the opened reparse handle and bounded output buffer remain valid.
     let ok = unsafe {
-        GetFileInformationByHandleEx(file.as_raw_handle(), 9, tag.as_mut_ptr().cast(), 8)
+        DeviceIoControl(
+            file.as_raw_handle(),
+            0x0009_00a8,
+            std::ptr::null(),
+            0,
+            buffer.as_mut_ptr().cast(),
+            buffer.len() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
     };
-    (ok != 0 && tag[0] & REPARSE_POINT != 0 && tag[1] == APPEXECLINK).then_some(path)
+    if ok == 0 {
+        return None;
+    }
+    let (family, image) = alias_identity(buffer.get(..returned as usize)?)?;
+    let actual = package_family_for_image(&image)?;
+    actual
+        .eq_ignore_ascii_case(&family)
+        .then_some((path, image, family))
 }
 
 fn package_string(mut query: impl FnMut(*mut u32, *mut u16) -> u32) -> Option<String> {
@@ -112,7 +184,7 @@ fn package_family_for_image(path: &Path) -> Option<String> {
 }
 
 enum Host {
-    Alias,
+    Alias { image: PathBuf, family: String },
     Package { image: PathBuf, family: String },
 }
 pub struct Recipe {
@@ -126,6 +198,17 @@ impl Recipe {
         }
         let path = Path::new(executable);
         let explicit = path.is_absolute();
+        let bare_wt =
+            !explicit && matches!(executable.to_ascii_lowercase().as_str(), "wt" | "wt.exe");
+        // Resolve the actual enabled alias rather than a different App Paths
+        // registration when the user explicitly requests the wt alias.
+        if bare_wt {
+            let (alias, image, family) = standard_alias()?;
+            return Some(Self {
+                executable: alias.to_str()?.to_owned(),
+                host: Host::Alias { image, family },
+            });
+        }
         let resolved = if explicit {
             path.to_path_buf()
         } else if crate::terminal::default_recipe(executable, args) {
@@ -133,34 +216,56 @@ impl Recipe {
         } else {
             return None;
         };
-        if let Some(family) = package_family_for_image(&resolved) {
+        let host_image = if resolved
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("wt.exe"))
+        {
+            resolved.with_file_name("WindowsTerminal.exe")
+        } else {
+            resolved.clone()
+        };
+        if let Some(family) = package_family_for_image(&host_image) {
+            host_image.to_str()?;
             return Some(Self {
                 executable: resolved.to_str()?.to_owned(),
                 host: Host::Package {
-                    image: resolved,
+                    image: host_image,
                     family,
                 },
             });
         }
-        let alias = standard_alias()?;
-        if (resolved.is_absolute() && same_path(&resolved, &alias))
-            || (!explicit
-                && !resolved.is_absolute()
-                && crate::terminal::default_recipe(executable, args))
-        {
+        let (alias, image, family) = standard_alias()?;
+        if resolved.is_absolute() && same_path(&resolved, &alias) {
             return Some(Self {
                 executable: alias.to_str()?.to_owned(),
-                host: Host::Alias,
+                host: Host::Alias { image, family },
             });
         }
         None
     }
 
+    pub fn alias_unchanged(&self) -> bool {
+        match &self.host {
+            Host::Alias { image, family } => standard_alias().is_some_and(|(_, current, owner)| {
+                same_path(image, &current) && family.eq_ignore_ascii_case(&owner)
+            }),
+            Host::Package { .. } => true,
+        }
+    }
+
+    pub fn host_image(&self) -> &str {
+        match &self.host {
+            Host::Alias { image, .. } | Host::Package { image, .. } => {
+                image.to_str().unwrap_or_default()
+            }
+        }
+    }
+
     pub fn matches_host(&self, image: &str) -> bool {
         let path = Path::new(image);
         match &self.host {
-            Host::Alias => package_family_for_image(path).is_some(),
-            Host::Package { image, family } => {
+            Host::Alias { image, family } | Host::Package { image, family } => {
                 same_path(path, image)
                     && package_family_for_image(path)
                         .is_some_and(|actual| actual.eq_ignore_ascii_case(family))
@@ -174,22 +279,15 @@ impl Recipe {
         }
         let root =
             local_appdata().ok_or_else(|| anyhow!("Terminal profile location unavailable"))?;
-        let families: Vec<&str> = match &self.host {
-            Host::Alias => FAMILIES.to_vec(),
-            Host::Package { family, .. } => vec![family.as_str()],
+        let family = match &self.host {
+            Host::Alias { family, .. } | Host::Package { family, .. } => family,
         };
-        // The alias can refer to stable or preview. Refuse a known conflicting
-        // profile before launching rather than editing the user's settings.
-        for family in families {
-            let path = root
-                .join("Packages")
-                .join(family)
-                .join(r"LocalState\settings.json");
-            if let Some(settings) = read_settings(&path)? {
-                if default_profile_elevates(&settings)? {
-                    return Ok(false);
-                }
-            }
+        let path = root
+            .join("Packages")
+            .join(family)
+            .join(r"LocalState\settings.json");
+        if let Some(settings) = read_settings(&path)? {
+            return Ok(!default_profile_elevates(&settings)?);
         }
         Ok(true)
     }
@@ -382,5 +480,33 @@ mod tests {
         assert!(Recipe::resolve("C:/custom/wt.exe", &[]).is_none());
         assert!(Recipe::resolve("C:/custom/WindowsTerminal.exe", &[]).is_none());
         assert!(Recipe::resolve("wt.exe", &["--window".into(), "last".into()]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+    fn record(family: &str, path: &str) -> Vec<u8> {
+        let mut data = 3u32.to_le_bytes().to_vec();
+        for field in [family, &format!("{family}!App"), path, "0"] {
+            for unit in field.encode_utf16().chain([0]) {
+                data.extend(unit.to_le_bytes());
+            }
+        }
+        let mut record = APPEXECLINK.to_le_bytes().to_vec();
+        record.extend((data.len() as u16).to_le_bytes());
+        record.extend([0, 0]);
+        record.extend(data);
+        record
+    }
+    #[test]
+    fn alias_payload_selects_one_exact_package_and_rejects_malformed_records() {
+        let preview = record(FAMILIES[1], r"C:\Program Files\WindowsApps\Preview\wt.exe");
+        let (family, image) = alias_identity(&preview).unwrap();
+        assert_eq!(family, FAMILIES[1]);
+        assert_eq!(image.file_name().unwrap(), "WindowsTerminal.exe");
+        assert!(alias_identity(&preview[..preview.len() - 1]).is_none());
+        assert!(alias_identity(&record("unrelated", r"C:\App\wt.exe")).is_none());
+        assert!(alias_identity(&record(FAMILIES[0], r"C:\App\other.exe")).is_none());
     }
 }

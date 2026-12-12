@@ -23,6 +23,7 @@ pub enum Job {
     Run(String, InvocationContext, Option<Sender<Outcome>>),
     RunUi(String, win::UiInvocation),
     Scan,
+    ScanRebind(u64),
     Identify,
     Tabs,
     Pause(bool),
@@ -40,11 +41,14 @@ pub enum Event {
     Status(String),
     Outcome(String, Outcome),
     Inventory(
+        Option<u64>,
         Vec<Window>,
         Vec<Display>,
         std::collections::BTreeMap<String, Vec<u8>>,
     ),
     Tabs(Vec<TabId>),
+    InventoryFailed(Option<u64>, String),
+    TabsFailed(String),
     Paused(bool),
     StartupVerified(bool),
 }
@@ -175,7 +179,8 @@ impl Client {
         let bit = inventory_bit(&job);
         if bit != 0 {
             if self.inventory_pending.fetch_or(bit, Ordering::AcqRel) & bit != 0 {
-                return true;
+                // A rebind needs its own fresh result, not a coalesced older scan.
+                return !matches!(job, Job::ScanRebind(_));
             }
             if self.inventory.try_send(job).is_ok() {
                 return true;
@@ -418,7 +423,19 @@ fn replace_hotkeys(
     }
     Ok(())
 }
+#[derive(Debug)]
+struct SettingsValidation(String);
+impl std::fmt::Display for SettingsValidation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for SettingsValidation {}
+
 fn safe_control_error(error: &anyhow::Error, fallback: &str) -> String {
+    if let Some(validation) = error.downcast_ref::<SettingsValidation>() {
+        return validation.to_string();
+    }
     error
         .downcast_ref::<HotkeyFailure>()
         .map_or_else(|| fallback.to_owned(), ToString::to_string)
@@ -623,6 +640,45 @@ fn choose_config_with_local(portable: &Path, local: PathBuf) -> Result<PathBuf> 
     }
     choose_config(portable, || Ok(local))
 }
+fn lock_settings(path: &Path) -> Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("Settings parent missing"))?;
+    fs::create_dir_all(parent)?;
+    let parent = fs::canonicalize(parent)?;
+    let path = parent.join(
+        path.file_name()
+            .ok_or_else(|| anyhow!("Settings filename missing"))?,
+    );
+    use std::os::windows::fs::MetadataExt;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .custom_flags(0x0020_0000)
+        .open(path.with_extension("json.lock"))
+        .map_err(|error| anyhow!("Settings are locked or unavailable: {error}"))?;
+    let metadata = lock.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.file_attributes() & 0x400 == 0,
+        "Settings lock must be a regular non-reparse file"
+    );
+    for candidate in [&path, &config::backup_path(&path)] {
+        match fs::symlink_metadata(candidate) {
+            Ok(meta) => ensure!(
+                meta.is_file() && meta.file_attributes() & 0x400 == 0,
+                "Settings and backup must be regular non-reparse files"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(lock)
+}
+
 fn path_identity(path: &Path) -> Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
     let mut current = absolute.as_path();
@@ -732,7 +788,9 @@ fn apply(
     paused: bool,
     path: &Path,
 ) -> Result<()> {
-    candidate.validate()?;
+    candidate
+        .validate()
+        .map_err(|error| SettingsValidation(error.to_string()))?;
     let previous = settings
         .read()
         .map_err(|_| anyhow!("Settings lock unavailable"))?
@@ -845,7 +903,7 @@ fn worker(
                     hot.set(triggers)?;
                     paused_state.store(v, Ordering::Release);
                 }
-                Job::Scan | Job::Identify | Job::Tabs => {
+                Job::Scan | Job::ScanRebind(_) | Job::Identify | Job::Tabs => {
                     bail!("Inventory request routed to settings queue")
                 }
                 Job::Register(id) => {
@@ -886,9 +944,18 @@ fn inventory_bit(job: &Job) -> u8 {
         Job::Scan => 1,
         Job::Identify => 2,
         Job::Tabs => 4,
+        Job::ScanRebind(_) => 8,
         _ => 0,
     }
 }
+fn inventory_failure(bit: u8, request: Option<u64>, message: &str) -> Event {
+    match bit {
+        1 | 8 => Event::InventoryFailed(request, message.into()),
+        4 => Event::TabsFailed(message.into()),
+        _ => Event::Status(message.into()),
+    }
+}
+
 fn inventory_worker(
     rx: Receiver<Job>,
     events: EventBus,
@@ -901,70 +968,70 @@ fn inventory_worker(
             break;
         }
         let bit = inventory_bit(&job);
+        let request = match &job {
+            Job::ScanRebind(id) => Some(*id),
+            _ => None,
+        };
         let failure = match &job {
-            Job::Scan => "Window inventory failed",
+            Job::Scan | Job::ScanRebind(_) => "Window inventory failed",
             Job::Identify => "Display identification failed",
             Job::Tabs => {
                 "Browser inventory unavailable or incomplete; check the extension and profiles"
             }
             _ => "Inventory request failed",
         };
-        let result: Result<()> = (|| {
-            match job {
-                Job::Scan => {
-                    let displays = win::displays()?;
-                    let windows = win::windows()?;
-                    anyhow::ensure!(
-                        crate::backend::same_display_topology(&displays, &win::displays()?),
-                        "Display topology changed during window inventory"
-                    );
-                    let executables: std::collections::BTreeSet<_> = windows
-                        .iter()
-                        .map(|w| w.executable.as_str())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    let executables: std::collections::BTreeSet<_> =
-                        executables.into_iter().take(256).collect();
-                    icon_cache.retain(|exe, _| executables.contains(exe.as_str()));
-                    for exe in executables {
-                        if shutdown.load(Ordering::Acquire) {
-                            break;
-                        }
-                        icon_cache
-                            .entry(exe.to_owned())
-                            .or_insert_with(|| win::window_icon(exe));
+        let result: Result<Event> = (|| match job {
+            Job::Scan | Job::ScanRebind(_) => {
+                let displays = win::displays()?;
+                let windows = win::windows()?;
+                anyhow::ensure!(
+                    crate::backend::same_display_topology(&displays, &win::displays()?),
+                    "Display topology changed during window inventory"
+                );
+                let executables: std::collections::BTreeSet<_> = windows
+                    .iter()
+                    .map(|w| w.executable.as_str())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let executables: std::collections::BTreeSet<_> =
+                    executables.into_iter().take(256).collect();
+                icon_cache.retain(|exe, _| executables.contains(exe.as_str()));
+                for exe in executables {
+                    if shutdown.load(Ordering::Acquire) {
+                        break;
                     }
-                    let icons = icon_cache
-                        .iter()
-                        .filter_map(|(exe, icon)| icon.as_ref().map(|i| (exe.clone(), i.clone())))
-                        .collect();
-                    anyhow::ensure!(
-                        crate::backend::same_display_topology(&displays, &win::displays()?),
-                        "Display topology changed before inventory publication"
-                    );
-                    let _ = events.send(Event::Inventory(windows, displays, icons));
+                    icon_cache
+                        .entry(exe.to_owned())
+                        .or_insert_with(|| win::window_icon(exe));
                 }
-                Job::Identify => {
-                    win::identify_displays()?;
-                    let _ = events.send(Event::Status("Displays identified".into()));
-                }
-                Job::Tabs => {
-                    let c = Control {
-                        cancelled: &shutdown,
-                        deadline: Instant::now() + Duration::from_secs(15),
-                    };
-                    let tabs = bridge::tabs(&c)?;
-                    let _ = events.send(Event::Tabs(tabs));
-                }
-
-                _ => bail!("Unexpected inventory request"),
+                let icons = icon_cache
+                    .iter()
+                    .filter_map(|(exe, icon)| icon.as_ref().map(|i| (exe.clone(), i.clone())))
+                    .collect();
+                anyhow::ensure!(
+                    crate::backend::same_display_topology(&displays, &win::displays()?),
+                    "Display topology changed before inventory publication"
+                );
+                Ok(Event::Inventory(request, windows, displays, icons))
             }
-            Ok(())
+            Job::Identify => {
+                win::identify_displays()?;
+                Ok(Event::Status("Displays identified".into()))
+            }
+            Job::Tabs => {
+                let c = Control {
+                    cancelled: &shutdown,
+                    deadline: Instant::now() + Duration::from_secs(15),
+                };
+                let tabs = bridge::tabs(&c)?;
+                Ok(Event::Tabs(tabs))
+            }
+
+            _ => bail!("Unexpected inventory request"),
         })();
         pending.fetch_and(!bit, Ordering::AcqRel);
-        if result.is_err() {
-            let _ = events.send(Event::Status(failure.into()));
-        }
+        let event = result.unwrap_or_else(|_| inventory_failure(bit, request, failure));
+        let _ = events.send(event);
     }
 }
 fn begin_action(cancel: &AtomicBool, shutdown: &AtomicBool) -> bool {
@@ -1309,6 +1376,7 @@ fn join_worker(handle: JoinHandle<()>, deadline: Instant) -> Result<()> {
 
 struct RuntimeTasks {
     _mutex: win::Owned,
+    _settings_lock: fs::File,
     shutdown: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     events: EventBus,
@@ -1420,20 +1488,22 @@ pub fn main() -> Result<()> {
         return Ok(());
     }
     win::dpi_init();
-    let mutex = win::Owned(unsafe {
-        win::CreateMutexW(
-            std::ptr::null(),
-            0,
-            win::wide("Local\\DeskImpulse-v1").as_ptr(),
-        )
-    });
+    // HKCU Run and the user's settings are shared across interactive sessions.
+    // Allow one writer per Windows account, regardless of session/logon LUID.
+    let name = format!(
+        "Global\\DeskImpulse-v2-{}",
+        crate::security::user_sid_string()?
+    );
+    let mutex =
+        win::Owned(unsafe { win::CreateMutexW(std::ptr::null(), 0, win::wide(name).as_ptr()) });
     let error = unsafe { win::GetLastError() };
     ensure!(mutex.0 != 0, "Single-instance mutex unavailable");
     if error == 183 {
-        remote(json!({"op":"show"}))?;
+        remote(json!({"op":"show"})).map_err(|_| anyhow!("DeskImpulse already owns this account's settings in another logon/session, or is starting"))?;
         return Ok(());
     }
     let path = config_path()?;
+    let settings_lock = lock_settings(&path)?;
     let (initial, recovered) = config::load(&path)?;
     let initial = Arc::new(initial);
     let settings = Arc::new(RwLock::new(initial.clone()));
@@ -1443,7 +1513,7 @@ pub fn main() -> Result<()> {
     );
     let (job_tx, job_rx) = mpsc::sync_channel(8);
     let (action_tx, action_rx) = mpsc::sync_channel(16);
-    let (inventory_tx, inventory_rx) = mpsc::sync_channel(3);
+    let (inventory_tx, inventory_rx) = mpsc::sync_channel(4);
     let inventory_pending = Arc::new(std::sync::atomic::AtomicU8::new(0));
     let revision = Arc::new(AtomicU64::new(0));
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -1451,6 +1521,7 @@ pub fn main() -> Result<()> {
     let event_rx = event_tx.clone();
     let mut tasks = RuntimeTasks {
         _mutex: mutex,
+        _settings_lock: settings_lock,
         shutdown: shutdown.clone(),
         cancel: cancel.clone(),
         events: event_tx.clone(),
@@ -2216,5 +2287,41 @@ mod lifecycle_regression {
         ));
         assert!(stop.load(Ordering::Acquire));
         assert!(matches!(rx.recv().unwrap(), Job::Scan));
+    }
+}
+
+#[cfg(test)]
+mod settings_lock_tests {
+    use super::*;
+    #[test]
+    fn portable_settings_lock_is_exclusive_until_owner_drops() {
+        let dir =
+            std::env::temp_dir().join(format!("desk-impulse-lock-{}", bridge::token().unwrap()));
+        let path = dir.join("settings.json");
+        let first = lock_settings(&path).unwrap();
+        assert!(lock_settings(&path).is_err());
+        drop(first);
+        drop(lock_settings(&path).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod inventory_failure_tests {
+    use super::*;
+    #[test]
+    fn failed_refresh_is_a_typed_invalidation_not_generic_status() {
+        assert!(matches!(
+            inventory_failure(1, None, "failed"),
+            Event::InventoryFailed(None, _)
+        ));
+        assert!(matches!(
+            inventory_failure(4, None, "failed"),
+            Event::TabsFailed(_)
+        ));
+        assert!(matches!(
+            inventory_failure(2, None, "failed"),
+            Event::Status(_)
+        ));
     }
 }

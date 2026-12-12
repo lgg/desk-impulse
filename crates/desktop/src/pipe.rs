@@ -61,6 +61,7 @@ extern "system" {
         attributes: *mut SecurityAttributes,
     ) -> Handle;
     fn ConnectNamedPipe(pipe: Handle, overlapped: *mut Overlapped) -> i32;
+    fn DisconnectNamedPipe(pipe: Handle) -> i32;
     fn CreateFileW(
         name: *const u16,
         access: u32,
@@ -215,14 +216,32 @@ impl Pending {
         let mut operation = Box::new(Overlapped::new(signal.0));
         // SAFETY: the OVERLAPPED record is heap allocated and remains stable
         // until completion; the event and pipe are both owned by Pending.
-        let connected = unsafe { ConnectNamedPipe(handle.0, operation.as_mut()) };
-        let active = if connected != 0 {
-            false
-        } else {
+        let retry_until = Instant::now() + Duration::from_millis(100);
+        let active = loop {
+            let connected = unsafe { ConnectNamedPipe(handle.0, operation.as_mut()) };
+            if connected != 0 {
+                break false;
+            }
             let error = io::Error::last_os_error();
             match error.raw_os_error() {
-                Some(IO_PENDING) => true,
-                Some(PIPE_CONNECTED) => false,
+                Some(IO_PENDING) => break true,
+                Some(PIPE_CONNECTED) => break false,
+                Some(NO_DATA | BROKEN_PIPE | NOT_CONNECTED) => {
+                    let disconnected = unsafe { DisconnectNamedPipe(handle.0) };
+                    if disconnected == 0 {
+                        let error = io::Error::last_os_error();
+                        if !matches!(
+                            error.raw_os_error(),
+                            Some(NOT_CONNECTED | NO_DATA | BROKEN_PIPE)
+                        ) {
+                            return Err(error);
+                        }
+                    }
+                    if Instant::now() >= retry_until {
+                        return Err(io::Error::from_raw_os_error(NO_DATA));
+                    }
+                    operation = Box::new(Overlapped::new(signal.0));
+                }
                 _ => return Err(error),
             }
         };
@@ -291,13 +310,32 @@ impl Listener {
                     Some(BROKEN_PIPE | NO_DATA | NOT_CONNECTED)
                 ) =>
             {
-                self.pending = Pending::new(create_instance(&self.name, &self.sddl, false)?)?;
+                match Pending::new(create_instance(&self.name, &self.sddl, false)?) {
+                    Ok(next) => self.pending = next,
+                    Err(error)
+                        if matches!(
+                            error.raw_os_error(),
+                            Some(NO_DATA | BROKEN_PIPE | NOT_CONNECTED)
+                        ) => {}
+                    Err(error) => return Err(error.into()),
+                }
                 return Ok(None);
             }
             Err(error) => return Err(error.into()),
         }
         // Keep an instance alive while opening the next one: no unowned name gap.
-        let next = Pending::new(create_instance(&self.name, &self.sddl, false)?)?;
+        let next = match Pending::new(create_instance(&self.name, &self.sddl, false)?) {
+            Ok(next) => next,
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(NO_DATA | BROKEN_PIPE | NOT_CONNECTED)
+                ) =>
+            {
+                return Ok(None)
+            }
+            Err(error) => return Err(error.into()),
+        };
         let mut accepted = std::mem::replace(&mut self.pending, next);
         let handle = accepted
             .handle
@@ -474,5 +512,37 @@ impl Write for Stream {
         // Writes enter the OS pipe buffer immediately. Application-level receipt
         // acknowledgement, not unbounded FlushFileBuffers, confirms consumption.
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod early_disconnect_tests {
+    use super::*;
+    #[test]
+    fn client_closes_before_connect_named_pipe_is_armed() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let nonce = format!("{:032x}{:032x}", unique, std::process::id());
+        let name = pipe_name(&nonce).unwrap();
+        // Test-only isolated endpoint: the runner's authenticated account
+        // needs access without depending on the desktop binary's SID module.
+        let sddl = "D:P(A;;GA;;;AU)";
+        let handle = create_instance(&name, sddl, true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        drop(connect(&nonce, deadline).unwrap());
+        let pending = Pending::new(handle).unwrap();
+        let mut listener = Listener {
+            name,
+            sddl: sddl.into(),
+            pending,
+        };
+        let mut client = connect(&nonce, deadline).unwrap();
+        let mut server = listener.accept(deadline).unwrap();
+        client.write_all(b"ok").unwrap();
+        let mut bytes = [0; 2];
+        server.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"ok");
     }
 }

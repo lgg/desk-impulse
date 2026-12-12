@@ -442,12 +442,17 @@ pub(crate) fn same_display_topology(expected: &[Display], actual: &[Display]) ->
             .iter()
             .all(|d| expected.iter().filter(|other| *other == d).count() == 1)
 }
-fn workflow_layout_targets(
+fn prepare_workflow_outputs<T>(
     selection: &WindowSelection,
     outputs: &BTreeMap<String, Output>,
-) -> Result<Vec<LayoutWindow>> {
+    mut prepare: impl FnMut(LayoutWindow) -> Result<Option<T>>,
+) -> Result<Vec<T>> {
     let mut result = Vec::new();
+    let mut seen = Vec::new();
     for id in &selection.outputs {
+        if result.len() >= selection.count {
+            break;
+        }
         let targets = match outputs.get(id) {
             Some(Output::Window(w)) => vec![LayoutWindow::Native(w.clone())],
             Some(Output::Browser { tab, .. }) => vec![LayoutWindow::Browser(tab.clone())],
@@ -456,7 +461,10 @@ fn workflow_layout_targets(
             _ => bail!("Required workflow window output missing"),
         };
         for target in targets {
-            let duplicate = result.iter().any(|existing| match (existing, &target) {
+            if result.len() >= selection.count {
+                break;
+            }
+            let duplicate = seen.iter().any(|existing| match (existing, &target) {
                 (LayoutWindow::Native(a), LayoutWindow::Native(b)) => a == b,
                 (LayoutWindow::Browser(a), LayoutWindow::Browser(b)) => {
                     a.profile == b.profile && a.session == b.session && a.window == b.window
@@ -464,28 +472,27 @@ fn workflow_layout_targets(
                 _ => false,
             });
             if !duplicate {
-                result.push(target);
+                seen.push(target.clone());
+                if let Some(value) = prepare(target)? {
+                    result.push(value);
+                }
             }
         }
     }
     Ok(result)
 }
-fn prepare_limited<I, T>(
-    items: impl IntoIterator<Item = I>,
-    limit: usize,
-    mut prepare: impl FnMut(I) -> Result<Option<T>>,
-) -> Result<Vec<T>> {
-    let mut result = Vec::new();
-    for item in items {
-        if result.len() >= limit {
-            break;
-        }
-        if let Some(value) = prepare(item)? {
-            result.push(value);
-        }
+
+fn browser_layout_eligible(
+    state: bridge::BrowserWindowState,
+    include_minimized: bool,
+) -> Result<bool> {
+    match state {
+        bridge::BrowserWindowState::Normal => Ok(true),
+        bridge::BrowserWindowState::Minimized if !include_minimized => Ok(false),
+        _ => bail!("Browser workflow layout requires normal windows; restore the selected browser window first"),
     }
-    Ok(result)
 }
+
 impl Windows {
     fn commit_undo(&mut self, displays: Vec<Display>, entries: Vec<UndoEntry>) {
         if !entries.is_empty() {
@@ -548,10 +555,9 @@ impl Windows {
         c: &Control<'_>,
     ) -> Result<Outcome> {
         let (display, displays) = target;
-        let ids = workflow_layout_targets(selection, outputs)?;
         let live = win::windows()?;
         let needle = selection.executable_filter.to_lowercase();
-        let prepared = prepare_limited(ids, selection.count, |id| {
+        let prepared = prepare_workflow_outputs(selection, outputs, |id| {
             interrupted(c)?;
             match id {
                 LayoutWindow::Native(id) => {
@@ -568,6 +574,10 @@ impl Windows {
                         return Ok(None);
                     }
                     let endpoint = bridge::layout_endpoint(&tab, c)?;
+                    let state = bridge::layout_state(&endpoint, &tab, c)?;
+                    if !browser_layout_eligible(state, selection.include_minimized)? {
+                        return Ok(None);
+                    }
                     let original = bridge::layout_snapshot(&endpoint, &tab, &displays, c)?;
                     Ok(Some(PreparedLayout::Browser(Box::new(
                         PreparedBrowserLayout {
@@ -737,7 +747,19 @@ impl Windows {
                 elevated,
                 placement,
             } => {
-                let recipe = crate::terminal_recipe::Recipe::resolve(executable, args);
+                // Custom argument lists are preserved, but reuse still needs
+                // the same exact package identity as a default launch.
+                let recipe = crate::terminal_recipe::Recipe::resolve(executable, &[]);
+                ensure!(
+                    !crate::terminal::default_recipe(executable, &[]) || recipe.is_some(),
+                    "Windows Terminal alias or registered package could not be verified"
+                );
+                ensure!(
+                    recipe
+                        .as_ref()
+                        .is_none_or(|recipe| recipe.alias_unchanged()),
+                    "Terminal alias changed before inventory"
+                );
                 let before = win::windows()?;
                 if *mode != LaunchMode::AlwaysNew {
                     let mru = win::recent_from(&before);
@@ -748,6 +770,12 @@ impl Windows {
                         None => matches(w, executable, *elevated),
                     });
                     if let Some(w) = found {
+                        ensure!(
+                            recipe
+                                .as_ref()
+                                .is_none_or(|recipe| recipe.alias_unchanged()),
+                            "Terminal alias changed before reuse"
+                        );
                         let effect = win::focus(&w.id, *mode == LaunchMode::Toggle, c)?;
                         if let Some(p) = existing_placement(placement.as_ref(), effect) {
                             if move_near(w, p, ctx, c).is_err() {
@@ -764,7 +792,7 @@ impl Windows {
                     );
                 }
                 interrupted(c)?;
-                let probe = if let Some(recipe) = &recipe {
+                let probe = if let Some(recipe) = recipe.as_ref().filter(|_| args.is_empty()) {
                     if !recipe.privilege_compatible(*elevated)? {
                         return Ok(Outcome::new(Status::Failed, "Terminal default profile requests elevation; select an elevated launch explicitly")
                             .with_diagnostic(DiagnosticCode::TerminalElevationConflict));
@@ -780,6 +808,12 @@ impl Windows {
                 let launch_executable = recipe
                     .as_ref()
                     .map_or(executable.as_str(), |recipe| recipe.executable.as_str());
+                ensure!(
+                    recipe
+                        .as_ref()
+                        .is_none_or(|recipe| recipe.alias_unchanged()),
+                    "Terminal alias changed before launch"
+                );
                 let process = launch(launch_executable, launch_args, cwd, *elevated)?;
                 let result = match (probe, process) {
                     (Some(probe), _process) => probe.wait(*elevated, c).and_then(|window| {
@@ -791,7 +825,20 @@ impl Windows {
                         );
                         Ok(window)
                     }),
-                    (None, Some(process)) => correlate(&before, &process, executable, *elevated, c),
+                    (None, Some(process)) => {
+                        let expected = recipe
+                            .as_ref()
+                            .map_or(executable.as_str(), |recipe| recipe.host_image());
+                        correlate(&before, &process, expected, *elevated, c).and_then(|window| {
+                            ensure!(
+                                recipe
+                                    .as_ref()
+                                    .is_none_or(|recipe| recipe.matches_host(&window.executable)),
+                                "Terminal direct launch returned a different package"
+                            );
+                            Ok(window)
+                        })
+                    }
                     (None, None) => Err(anyhow!("Application launched without observable process")),
                 };
                 let w = match result {
@@ -947,7 +994,7 @@ impl Windows {
                                     .clone(),
                             ),
                         };
-                        bridge::place(
+                        let placed = bridge::place(
                             &endpoint,
                             &tab,
                             bridge::BrowserPlacement {
@@ -958,7 +1005,12 @@ impl Windows {
                                 center: p.center,
                             },
                             c,
-                        )
+                        )?;
+                        ensure!(
+                            same_display_topology(&ds, &win::displays()?),
+                            "Native display topology changed during Chrome placement"
+                        );
+                        Ok(placed)
                     })();
                     match result {
                         Ok(mut placed) => {
@@ -1464,11 +1516,18 @@ mod mixed_workflow_tests {
             outputs: vec!["native".into(), "browser".into(), "duplicate".into()],
         };
         assert_eq!(
-            workflow_layout_targets(&selection, &outputs).unwrap(),
+            prepare_workflow_outputs(&selection, &outputs, |target| Ok(Some(target))).unwrap(),
             vec![LayoutWindow::Native(native), LayoutWindow::Browser(tab)]
         );
         selection.outputs.push("missing".into());
-        assert!(workflow_layout_targets(&selection, &outputs).is_err());
+        assert_eq!(
+            prepare_workflow_outputs(&selection, &outputs, |target| Ok(Some(target)))
+                .unwrap()
+                .len(),
+            2
+        );
+        selection.count = 3;
+        assert!(prepare_workflow_outputs(&selection, &outputs, |target| Ok(Some(target))).is_err());
     }
 }
 
@@ -1743,15 +1802,44 @@ mod recovered_audit_regressions {
     use super::*;
     #[test]
     fn bounded_preparation_skips_filtered_items_without_touching_excess() {
+        let outputs = BTreeMap::from([(
+            "a".into(),
+            Output::Windows(
+                (1..=4)
+                    .map(|handle| WindowId {
+                        handle,
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+        )]);
+        let selection = WindowSelection {
+            rule: Selection::WorkflowOutputs,
+            count: 2,
+            executable_filter: String::new(),
+            include_minimized: false,
+            outputs: vec!["a".into(), "missing".into()],
+        };
         let mut calls = Vec::new();
-        let result = prepare_limited(0..8, 2, |n| {
-            calls.push(n);
-            ensure!(n < 4, "must not prepare unselected output");
-            Ok((n % 2 == 1).then_some(n))
+        let result = prepare_workflow_outputs(&selection, &outputs, |target| {
+            let LayoutWindow::Native(id) = target else {
+                panic!("native expected")
+            };
+            calls.push(id.handle);
+            Ok((id.handle % 2 == 0).then_some(id.handle))
         })
         .unwrap();
-        assert_eq!(result, vec![1, 3]);
-        assert_eq!(calls, vec![0, 1, 2, 3]);
+        assert_eq!(result, vec![2, 4]);
+        assert_eq!(calls, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn chrome_minimized_filter_skips_or_explicitly_rejects_unsupported_state() {
+        use bridge::BrowserWindowState::*;
+        assert!(!browser_layout_eligible(Minimized, false).unwrap());
+        assert!(browser_layout_eligible(Minimized, true).is_err());
+        assert!(browser_layout_eligible(Normal, false).unwrap());
+        assert!(browser_layout_eligible(Maximized, false).is_err());
     }
 
     #[test]

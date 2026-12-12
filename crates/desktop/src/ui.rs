@@ -710,6 +710,9 @@ fn edit_action(
                     (Selection::WorkflowOutputs, "Specific workflow outputs"),
                 ],
             );
+            if selection.rule != Selection::WorkflowOutputs {
+                selection.outputs.clear();
+            }
             if selection.rule == Selection::WorkflowOutputs {
                 let mut remove = None;
                 for (i, id) in selection.outputs.iter_mut().enumerate() {
@@ -967,7 +970,10 @@ struct Desktop {
     quit_prompt: bool,
     startup_verified: Option<bool>,
     shown: bool,
-    inventory_requested: bool,
+    pending_rebind: Option<(u64, String, String, Settings)>,
+    rebind_request: u64,
+    inventory_state: InventoryState,
+    tabs_state: InventoryState,
     _tray: TrayIcon,
     open: MenuItem,
     pause: MenuItem,
@@ -1019,9 +1025,15 @@ impl Desktop {
         let draft = (*client.initial).clone();
         let paused = client.paused;
         let shown = client.visible.load(Ordering::Acquire);
-        if shown {
-            let _ = client.submit(Job::Scan);
-        }
+        let inventory_state = if shown {
+            if client.submit(Job::Scan) {
+                InventoryState::Pending
+            } else {
+                InventoryState::Failed
+            }
+        } else {
+            InventoryState::Unloaded
+        };
         Ok(Self {
             saved: client.initial.clone(),
             pending: None,
@@ -1054,7 +1066,10 @@ impl Desktop {
             quit_prompt: false,
             startup_verified: None,
             shown,
-            inventory_requested: shown,
+            pending_rebind: None,
+            rebind_request: 0,
+            inventory_state,
+            tabs_state: InventoryState::Unloaded,
             _tray: tray,
             open,
             pause,
@@ -1064,7 +1079,40 @@ impl Desktop {
             brand,
         })
     }
+    fn invalidate_windows(&mut self) {
+        self.windows.clear();
+        self.displays.clear();
+        self.icons.clear();
+        self.rebind.clear();
+        self.pending_rebind = None;
+    }
+
+    fn request_rebind(&mut self, old: String, new: String) {
+        let base = self.draft.clone();
+        self.invalidate_windows();
+        self.rebind_request = self.rebind_request.wrapping_add(1);
+        let request = self.rebind_request;
+        if self.client.submit(Job::ScanRebind(request)) {
+            self.pending_rebind = Some((request, old, new, base));
+            self.inventory_state = InventoryState::Pending;
+            self.status = t("Verifying current display topology");
+        } else {
+            self.inventory_state = InventoryState::Failed;
+            self.status = t("Action queue is full");
+        }
+    }
+
     fn submit(&mut self, job: Job) {
+        let scan = matches!(&job, Job::Scan);
+        let tabs = matches!(&job, Job::Tabs);
+        if scan {
+            self.invalidate_windows();
+            self.inventory_state = InventoryState::Pending;
+        }
+        if tabs {
+            self.tabs.clear();
+            self.tabs_state = InventoryState::Pending;
+        }
         let pending = match &job {
             Job::Apply(s) => Some(s.clone()),
             Job::Import(_) => Some(Arc::new(self.draft.clone())),
@@ -1075,6 +1123,12 @@ impl Desktop {
             return;
         }
         if !self.client.submit(job) {
+            if scan {
+                self.inventory_state = InventoryState::Failed;
+            }
+            if tabs {
+                self.tabs_state = InventoryState::Failed;
+            }
             self.status = t("Action queue is full");
         } else {
             if pending.is_some() {
@@ -1180,7 +1234,12 @@ impl Desktop {
                     self.history.insert(0, msg);
                     self.history.truncate(100);
                 }
-                Event::Inventory(w, d, icons) => {
+                Event::Inventory(request, w, d, icons) => {
+                    if !inventory_reply_matches(request, self.pending_rebind.as_ref().map(|p| p.0))
+                    {
+                        continue;
+                    }
+                    self.inventory_state = InventoryState::Ready;
                     self.windows = w;
                     self.displays = d;
                     self.rebind
@@ -1199,8 +1258,32 @@ impl Desktop {
                         });
                     }
                     self.status = t("Inventory refreshed");
+                    if let Some((_, old, new, base)) = self.pending_rebind.take() {
+                        match verified_rebind(&self.draft, &base, &self.displays, &old, &new) {
+                            Ok(candidate) => {
+                                self.draft = candidate;
+                                self.status = t("Display rebound; save changes to apply");
+                            }
+                            Err(error) => self.status = error.to_string(),
+                        }
+                    }
+                }
+                Event::InventoryFailed(request, message) => {
+                    if !inventory_reply_matches(request, self.pending_rebind.as_ref().map(|p| p.0))
+                    {
+                        continue;
+                    }
+                    self.invalidate_windows();
+                    self.inventory_state = InventoryState::Failed;
+                    self.status = t(&message);
+                }
+                Event::TabsFailed(message) => {
+                    self.tabs.clear();
+                    self.tabs_state = InventoryState::Failed;
+                    self.status = t(&message);
                 }
                 Event::Tabs(tabs) => {
+                    self.tabs_state = InventoryState::Ready;
                     self.tabs = tabs;
                     self.status = t("Browser tabs refreshed");
                 }
@@ -1247,6 +1330,12 @@ impl Desktop {
                 self.submit(Job::Tabs);
             }
         });
+        if let Some(message) = self.inventory_state.hint() {
+            ui.label(t(message));
+        }
+        if let Some(message) = self.tabs_state.hint() {
+            ui.label(format!("{}: {}", t("Browser tabs"), t(message)));
+        }
         text_field(ui, "Search actions", &mut self.filter);
         let needle = self.filter.to_lowercase();
         let filtered: Vec<_> = self
@@ -1504,6 +1593,10 @@ impl Desktop {
                 self.submit(Job::Identify);
             }
         });
+        if let Some(message) = self.inventory_state.hint() {
+            ui.label(t(message));
+            return;
+        }
         if !self.displays.is_empty() {
             let l = self.displays.iter().map(|d| d.area.x).min().unwrap_or(0);
             let top = self.displays.iter().map(|d| d.area.y).min().unwrap_or(0);
@@ -1586,17 +1679,7 @@ impl Desktop {
                     .clicked()
                 {
                     let new = value.clone();
-                    let mut candidate = self.draft.clone();
-                    match candidate
-                        .rebind_display(&id, &new)
-                        .and_then(|_| candidate.validate())
-                    {
-                        Ok(()) => {
-                            self.draft = candidate;
-                            self.status = t("Display rebound; save changes to apply");
-                        }
-                        Err(err) => self.status = err.to_string(),
-                    }
+                    self.request_rebind(id.clone(), new);
                 }
             });
         }
@@ -1803,9 +1886,7 @@ impl eframe::App for Desktop {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
             if visible {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                if !self.inventory_requested {
-                    self.inventory_requested = self.client.submit(Job::Scan);
-                }
+                self.submit(Job::Scan);
             }
             self.shown = visible;
         }
@@ -1926,6 +2007,45 @@ impl eframe::App for Desktop {
                 });
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InventoryState {
+    Unloaded,
+    Pending,
+    Ready,
+    Failed,
+}
+impl InventoryState {
+    fn hint(self) -> Option<&'static str> {
+        match self {
+            Self::Unloaded => Some("Refresh inventory to select current items"),
+            Self::Pending => Some("Refreshing inventory…"),
+            Self::Failed => Some("Inventory unavailable; refresh before selecting items"),
+            Self::Ready => None,
+        }
+    }
+}
+
+fn inventory_reply_matches(request: Option<u64>, pending: Option<u64>) -> bool {
+    request == pending
+}
+
+fn verified_rebind(
+    draft: &Settings,
+    base: &Settings,
+    displays: &[Display],
+    old: &str,
+    new: &str,
+) -> anyhow::Result<Settings> {
+    anyhow::ensure!(
+        draft == base && eligible_rebind(draft, displays, old, new),
+        "Display topology or draft changed; refresh and select again"
+    );
+    let mut candidate = draft.clone();
+    candidate.rebind_display(old, new)?;
+    candidate.validate()?;
+    Ok(candidate)
 }
 
 fn eligible_rebind(settings: &Settings, displays: &[Display], old: &str, new: &str) -> bool {
@@ -2050,5 +2170,43 @@ mod rebind_selection_tests {
         ));
         s.display_names.insert("new".into(), "Already named".into());
         assert!(!eligible_rebind(&s, &[target], "old", "new"));
+    }
+}
+
+#[cfg(test)]
+mod rebind_verification_tests {
+    use super::*;
+    #[test]
+    fn rebind_requires_fresh_eligible_inventory_and_unchanged_draft() {
+        let mut s = Settings::default();
+        s.display_names.insert("old".into(), "Desk".into());
+        let target = Display {
+            id: "new".into(),
+            ..Default::default()
+        };
+        assert!(verified_rebind(&s, &s, &[], "old", "new").is_err());
+        let actual = verified_rebind(&s, &s, std::slice::from_ref(&target), "old", "new").unwrap();
+        assert_eq!(
+            actual.display_names.get("new").map(String::as_str),
+            Some("Desk")
+        );
+        let mut changed = s.clone();
+        changed.display_names.insert("other".into(), "Other".into());
+        assert!(verified_rebind(&changed, &s, &[target], "old", "new").is_err());
+    }
+}
+
+#[cfg(test)]
+mod inventory_generation_tests {
+    use super::*;
+    #[test]
+    fn unrelated_refresh_cannot_authorize_pending_rebind() {
+        assert!(!inventory_reply_matches(None, Some(2)));
+        assert!(!inventory_reply_matches(Some(1), Some(2)));
+        assert!(!inventory_reply_matches(Some(2), None));
+        assert!(inventory_reply_matches(Some(2), Some(2)));
+        assert!(inventory_reply_matches(None, None));
+        assert!(InventoryState::Failed.hint().is_some());
+        assert!(InventoryState::Ready.hint().is_none());
     }
 }
