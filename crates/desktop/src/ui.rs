@@ -458,7 +458,7 @@ fn action_picker(ui: &mut Ui, id: &str, value: &mut String, s: &Settings) {
         .actions
         .iter()
         .find(|a| &a.id == value)
-        .map(|a| a.name.clone())
+        .map(|a| preview_name(&a.name))
         .unwrap_or_else(|| t("Select action"));
     egui::ComboBox::from_id_salt(id)
         .selected_text(title)
@@ -466,26 +466,35 @@ fn action_picker(ui: &mut Ui, id: &str, value: &mut String, s: &Settings) {
         .show_ui(ui, |ui| {
             for a in &s.actions {
                 if !matches!(a.action, Action::Workflow { .. }) {
-                    ui.selectable_value(value, a.id.clone(), &a.name);
+                    ui.selectable_value(value, a.id.clone(), preview_name(&a.name));
                 }
             }
         });
 }
 #[derive(Default)]
 struct NameSearch {
+    normalized: Option<Vec<String>>,
     query: Option<String>,
     indices: Vec<usize>,
 }
 impl NameSearch {
     fn invalidate(&mut self) {
+        self.normalized = None;
         self.query = None;
     }
     fn matching<'a>(&mut self, query: &str, names: impl Iterator<Item = &'a str>) -> &[usize] {
+        let normalized = self
+            .normalized
+            .get_or_insert_with(|| names.map(str::to_lowercase).collect());
         if self.query.as_deref() != Some(query) {
             let needle = query.to_lowercase();
-            self.indices = names.enumerate().filter_map(|(i, name)|
-                (needle.is_empty() || name.to_lowercase().contains(&needle)).then_some(i)
-            ).collect();
+            self.indices = normalized
+                .iter()
+                .enumerate()
+                .filter_map(|(i, name)| {
+                    (needle.is_empty() || name.contains(&needle)).then_some(i)
+                })
+                .collect();
             self.query = Some(query.to_owned());
         }
         &self.indices
@@ -665,6 +674,7 @@ fn edit_action(
                 *p = None;
             }
             if !*system {
+                let previous_mode = mode.clone();
                 combo(
                     ui,
                     "browser_mode",
@@ -678,7 +688,10 @@ fn edit_action(
                         (BrowserMode::FocusOrOpen, "Focus exact URL or open"),
                     ],
                 );
-                if !matches!(mode, BrowserMode::FocusOnly | BrowserMode::FocusOrOpen) && selected.take().is_some() {
+                if previous_mode != *mode
+                    && !matches!(mode, BrowserMode::FocusOnly | BrowserMode::FocusOrOpen)
+                    && selected.take().is_some()
+                {
                     ui.label(t("Pinned tab cleared for the selected creation policy"));
                 }
                 if *mode == BrowserMode::FocusOrOpen {
@@ -727,7 +740,10 @@ fn edit_action(
                             if ui
                                 .selectable_label(
                                     selected.as_ref().is_some_and(|x| {
-                                        x.tab == tab.tab && x.profile == tab.profile
+                                        x.tab == tab.tab
+                                            && x.profile == tab.profile
+                                            && x.session == tab.session
+                                            && x.window == tab.window
                                     }),
                                     &tab.url,
                                 )
@@ -1000,12 +1016,37 @@ fn edit_action(
         }
     }
 }
+#[derive(Clone)]
+enum PendingSettings {
+    Save(Arc<Settings>),
+    Import(Arc<Settings>),
+}
+impl PendingSettings {
+    fn submitted_draft(&self) -> &Settings {
+        match self {
+            Self::Save(draft) | Self::Import(draft) => draft,
+        }
+    }
+}
+fn adopt_committed_draft(
+    draft: &mut Settings,
+    pending: Option<&PendingSettings>,
+    committed: &Settings,
+) -> bool {
+    if pending.is_some_and(|p| p.submitted_draft() == draft) {
+        if draft != committed {
+            *draft = committed.clone();
+            return true;
+        }
+    }
+    false
+}
 struct Desktop {
     client: Client,
     draft: Settings,
     saved: Arc<Settings>,
-    pending: Option<Arc<Settings>>,
-    import_confirm: Option<PathBuf>,
+    pending: Option<PendingSettings>,
+    import_confirm: Option<(PathBuf, Arc<Settings>)>,
     action_search: NameSearch,
     snippet_search: NameSearch,
     page: usize,
@@ -1216,8 +1257,8 @@ impl Desktop {
             return;
         }
         let pending = match &job {
-            Job::Apply(s) => Some(s.clone()),
-            Job::Import(_) => Some(Arc::new(self.draft.clone())),
+            Job::Apply(s) => Some(PendingSettings::Save(s.clone())),
+            Job::Import(_) => Some(PendingSettings::Import(Arc::new(self.draft.clone()))),
             _ => None,
         };
         if pending.is_some() && self.pending.is_some() {
@@ -1299,9 +1340,7 @@ impl Desktop {
                 Event::Applied(s) => {
                     self.action_search.invalidate();
                     self.snippet_search.invalidate();
-                    if self.pending.as_deref() == Some(&self.draft) && self.draft != *s {
-                        self.draft = (*s).clone();
-                    }
+                    adopt_committed_draft(&mut self.draft, self.pending.as_ref(), &s);
                     self.pending = None;
                     self.saved = s;
                     if self.quit_pending && self.dirty() {
@@ -1360,6 +1399,8 @@ impl Desktop {
                         match verified_rebind(&self.draft, &base, &self.displays, &old, &new) {
                             Ok(candidate) => {
                                 self.draft = candidate;
+                                self.action_search.invalidate();
+                                self.snippet_search.invalidate();
                                 self.status = t("Display rebound; save changes to apply");
                             }
                             Err(error) => self.status = error.to_string(),
@@ -1573,7 +1614,7 @@ impl Desktop {
             a.name = format!("{} · {}", a.name, t("Copy"));
             self.action = Some(a.id.clone());
             self.action_search.invalidate();
-                self.draft.actions.push(a);
+            self.draft.actions.push(a);
         }
         if delete {
             self.action_search.invalidate();
@@ -1884,7 +1925,7 @@ impl Desktop {
             {
                 let path = PathBuf::from(&self.path);
                 if self.dirty() {
-                    self.import_confirm = Some(path);
+                    self.import_confirm = Some((path, Arc::new(self.draft.clone())));
                 } else {
                     self.submit(Job::Import(path));
                 }
@@ -2065,10 +2106,15 @@ impl eframe::App for Desktop {
                     self.submit(Job::Apply(Arc::new(self.draft.clone())));
                 }
                 if ui
-                    .add_enabled(dirty, egui::Button::new(t("Discard changes")))
+                    .add_enabled(
+                        dirty && self.pending.is_none(),
+                        egui::Button::new(t("Discard changes")),
+                    )
                     .clicked()
                 {
                     self.draft = (*self.saved).clone();
+                    self.action_search.invalidate();
+                    self.snippet_search.invalidate();
                 }
             });
             if !wide {
@@ -2120,14 +2166,24 @@ impl eframe::App for Desktop {
                 });
         });
         self.recorder(ctx);
-        if self.import_confirm.is_some() {
+        if let Some((_, confirmed_draft)) = &self.import_confirm {
+            let unchanged = confirmed_draft.as_ref() == &self.draft;
             let mut decision = None;
             egui::Window::new(t("Confirm import"))
                 .collapsible(false).resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.label(t("Import replaces unsaved changes. Cancel to save them first."));
-                    if ui.add_enabled(self.pending.is_none(), egui::Button::new(t("Discard draft and import"))).clicked() {
+                    if !unchanged {
+                        ui.label(t("Draft changed; cancel and confirm the import again."));
+                    }
+                    if ui
+                        .add_enabled(
+                            unchanged && self.pending.is_none(),
+                            egui::Button::new(t("Discard draft and import")),
+                        )
+                        .clicked()
+                    {
                         decision = Some(true);
                     }
                     if ui.button(t("Cancel")).clicked() {
@@ -2135,9 +2191,10 @@ impl eframe::App for Desktop {
                     }
                 });
             if let Some(confirm) = decision {
-                let path = self.import_confirm.take();
-                if let Some(path) = path.filter(|_| confirm) {
-                    self.submit(Job::Import(path));
+                if let Some((path, draft)) = self.import_confirm.take() {
+                    if confirm && draft.as_ref() == &self.draft {
+                        self.submit(Job::Import(path));
+                    }
                 }
             }
         }
@@ -2393,9 +2450,68 @@ mod search_cache_tests {
         let mut cache = NameSearch::default();
         let names = ["First", "Действие", "third"];
         assert_eq!(cache.matching("ДЕЙ", names.iter().copied()), &[1]);
-        assert_eq!(cache.matching("ДЕЙ", std::iter::from_fn(|| panic!("must not scan"))), &[1]);
+        assert_eq!(
+            cache.matching("ДЕЙ", std::iter::from_fn(|| panic!("must not scan"))),
+            &[1]
+        );
+        assert_eq!(
+            cache.matching("third", std::iter::from_fn(|| panic!("must not normalize again"))),
+            &[2]
+        );
         cache.invalidate();
         assert_eq!(cache.matching("ДЕЙ", ["new"].into_iter()), &[]);
         assert_eq!(preview_name(&"🦀".repeat(1000)).chars().count(), 101);
+    }
+}
+
+#[cfg(test)]
+mod settings_transaction_regressions {
+    use super::*;
+
+    #[test]
+    fn import_adopts_only_the_confirmed_draft_and_keeps_later_edits() {
+        let original = Settings::default();
+        let mut draft = original.clone();
+        draft.theme = Theme::Dark;
+        let pending = PendingSettings::Import(Arc::new(draft.clone()));
+        let mut imported = original;
+        imported.autostart = true;
+        let mut unchanged = draft.clone();
+        assert!(adopt_committed_draft(&mut unchanged, Some(&pending), &imported));
+        assert_eq!(unchanged, imported);
+        draft.theme = Theme::Light;
+        let later = draft.clone();
+        assert!(!adopt_committed_draft(&mut draft, Some(&pending), &imported));
+        assert_eq!(draft, later);
+        assert!(!adopt_committed_draft(&mut draft, None, &imported));
+        assert_eq!(draft, later);
+    }
+
+    #[test]
+    fn save_ack_never_replaces_newer_draft() {
+        let mut draft = Settings::default();
+        let submitted = Arc::new(draft.clone());
+        let pending = PendingSettings::Save(submitted.clone());
+        draft.autostart = true;
+        assert!(!adopt_committed_draft(&mut draft, Some(&pending), &submitted));
+        assert!(draft.autostart);
+    }
+
+    #[test]
+    fn large_unicode_inventory_is_cached_across_queries() {
+        let names: Vec<_> = (0..1000)
+            .map(|i| format!("{i} {}", "Действие🦀".repeat(256)))
+            .collect();
+        let mut cache = NameSearch::default();
+        assert_eq!(
+            cache.matching("ДЕЙСТВИЕ", names.iter().map(String::as_str)).len(),
+            1000
+        );
+        assert_eq!(
+            cache.matching("999 ", std::iter::from_fn(|| panic!("must not scan"))),
+            &[999]
+        );
+        cache.invalidate();
+        assert_eq!(cache.matching("", ["new"].into_iter()), &[0]);
     }
 }

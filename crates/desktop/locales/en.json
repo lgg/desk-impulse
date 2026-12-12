@@ -203,5 +203,6 @@
   "Discard draft and import": "Discard draft and import",
   "Oversized argument retained; remove or replace it before running": "Oversized argument retained; remove or replace it before running",
   "Layout does not fit the requested count or preview work area": "Layout does not fit the requested count or preview work area",
-  "Clear": "Clear"
+  "Clear": "Clear",
+  "Draft changed; cancel and confirm the import again.": "Draft changed; cancel and confirm the import again."
 }

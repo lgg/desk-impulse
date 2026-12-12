@@ -687,3 +687,74 @@ mod revision_tests {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[cfg(test)]
+mod staged_revision_regressions {
+    use super::*;
+
+    fn root() -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "deskimpulse-staged-revision-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn deletion_or_external_backup_change_refuses_save() {
+        let root = root();
+        let path = root.join("settings.json");
+        let bytes = serde_json::to_vec(&Settings::default()).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let mut revision = DiskRevision::capture(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(save_checked(&path, &Settings::default(), &mut revision, |_, _| {
+            panic!("must not replace after deletion")
+        })
+        .unwrap_err()
+        .is::<SettingsConflict>());
+        fs::write(&path, &bytes).unwrap();
+        fs::write(backup_path(&path), &bytes).unwrap();
+        assert!(save_checked(&path, &Settings::default(), &mut revision, |_, _| {
+            panic!("must not replace external backup")
+        })
+        .unwrap_err()
+        .is::<SettingsConflict>());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn external_write_between_backup_and_primary_publication_is_preserved() {
+        let root = root();
+        let path = root.join("settings.json");
+        let original = serde_json::to_vec(&Settings::default()).unwrap();
+        fs::write(&path, &original).unwrap();
+        let mut revision = DiskRevision::capture(&path).unwrap();
+        let external = Settings {
+            theme: crate::Theme::Light,
+            ..Settings::default()
+        };
+        let external_bytes = serde_json::to_vec(&external).unwrap();
+        let candidate = Settings {
+            theme: crate::Theme::Dark,
+            ..Settings::default()
+        };
+        let err = save_checked(&path, &candidate, &mut revision, |from, to| {
+            assert_eq!(to, backup_path(&path));
+            fs::rename(from, to)?;
+            fs::write(&path, &external_bytes)?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.is::<SettingsConflict>());
+        assert_eq!(fs::read(&path).unwrap(), external_bytes);
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), original);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
