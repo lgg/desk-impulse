@@ -798,7 +798,10 @@ fn startup_command(exe: &std::ffi::OsStr) -> Result<std::ffi::OsString> {
     value.push("\" --tray");
     use std::os::windows::ffi::OsStrExt;
     if value.encode_wide().count() > 260 {
-        return Err(SettingsValidation("Autostart command exceeds Windows Run length limit".into()).into());
+        return Err(SettingsValidation(
+            "Autostart command exceeds Windows Run length limit".into(),
+        )
+        .into());
     }
     Ok(value)
 }
@@ -1293,7 +1296,11 @@ fn endpoint_path() -> Result<PathBuf> {
     Ok(bridge::ipc_dir()?.join("instance.json"))
 }
 fn action_inventory(s: &Settings) -> Value {
-    json!(s.actions.iter().map(|a| json!({"id":a.id,"name":a.name})).collect::<Vec<_>>())
+    json!(s
+        .actions
+        .iter()
+        .map(|a| json!({"id":a.id,"name":a.name}))
+        .collect::<Vec<_>>())
 }
 
 const INVENTORY_CHUNK: usize = 128 * 1024;
@@ -1329,7 +1336,9 @@ fn inventory_page(data: &str, offset: usize, revision: u64) -> Result<Value> {
     while !data.is_char_boundary(end) {
         end -= 1;
     }
-    Ok(json!({"revision":revision,"offset":offset,"next":end,"done":end==data.len(),"chunk":&data[offset..end]}))
+    Ok(
+        json!({"revision":revision,"offset":offset,"next":end,"done":end==data.len(),"chunk":&data[offset..end]}),
+    )
 }
 
 fn local_server(
@@ -1606,9 +1615,10 @@ fn remote(body: Value) -> Result<Value> {
     if body["op"] != "list" || !e.supports_paged_inventory() {
         return bridge::send(&e, body, timeout);
     }
-    collect_inventory(Instant::now() + Duration::from_secs(30), |body, remaining| {
-        bridge::send(&e, body, remaining.min(timeout))
-    })
+    collect_inventory(
+        Instant::now() + Duration::from_secs(30),
+        |body, remaining| bridge::send(&e, body, remaining.min(timeout)),
+    )
 }
 
 fn collect_inventory(
@@ -2641,7 +2651,11 @@ mod inventory_page_tests {
     #[test]
     fn large_unicode_inventory_is_lossless_and_every_page_fits() {
         let mut settings = Settings::default();
-        settings.actions.push(ActionSpec { id: "large".into(), name: "🦀\\\"".repeat(300000), action: Action::Undo });
+        settings.actions.push(ActionSpec {
+            id: "large".into(),
+            name: "🦀\\\"".repeat(300000),
+            action: Action::Undo,
+        });
         let mut cache = ActionInventoryCache::default();
         let data = cache.snapshot(&settings, 2).unwrap();
         assert!(Arc::ptr_eq(&data, &cache.snapshot(&settings, 2).unwrap()));
@@ -2653,9 +2667,14 @@ mod inventory_page_tests {
             assert!(serde_json::to_vec(&reply).unwrap().len() < bridge::MAX);
             rebuilt.push_str(page["chunk"].as_str().unwrap());
             offset = page["next"].as_u64().unwrap() as usize;
-            if page["done"] == true { break; }
+            if page["done"] == true {
+                break;
+            }
         }
-        assert_eq!(serde_json::from_str::<Value>(&rebuilt).unwrap(), action_inventory(&settings));
+        assert_eq!(
+            serde_json::from_str::<Value>(&rebuilt).unwrap(),
+            action_inventory(&settings)
+        );
     }
 }
 
@@ -2667,9 +2686,15 @@ mod startup_length_tests {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
         let overhead = "\"\" --tray".encode_utf16().count();
-        let name = "a".repeat(260-overhead);
-        assert_eq!(startup_command(OsStr::new(&name)).unwrap().encode_wide().count(), 260);
-        assert!(startup_command(OsStr::new(&(name+"a"))).is_err());
+        let name = "a".repeat(260 - overhead);
+        assert_eq!(
+            startup_command(OsStr::new(&name))
+                .unwrap()
+                .encode_wide()
+                .count(),
+            260
+        );
+        assert!(startup_command(OsStr::new(&(name + "a"))).is_err());
         assert!(startup_command(OsStr::new(&"🦀".repeat(130))).is_err());
     }
 }
@@ -2691,23 +2716,16 @@ mod inventory_transport_regressions {
         let mut cache = ActionInventoryCache::default();
         let data = cache.snapshot(&settings, 8).unwrap();
         let mut pages = 0;
-        let result = collect_inventory(
-            Instant::now() + Duration::from_secs(10),
-            |request, _| {
-                assert_eq!(request["op"], "list_page");
-                if pages == 0 {
-                    assert!(request["revision"].is_null());
-                } else {
-                    assert_eq!(request["revision"], 8);
-                }
-                pages += 1;
-                inventory_page(
-                    &data,
-                    request["offset"].as_u64().unwrap() as usize,
-                    8,
-                )
-            },
-        )
+        let result = collect_inventory(Instant::now() + Duration::from_secs(10), |request, _| {
+            assert_eq!(request["op"], "list_page");
+            if pages == 0 {
+                assert!(request["revision"].is_null());
+            } else {
+                assert_eq!(request["revision"], 8);
+            }
+            pages += 1;
+            inventory_page(&data, request["offset"].as_u64().unwrap() as usize, 8)
+        })
         .unwrap();
         assert!(pages > 1);
         assert_eq!(result, action_inventory(&settings));
@@ -2726,11 +2744,12 @@ mod inventory_transport_regressions {
                 second,
             ]
             .into_iter();
-            assert!(collect_inventory(
-                Instant::now() + Duration::from_secs(1),
-                |_, _| Ok(replies.next().unwrap()),
-            )
-            .is_err());
+            assert!(
+                collect_inventory(Instant::now() + Duration::from_secs(1), |_, _| Ok(replies
+                    .next()
+                    .unwrap()),)
+                .is_err()
+            );
         }
         assert!(collect_inventory(Instant::now(), |_, _| panic!("expired")).is_err());
     }

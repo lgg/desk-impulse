@@ -102,8 +102,7 @@ impl NativeUndo {
         mut observe: impl FnMut(&WindowId) -> Option<Window>,
         mutate: impl FnOnce(&Window, &Window) -> (bool, bool),
     ) -> (bool, bool) {
-        let Some(current) = observe(&self.original.id).filter(|w| w.id == self.original.id)
-        else {
+        let Some(current) = observe(&self.original.id).filter(|w| w.id == self.original.id) else {
             return (false, false);
         };
         // Do not discard an unconfirmed asynchronous operation merely because
@@ -125,9 +124,7 @@ impl NativeUndo {
             return (false, false);
         };
         match native_transition(expected, observe, |before| mutate(before, &self.original)) {
-            NativeTransition::Observed { matched, actual } => {
-                self.observe_restore(matched, actual)
-            }
+            NativeTransition::Observed { matched, actual } => self.observe_restore(matched, actual),
             NativeTransition::Unknown { confirmed } => {
                 self.applied = None;
                 self.confirmed_guard = confirmed.then(|| self.original.clone());
@@ -168,16 +165,19 @@ fn native_move(
             let guard = if confirmed && rect.valid() {
                 let center = [rect.x + rect.w / 2, rect.y + rect.h / 2];
                 let mut targets = displays.iter().filter(|d| d.area.contains(center));
-                targets.next().filter(|_| targets.next().is_none()).map(|d| {
-                    let mut expected = original.clone();
-                    expected.rect = rect;
-                    expected.display = d.id.clone();
-                    if !preserve {
-                        expected.minimized = false;
-                        expected.maximized = false;
-                    }
-                    expected
-                })
+                targets
+                    .next()
+                    .filter(|_| targets.next().is_none())
+                    .map(|d| {
+                        let mut expected = original.clone();
+                        expected.rect = rect;
+                        expected.display = d.id.clone();
+                        if !preserve {
+                            expected.minimized = false;
+                            expected.maximized = false;
+                        }
+                        expected
+                    })
             } else {
                 None
             };
@@ -390,7 +390,8 @@ fn group_snapshot(
         snapshot
             .iter()
             .filter(|current| current.id == anchor.id && current.display == anchor.display)
-            .count() == 1,
+            .count()
+            == 1,
         "Group anchor moved or disappeared before selection"
     );
     Ok(snapshot
@@ -517,7 +518,9 @@ fn launch(exe: &str, args: &[String], cwd: &str, elevated: bool) -> Result<Optio
         return Ok(win::shell(exe, args, cwd, true)?.map(Launched::Shell));
     }
     let executable = win::resolve_executable(exe)?;
-    let resolved = executable.to_str().ok_or_else(|| anyhow!("Executable path is not representable"))?;
+    let resolved = executable
+        .to_str()
+        .ok_or_else(|| anyhow!("Executable path is not representable"))?;
     win::validate_command_line(resolved, args)?;
     let mut cmd = Command::new(executable);
     cmd.args(args);
@@ -718,9 +721,7 @@ impl Windows {
         }
         let unknown = undo
             .iter()
-            .filter(|entry| {
-                matches!(entry, UndoEntry::Native(entry) if entry.applied.is_none())
-            })
+            .filter(|entry| matches!(entry, UndoEntry::Native(entry) if entry.applied.is_none()))
             .count();
         let changed = undo.len().saturating_sub(unknown);
         let status = c.check().err().unwrap_or(if unknown > 0 {
@@ -736,7 +737,13 @@ impl Windows {
                 verified.len()
             ),
         )
-        .with_layout(LayoutSummary { verified: verified.len(), changed, failed: fail, remaining: 0, unknown })
+        .with_layout(LayoutSummary {
+            verified: verified.len(),
+            changed,
+            failed: fail,
+            remaining: 0,
+            unknown,
+        })
         .with_output(Output::Windows(verified));
         if unknown > 0 {
             outcome = outcome.with_diagnostic(DiagnosticCode::LayoutOutcomeUnknown);
@@ -1065,7 +1072,13 @@ impl Windows {
                 let launch_args = probe
                     .as_ref()
                     .map_or(args.as_slice(), |probe| probe.args.as_slice());
-                let resolved_launch = direct_path.as_ref().map(|path| path.to_str().ok_or_else(|| anyhow!("Resolved executable path is not representable"))).transpose()?;
+                let resolved_launch = direct_path
+                    .as_ref()
+                    .map(|path| {
+                        path.to_str()
+                            .ok_or_else(|| anyhow!("Resolved executable path is not representable"))
+                    })
+                    .transpose()?;
                 let launch_executable = recipe.as_ref().map_or_else(
                     || resolved_launch.unwrap_or(executable.as_str()),
                     |recipe| recipe.executable.as_str(),
@@ -1112,7 +1125,10 @@ impl Windows {
                                         "Direct Terminal process image could not be verified"
                                     );
                                 }
-                                actual.to_str().ok_or_else(|| anyhow!("Process path is not representable"))?.to_owned()
+                                actual
+                                    .to_str()
+                                    .ok_or_else(|| anyhow!("Process path is not representable"))?
+                                    .to_owned()
                             }
                         };
                         correlate(&before, &process, &expected, *elevated, c).and_then(|window| {
@@ -1258,8 +1274,12 @@ impl Windows {
                         let target_id = match &p.display {
                             DisplayTarget::Existing => None,
                             DisplayTarget::Named(id) => Some(id.clone()),
-                            DisplayTarget::Cursor => Some(captured_target(&ds, ctx.cursor_display.as_ref())?.id),
-                            DisplayTarget::Foreground => Some(captured_target(&ds, ctx.foreground_display.as_ref())?.id),
+                            DisplayTarget::Cursor => {
+                                Some(captured_target(&ds, ctx.cursor_display.as_ref())?.id)
+                            }
+                            DisplayTarget::Foreground => {
+                                Some(captured_target(&ds, ctx.foreground_display.as_ref())?.id)
+                            }
                             DisplayTarget::Primary => Some(
                                 ds.iter()
                                     .find(|d| d.primary)
@@ -1460,11 +1480,13 @@ impl Windows {
                 }
                 remaining.reverse();
                 let count = remaining.len();
-                let unknown = remaining.iter().filter(|entry|
-                    match entry {
+                let unknown = remaining
+                    .iter()
+                    .filter(|entry| match entry {
                         UndoEntry::Browser(entry) => entry.applied.is_none(),
                         UndoEntry::Native(entry) => entry.applied.is_none(),
-                    }).count();
+                    })
+                    .count();
                 batch.entries = remaining;
                 if count == 0 {
                     self.undo = None;
@@ -1476,7 +1498,14 @@ impl Windows {
                         layout_status(restored + changed, count)
                     }),
                     format!("{restored} restored; {count} remaining; {unknown} unverified"),
-                ).with_layout(LayoutSummary { verified: restored, changed, failed: 0, remaining: count, unknown });
+                )
+                .with_layout(LayoutSummary {
+                    verified: restored,
+                    changed,
+                    failed: 0,
+                    remaining: count,
+                    unknown,
+                });
                 if unknown > 0 {
                     outcome = outcome.with_diagnostic(DiagnosticCode::LayoutOutcomeUnknown);
                 }
@@ -1560,7 +1589,7 @@ impl Platform for Windows {
                     out = out.with_diagnostic(DiagnosticCode::BrowserOutcomeUnknown);
                 }
                 out
-            },
+            }
         };
         if matches!(outcome.status, Status::Partial | Status::Failed)
             && outcome.diagnostic.is_none()
@@ -1929,8 +1958,10 @@ mod native_undo_tests {
         let before = window(0);
         let actual = window(40);
         let mut observations = [before.clone(), actual.clone()].into_iter();
-        let NativeTransition::Observed { matched, actual: after } =
-            native_transition(&before, |_| observations.next(), |_| (false, true))
+        let NativeTransition::Observed {
+            matched,
+            actual: after,
+        } = native_transition(&before, |_| observations.next(), |_| (false, true))
         else {
             panic!("expected observed partial mutation");
         };
@@ -2007,19 +2038,15 @@ mod native_undo_tests {
             }),
         ]
         .into_iter();
-        assert!(
-            matches!(
-                native_transition(&before, |_| observations.next().flatten(), |_| (true, true)),
-                NativeTransition::Unknown { confirmed: true }
-            )
-        );
+        assert!(matches!(
+            native_transition(&before, |_| observations.next().flatten(), |_| (true, true)),
+            NativeTransition::Unknown { confirmed: true }
+        ));
         let mut observations = [Some(before.clone()), None].into_iter();
-        assert!(
-            matches!(
-                native_transition(&before, |_| observations.next().flatten(), |_| (true, true)),
-                NativeTransition::Unknown { confirmed: true }
-            )
-        );
+        assert!(matches!(
+            native_transition(&before, |_| observations.next().flatten(), |_| (true, true)),
+            NativeTransition::Unknown { confirmed: true }
+        ));
     }
     #[test]
     fn partial_native_restore_updates_retry_guard() {
@@ -2375,15 +2402,26 @@ mod snapshot_guard_regressions {
     #[test]
     fn moved_anchor_cannot_select_an_unrelated_group() {
         let anchor = Window {
-            id: WindowId { handle: 1, generation: 1, ..Default::default() },
+            id: WindowId {
+                handle: 1,
+                generation: 1,
+                ..Default::default()
+            },
             display: "left".into(),
             ..Default::default()
         };
         let other = Window {
-            id: WindowId { handle: 2, generation: 1, ..Default::default() },
+            id: WindowId {
+                handle: 2,
+                generation: 1,
+                ..Default::default()
+            },
             ..anchor.clone()
         };
-        let moved = Window { display: "right".into(), ..anchor.clone() };
+        let moved = Window {
+            display: "right".into(),
+            ..anchor.clone()
+        };
         assert!(group_snapshot(vec![moved, other.clone()], &anchor, true).is_err());
         assert!(group_snapshot(vec![other.clone()], &anchor, true).is_err());
         assert!(group_snapshot(vec![anchor.clone(), anchor.clone()], &anchor, true).is_err());
@@ -2398,13 +2436,27 @@ mod snapshot_guard_regressions {
         let original = Display {
             id: "monitor".into(),
             dpi: 96,
-            work: Rect { x: 0, y: 0, w: 1920, h: 1040 },
+            work: Rect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
             ..Default::default()
         };
         assert!(captured_target(std::slice::from_ref(&original), Some(&original)).is_ok());
-        let dpi = Display { dpi: 144, ..original.clone() };
+        let dpi = Display {
+            dpi: 144,
+            ..original.clone()
+        };
         assert!(captured_target(&[dpi], Some(&original)).is_err());
-        let work = Display { work: Rect { h: 1000, ..original.work }, ..original.clone() };
+        let work = Display {
+            work: Rect {
+                h: 1000,
+                ..original.work
+            },
+            ..original.clone()
+        };
         assert!(captured_target(&[work], Some(&original)).is_err());
     }
 }

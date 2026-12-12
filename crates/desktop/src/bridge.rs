@@ -328,21 +328,48 @@ struct Inventory {
 }
 fn browser_inventory(endpoint: &Endpoint, c: &Control<'_>) -> Result<Vec<TabId>> {
     if !endpoint.paged_inventory {
-        return Ok(serde_json::from_value(send_control(endpoint, json!({"op":"list"}), c)?)?);
+        return Ok(serde_json::from_value(send_control(
+            endpoint,
+            json!({"op":"list"}),
+            c,
+        )?)?);
     }
     let mut snapshot: Option<String> = None;
     let mut offset = 0usize;
     let mut data = String::new();
     loop {
-        let page = send_control(endpoint, json!({"op":"list_page","snapshot":snapshot,"offset":offset}), c)?;
-        let id = page["snapshot"].as_str().filter(|s| safe_id(s)).ok_or_else(|| anyhow!("Invalid inventory snapshot ID"))?;
-        ensure!(snapshot.as_deref().is_none_or(|previous| previous == id), "Inventory snapshot changed");
-        ensure!(page["offset"].as_u64() == Some(offset as u64), "Inventory page offset changed");
-        let chunk = page["chunk"].as_str().ok_or_else(|| anyhow!("Invalid inventory page"))?;
+        let page = send_control(
+            endpoint,
+            json!({"op":"list_page","snapshot":snapshot,"offset":offset}),
+            c,
+        )?;
+        let id = page["snapshot"]
+            .as_str()
+            .filter(|s| safe_id(s))
+            .ok_or_else(|| anyhow!("Invalid inventory snapshot ID"))?;
+        ensure!(
+            snapshot.as_deref().is_none_or(|previous| previous == id),
+            "Inventory snapshot changed"
+        );
+        ensure!(
+            page["offset"].as_u64() == Some(offset as u64),
+            "Inventory page offset changed"
+        );
+        let chunk = page["chunk"]
+            .as_str()
+            .ok_or_else(|| anyhow!("Invalid inventory page"))?;
         let length = chunk.encode_utf16().count();
-        ensure!(length > 0 && length <= 65536 && data.len().saturating_add(chunk.len()) <= 32 * 1024 * 1024, "Inventory page or aggregate exceeds limits");
+        ensure!(
+            length > 0
+                && length <= 65536
+                && data.len().saturating_add(chunk.len()) <= 32 * 1024 * 1024,
+            "Inventory page or aggregate exceeds limits"
+        );
         offset += length;
-        ensure!(page["next"].as_u64() == Some(offset as u64), "Invalid inventory continuation");
+        ensure!(
+            page["next"].as_u64() == Some(offset as u64),
+            "Invalid inventory continuation"
+        );
         data.push_str(chunk);
         match page["done"].as_bool() {
             Some(true) => return Ok(serde_json::from_str(&data)?),
@@ -373,8 +400,7 @@ fn inventory(es: &[Endpoint], profile: Option<&str>, c: &Control<'_>) -> Result<
                 let session = tabs.first().map(|tab| tab.session.as_str());
                 for tab in &tabs {
                     ensure!(
-                        Some(tab.session.as_str()) == session
-                            && identities.insert(tab.tab),
+                        Some(tab.session.as_str()) == session && identities.insert(tab.tab),
                         "Browser inventory has inconsistent session or duplicate tab identity"
                     );
                     total_bytes = total_bytes.saturating_add(
@@ -511,7 +537,8 @@ fn action_from_endpoints(
                 && result.session == t.session
                 && result.tab == t.tab
                 && result.window == t.window
-                && exact_url(&result.url, &t.url)) {
+                && exact_url(&result.url, &t.url))
+            {
                 return Err(BrowserMutationUnknown.into());
             }
             return Ok((result, e.clone()));
@@ -556,7 +583,8 @@ fn action_from_endpoints(
         && safe_id(&result.session)
         && result.tab >= 0
         && result.window >= 0
-        && exact_url(&result.url, url)) {
+        && exact_url(&result.url, url))
+    {
         return Err(BrowserMutationUnknown.into());
     }
     Ok((result, e.clone()))
@@ -1236,7 +1264,10 @@ pub fn native_host(origin: &str) -> Result<()> {
             Ok(v) if !disconnected.load(std::sync::atomic::Ordering::Acquire) => (v, false),
             _ => {
                 let _ = send_native(json!({"op":"cancel","request":id}));
-                (json!({"ok":false,"error":"Browser response missing, expired or invalid"}), true)
+                (
+                    json!({"ok":false,"error":"Browser response missing, expired or invalid"}),
+                    true,
+                )
             }
         };
         let reply = json!({"token":endpoint.token,"ok":response["ok"],"result":response["result"],"error":response["error"]});
@@ -1541,20 +1572,34 @@ mod response_contract_tests {
     fn queued_wrong_or_expired_response_cannot_extend_deadline() {
         let (tx, rx) = mpsc::channel();
         tx.send(json!({"request":"old","ok":true})).unwrap();
-        assert!(
-            matching_response(&rx, "current", Instant::now() + Duration::from_secs(1), || Ok(())).is_err()
-        );
+        assert!(matching_response(
+            &rx,
+            "current",
+            Instant::now() + Duration::from_secs(1),
+            || Ok(())
+        )
+        .is_err());
         tx.send(json!({"request":"current","ok":true})).unwrap();
         assert!(matching_response(&rx, "current", Instant::now(), || Ok(())).is_err());
-        assert!(matching_response(&rx, "current", Instant::now() + Duration::from_secs(1), || Ok(())).is_ok());
+        assert!(matching_response(
+            &rx,
+            "current",
+            Instant::now() + Duration::from_secs(1),
+            || Ok(())
+        )
+        .is_ok());
     }
     #[test]
     fn malformed_reply_is_not_a_valid_completion() {
         let (tx, rx) = mpsc::channel();
         tx.send(json!({"request":"current","ok":"true"})).unwrap();
-        assert!(
-            matching_response(&rx, "current", Instant::now() + Duration::from_secs(1), || Ok(())).is_err()
-        );
+        assert!(matching_response(
+            &rx,
+            "current",
+            Instant::now() + Duration::from_secs(1),
+            || Ok(())
+        )
+        .is_err());
     }
 }
 
@@ -1906,21 +1951,34 @@ mod mutation_phase_tests {
             json!({"phase":"observed","tab":{}}),
             json!({"phase":"unexpected"}),
         ] {
-            assert!(decode_mutation(response).unwrap_err().is::<BrowserMutationUnknown>());
+            assert!(decode_mutation(response)
+                .unwrap_err()
+                .is::<BrowserMutationUnknown>());
         }
         let tab = json!({"profile":"profile","session":"session","window":3,"tab":1,"url":"https://example.com/"});
         assert_eq!(decode_mutation(tab.clone()).unwrap().tab, 1);
-        assert_eq!(decode_mutation(json!({"phase":"observed","tab":tab})).unwrap().window, 3);
+        assert_eq!(
+            decode_mutation(json!({"phase":"observed","tab":tab}))
+                .unwrap()
+                .window,
+            3
+        );
     }
 
     #[test]
     fn response_wait_observes_client_disconnect_before_deadline() {
         let (_tx, rx) = mpsc::channel();
         let mut probes = 0;
-        let error = matching_response(&rx, "request", Instant::now() + Duration::from_secs(2), || {
-            probes += 1;
-            bail!("client disconnected")
-        }).unwrap_err();
+        let error = matching_response(
+            &rx,
+            "request",
+            Instant::now() + Duration::from_secs(2),
+            || {
+                probes += 1;
+                bail!("client disconnected")
+            },
+        )
+        .unwrap_err();
         assert_eq!(probes, 1);
         assert_eq!(error.to_string(), "client disconnected");
     }

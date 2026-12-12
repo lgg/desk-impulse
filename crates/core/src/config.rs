@@ -113,7 +113,11 @@ pub fn export_new(
     let (staged, _) = stage_settings(path, s)?;
     publish_new(&staged.0, path)
 }
-pub fn save(path: &Path, s: &Settings, mut replace: impl FnMut(&Path, &Path) -> Result<()>) -> Result<()> {
+pub fn save(
+    path: &Path,
+    s: &Settings,
+    mut replace: impl FnMut(&Path, &Path) -> Result<()>,
+) -> Result<()> {
     let (staged, nonce) = stage_settings(path, s)?;
     let previous = match read_bytes(path) {
         Ok(bytes) => Some(bytes),
@@ -272,14 +276,20 @@ impl<'de> serde::Deserialize<'de> for UniqueValue {
             fn visit_unit<E: Error>(self) -> std::result::Result<Value, E> {
                 Ok(Value::Null)
             }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> std::result::Result<Value, A::Error> {
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> std::result::Result<Value, A::Error> {
                 let mut values = Vec::new();
                 while let Some(UniqueValue(value)) = a.next_element()? {
                     values.push(value);
                 }
                 Ok(Value::Array(values))
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> std::result::Result<Value, A::Error> {
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> std::result::Result<Value, A::Error> {
                 let mut values = serde_json::Map::new();
                 while let Some((key, UniqueValue(value))) = a.next_entry::<String, UniqueValue>()? {
                     if values.insert(key, value).is_some() {
@@ -642,7 +652,9 @@ mod strict_document_tests {
         for bytes in cases {
             assert!(decode(bytes).unwrap_err().is::<IncompatibleSettings>());
         }
-        assert!(decode(br#"{"schema":"#).unwrap_err().is::<serde_json::Error>());
+        assert!(decode(br#"{"schema":"#)
+            .unwrap_err()
+            .is::<serde_json::Error>());
         assert_eq!(decode(br#"{"schema":0}"#).unwrap(), Settings::default());
     }
 }
@@ -713,18 +725,22 @@ mod staged_revision_regressions {
         fs::write(&path, &bytes).unwrap();
         let mut revision = DiskRevision::capture(&path).unwrap();
         fs::remove_file(&path).unwrap();
-        assert!(save_checked(&path, &Settings::default(), &mut revision, |_, _| {
-            panic!("must not replace after deletion")
-        })
-        .unwrap_err()
-        .is::<SettingsConflict>());
+        assert!(
+            save_checked(&path, &Settings::default(), &mut revision, |_, _| {
+                panic!("must not replace after deletion")
+            })
+            .unwrap_err()
+            .is::<SettingsConflict>()
+        );
         fs::write(&path, &bytes).unwrap();
         fs::write(backup_path(&path), &bytes).unwrap();
-        assert!(save_checked(&path, &Settings::default(), &mut revision, |_, _| {
-            panic!("must not replace external backup")
-        })
-        .unwrap_err()
-        .is::<SettingsConflict>());
+        assert!(
+            save_checked(&path, &Settings::default(), &mut revision, |_, _| {
+                panic!("must not replace external backup")
+            })
+            .unwrap_err()
+            .is::<SettingsConflict>()
+        );
         assert_eq!(fs::read(&path).unwrap(), bytes);
         fs::remove_dir_all(root).unwrap();
     }

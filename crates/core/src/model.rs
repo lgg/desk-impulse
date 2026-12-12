@@ -654,7 +654,6 @@ impl Settings {
             .any(|trigger| trigger.enabled && matches!(trigger.kind, TriggerKind::External(_)))
     }
 
-
     pub fn remove_action(&mut self, id: &str) -> Result<()> {
         ensure!(
             !self
@@ -869,7 +868,10 @@ impl Settings {
                     };
                     ensure!((1..=64).contains(&n), "Invalid layout dimensions");
                     if matches!(layout, Layout::Grid { .. }) {
-                        ensure!(n >= selection.count, "Grid has fewer cells than requested windows");
+                        ensure!(
+                            n >= selection.count,
+                            "Grid has fewer cells than requested windows"
+                        );
                     }
                 }
                 Action::Swap { first, second, .. } => ensure!(
@@ -1424,7 +1426,10 @@ mod audit_policy_tests {
                     outputs: vec![],
                 },
                 display: DisplayTarget::Primary,
-                layout: Layout::Grid { columns: 2, rows: 2 },
+                layout: Layout::Grid {
+                    columns: 2,
+                    rows: 2,
+                },
                 gap: 0,
                 padding: 0,
             },
@@ -1467,7 +1472,11 @@ mod pinned_policy_regression {
             },
         });
         assert!(settings.validate().is_ok());
-        for creation in [BrowserMode::NewTab, BrowserMode::NewWindow, BrowserMode::ReplaceTab] {
+        for creation in [
+            BrowserMode::NewTab,
+            BrowserMode::NewWindow,
+            BrowserMode::ReplaceTab,
+        ] {
             if let Action::Browser { mode, .. } = &mut settings.actions[0].action {
                 *mode = creation;
             }

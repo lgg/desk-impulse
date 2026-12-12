@@ -6,7 +6,10 @@ use std::{
     ffi::c_void,
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::Path,
-    sync::{atomic::{AtomicBool, Ordering}, Condvar, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Condvar, Mutex, OnceLock,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 pub type Handle = isize;
@@ -258,7 +261,7 @@ fn process(pid: u32) -> Option<(u64, String, Option<bool>)> {
             return None;
         }
         let exe = process_image(p.0)
-             .and_then(|path| path.to_str().map(str::to_owned))
+            .and_then(|path| path.to_str().map(str::to_owned))
             .unwrap_or_default();
         let mut tok = 0;
         let elevated = if OpenProcessToken(p.0, 8, &mut tok) != 0 {
@@ -884,7 +887,10 @@ fn complete_windows(completed: bool, windows: Vec<Window>) -> Result<Vec<Window>
     Ok(windows)
 }
 fn scan_windows(pid: Option<u32>) -> Result<Vec<Window>> {
-    ensure!(!IDENTITY_LOST.load(Ordering::Acquire), "Window identity observer stopped; restart DeskImpulse");
+    ensure!(
+        !IDENTITY_LOST.load(Ordering::Acquire),
+        "Window identity observer stopped; restart DeskImpulse"
+    );
     struct Scan {
         pid: Option<u32>,
         windows: Vec<Window>,
@@ -911,7 +917,10 @@ fn scan_windows(pid: Option<u32>) -> Result<Vec<Window>> {
     };
     // SAFETY: scan outlives the synchronous enumeration; the callback does not retain its pointer.
     let completed = unsafe { EnumWindows(cb, (&mut scan as *mut Scan) as isize) };
-    ensure!(!IDENTITY_LOST.load(Ordering::Acquire), "Window identity observer stopped during enumeration");
+    ensure!(
+        !IDENTITY_LOST.load(Ordering::Acquire),
+        "Window identity observer stopped during enumeration"
+    );
     complete_windows(completed != 0, scan.windows)
 }
 pub fn windows() -> Result<Vec<Window>> {
@@ -1481,10 +1490,16 @@ pub fn quote_arg(s: &str) -> String {
 }
 pub fn validate_command_line(file: &str, args: &[String]) -> Result<()> {
     const MAX: usize = 32767;
-    ensure!(file.encode_utf16().count() < MAX, "Executable path exceeds command-line limit");
+    ensure!(
+        file.encode_utf16().count() < MAX,
+        "Executable path exceeds command-line limit"
+    );
     let mut length = quote_arg(file).encode_utf16().count() + 1;
     for arg in args {
-        ensure!(arg.encode_utf16().count() < MAX, "Argument exceeds command-line limit");
+        ensure!(
+            arg.encode_utf16().count() < MAX,
+            "Argument exceeds command-line limit"
+        );
         length = length.saturating_add(1 + quote_arg(arg).encode_utf16().count());
         ensure!(length <= MAX, "Windows command-line length exceeded");
     }
@@ -1717,7 +1732,13 @@ pub fn identify_displays(expected: &[Display]) -> Result<()> {
                 SetWindowPos(h, -1, x, y, 180, 110, 0x10 | 0x40) != 0
                     && IsWindowVisible(h) != 0
                     && GetWindowRect(h, &mut actual) != 0
-                    && Rect::from(actual) == (Rect { x, y, w: 180, h: 110 })
+                    && Rect::from(actual)
+                        == (Rect {
+                            x,
+                            y,
+                            w: 180,
+                            h: 110,
+                        })
             },
             |h| unsafe {
                 DestroyWindow(h);
@@ -1849,7 +1870,11 @@ fn rgba_from_icon_backgrounds(black: &[u8], white: &[u8]) -> Vec<u8> {
             255 - (0..3).map(|i| u32::from(w[i] - b[i])).sum::<u32>() / 3
         };
         for channel in [2, 1, 0] {
-            let value = if alpha == 0 { 0 } else { (u32::from(b[channel]) * 255 + alpha / 2) / alpha };
+            let value = if alpha == 0 {
+                0
+            } else {
+                (u32::from(b[channel]) * 255 + alpha / 2) / alpha
+            };
             rgba.push(value.min(255) as u8);
         }
         rgba.push(alpha as u8);
@@ -1941,12 +1966,8 @@ struct FileIdentityInfo {
 }
 #[link(name = "kernel32")]
 extern "system" {
-    fn GetFileInformationByHandleEx(
-        file: Handle,
-        class: i32,
-        info: *mut c_void,
-        size: u32,
-    ) -> Bool;
+    fn GetFileInformationByHandleEx(file: Handle, class: i32, info: *mut c_void, size: u32)
+        -> Bool;
 }
 fn file_identity(path: &Path) -> Option<FileIdentityInfo> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
@@ -2930,9 +2951,12 @@ mod icon_alpha_tests {
     use super::*;
     #[test]
     fn opaque_black_is_not_transparent_and_alpha_is_unpremultiplied() {
-        let black = [0,0,0,0, 0,0,0,0, 0,0,128,0];
-        let white = [0,0,0,0, 255,255,255,255, 127,127,255,255];
-        assert_eq!(rgba_from_icon_backgrounds(&black, &white), vec![0,0,0,255, 0,0,0,0, 255,0,0,128]);
+        let black = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 0];
+        let white = [0, 0, 0, 0, 255, 255, 255, 255, 127, 127, 255, 255];
+        assert_eq!(
+            rgba_from_icon_backgrounds(&black, &white),
+            vec![0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 128]
+        );
     }
 }
 
@@ -2997,7 +3021,11 @@ mod native_prerequisite_tests {
     fn observer_loss_clears_generation_and_activation_history() {
         let lost = AtomicBool::new(false);
         let generations = Mutex::new(HashMap::from([(17, 100)]));
-        let history = Mutex::new(vec![WindowId { handle: 17, generation: 100, ..Default::default() }]);
+        let history = Mutex::new(vec![WindowId {
+            handle: 17,
+            generation: 100,
+            ..Default::default()
+        }]);
         invalidate_identity_observer(&lost, &generations, &history);
         assert!(lost.load(Ordering::Acquire));
         assert!(generations.lock().unwrap().is_empty());
@@ -3034,13 +3062,11 @@ mod file_identity_case_regressions {
 
     #[test]
     fn unrepresentable_path_cannot_authorize_image_reuse() {
-        let invalid = std::ffi::OsString::from_wide(&[
-            b'C' as u16,
-            b':' as u16,
-            b'\\' as u16,
-            0xd800,
-        ]);
+        let invalid =
+            std::ffi::OsString::from_wide(&[b'C' as u16, b':' as u16, b'\\' as u16, 0xd800]);
         let path = Path::new(&invalid);
-        assert!(!same_file_path_with(path, path, |_| panic!("lossy identity")));
+        assert!(!same_file_path_with(path, path, |_| panic!(
+            "lossy identity"
+        )));
     }
 }

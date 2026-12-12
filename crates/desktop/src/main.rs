@@ -68,9 +68,12 @@ mod exit_tests {
         assert_eq!(fatal_exit(Ok(()), |_| panic!("success")), ExitCode::SUCCESS);
         let mut reported = false;
         assert_eq!(
-            fatal_exit(Err(anyhow::anyhow!("injected initialization failure")), |_| {
-                reported = true;
-            }),
+            fatal_exit(
+                Err(anyhow::anyhow!("injected initialization failure")),
+                |_| {
+                    reported = true;
+                }
+            ),
             ExitCode::FAILURE
         );
         assert!(reported);

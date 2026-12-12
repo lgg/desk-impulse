@@ -734,17 +734,30 @@ mod public_effect_tests {
     #[test]
     fn timeout_retains_typed_recovery_details_without_output() {
         let cancelled = AtomicBool::new(true);
-        let control = Control { cancelled: &cancelled, deadline: Instant::now() };
+        let control = Control {
+            cancelled: &cancelled,
+            deadline: Instant::now(),
+        };
         let outcome = checked_outcome(
             Outcome::new(Status::Partial, "private URL")
                 .with_diagnostic(DiagnosticCode::LayoutOutcomeUnknown)
                 .with_output(Output::ExitCode(42))
-                .with_layout(LayoutSummary { verified: 1, changed: 1, failed: 1, remaining: 1, unknown: 1 }),
+                .with_layout(LayoutSummary {
+                    verified: 1,
+                    changed: 1,
+                    failed: 1,
+                    remaining: 1,
+                    unknown: 1,
+                }),
             &control,
-        ).redacted();
+        )
+        .redacted();
         assert_eq!(outcome.status, Status::Cancelled);
         assert!(outcome.output.is_none());
-        assert_eq!(outcome.diagnostic, Some(DiagnosticCode::LayoutOutcomeUnknown));
+        assert_eq!(
+            outcome.diagnostic,
+            Some(DiagnosticCode::LayoutOutcomeUnknown)
+        );
         assert_eq!(outcome.layouts[0].unknown, 1);
         assert!(outcome.message.contains("Undo evidence retained"));
         assert!(!outcome.message.contains("private URL"));
@@ -774,7 +787,13 @@ mod provider_cancellation_regression {
             self.0.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
-        fn invoke(&mut self, _: &str, _: &serde_json::Value, _: &InvocationContext, _: &Control<'_>) -> Outcome {
+        fn invoke(
+            &mut self,
+            _: &str,
+            _: &serde_json::Value,
+            _: &InvocationContext,
+            _: &Control<'_>,
+        ) -> Outcome {
             panic!("cancelled provider must not be invoked")
         }
     }
@@ -783,12 +802,20 @@ mod provider_cancellation_regression {
     fn cancellation_during_validation_prevents_invocation() {
         let stop = Arc::new(AtomicBool::new(false));
         let mut registry = ProviderRegistry::default();
-        registry.register(Box::new(CancelsDuringValidation(stop.clone()))).unwrap();
+        registry
+            .register(Box::new(CancelsDuringValidation(stop.clone())))
+            .unwrap();
         let control = Control {
             cancelled: &stop,
             deadline: Instant::now() + std::time::Duration::from_secs(30),
         };
-        let outcome = registry.dispatch("test.cancel", "cancel", &serde_json::Value::Null, &InvocationContext::default(), &control);
+        let outcome = registry.dispatch(
+            "test.cancel",
+            "cancel",
+            &serde_json::Value::Null,
+            &InvocationContext::default(),
+            &control,
+        );
         assert_eq!(outcome.status, Status::Cancelled);
     }
 }
@@ -910,7 +937,9 @@ mod continued_effect_regressions {
         .redacted();
         assert_eq!(platform.calls, 2);
         assert_eq!(outcome.status, Status::Partial);
-        assert!(outcome.details.contains(&DiagnosticCode::LayoutOutcomeUnknown));
+        assert!(outcome
+            .details
+            .contains(&DiagnosticCode::LayoutOutcomeUnknown));
         assert_eq!(outcome.layouts.len(), 2);
         assert_eq!(outcome.layouts[0].unknown, 1);
         assert_eq!(outcome.layouts[1].verified, 2);
@@ -935,7 +964,9 @@ mod continued_effect_regressions {
         .redacted();
         assert_eq!(platform.calls, 2);
         assert_eq!(outcome.status, Status::Cancelled);
-        assert!(outcome.details.contains(&DiagnosticCode::LayoutOutcomeUnknown));
+        assert!(outcome
+            .details
+            .contains(&DiagnosticCode::LayoutOutcomeUnknown));
         assert_eq!(outcome.layouts.len(), 2);
         assert_eq!(outcome.layouts[1].changed, 2);
         assert!(outcome.output.is_none());
