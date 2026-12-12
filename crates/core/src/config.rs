@@ -56,7 +56,7 @@ fn not_found(e: &anyhow::Error) -> bool {
 pub fn load(path: &Path) -> Result<(Settings, bool)> {
     match read(path) {
         Ok(s) => Ok((s, false)),
-        Err(primary) if incompatible(&primary) => Err(primary),
+        Err(primary) if incompatible(&primary) || (!not_found(&primary) && !primary.is::<serde_json::Error>()) => Err(primary),
         Err(primary) => match read(&backup_path(path)) {
             Ok(s) => Ok((s, true)),
             Err(backup) if not_found(&primary) && not_found(&backup) => {

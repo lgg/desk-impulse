@@ -752,7 +752,10 @@ fn manifest_origin(data: &[u8]) -> Result<String> {
     Ok(id.to_owned())
 }
 fn installed_id() -> Result<String> {
-    let file = fs::File::open(user_dir()?.join("native-host.json"))?;
+    let manifest = user_dir()?.join("native-host.json");
+    ensure!(crate::win::registry_read_string(NATIVE_KEY, "")?.as_deref() == Some(manifest.as_os_str()),
+        "Native host registration is absent or not reconciled");
+    let file = fs::File::open(manifest)?;
     let meta = file.metadata()?;
     ensure!(
         meta.is_file() && meta.len() <= 16 * 1024,
@@ -793,6 +796,12 @@ fn stage_native_manifest(dir: &std::path::Path, bytes: &[u8]) -> Result<PathBuf>
     }
     Ok(tmp)
 }
+#[derive(Debug)]
+pub struct RegistrationIssue(&'static str);
+impl std::fmt::Display for RegistrationIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.0) }
+}
+impl std::error::Error for RegistrationIssue {}
 fn registration_commit(
     replace: impl FnOnce() -> Result<()>,
     publish: impl FnOnce() -> Result<()>,
@@ -801,9 +810,9 @@ fn registration_commit(
     replace()?;
     if let Err(error) = publish() {
         if let Err(repair) = rollback() {
-            bail!("Native registration failed; rollback incomplete, repair required: {error}; {repair}");
+            return Err(anyhow::Error::new(RegistrationIssue("Native host registration rollback incomplete; retry unregister or repair registration")).context(format!("{error}; {repair}")));
         }
-        bail!("Native registration failed; previous state restored: {error}");
+        return Err(anyhow::Error::new(RegistrationIssue("Native host registration failed; previous state restored")).context(error));
     }
     Ok(())
 }
@@ -848,9 +857,9 @@ pub fn register(id: &str) -> Result<()> {
                 Ok(())
             })();
             let restore = (|| -> Result<()> {
-                if let Some(backup) = &backup {
+                if let (Some(backup), Some(previous_bytes)) = (&backup, &previous) {
                     // Preserve the staged backup until the restore is verified.
-                    let copy = stage_native_manifest(&p, previous.as_ref().unwrap())?;
+                    let copy = stage_native_manifest(&p, previous_bytes)?;
                     let replaced = crate::win::atomic_replace(&copy, &manifest);
                     let cleanup = remove_if_present(&copy);
                     replaced.and(cleanup)?;
@@ -865,8 +874,9 @@ pub fn register(id: &str) -> Result<()> {
             if registry.is_err() || restore.is_err() {
                 // Incomplete rollback must not leave the newly authorized origin active.
                 let revoke = remove_if_present(&manifest);
-                bail!("Registration repair required (registry: {:?}; manifest: {:?}; revoke: {:?})",
-                    registry.err(), restore.err(), revoke.err());
+                let revoke_registry = crate::win::registry_delete_value(NATIVE_KEY, "");
+                bail!("Registration repair required (registry: {:?}; manifest: {:?}; revoke: {:?}; registry revoke: {:?})",
+                    registry.err(), restore.err(), revoke.err(), revoke_registry.err());
             }
             Ok(())
         },
@@ -882,14 +892,16 @@ pub fn register(id: &str) -> Result<()> {
 pub fn unregister() -> Result<()> {
     let p = user_dir()?;
     // Revocation first; never restore authority after a failed registry cleanup.
-    remove_if_present(&p.join("extension-id.txt"))?;
+    let legacy = remove_if_present(&p.join("extension-id.txt"));
     let manifest = p.join("native-host.json");
-    remove_if_present(&manifest)?;
-    ensure!(read_native_manifest(&manifest)?.is_none(), "Native host revocation not verified");
-    crate::win::registry_delete_key(NATIVE_KEY)
-        .map_err(|error| anyhow!("Native host authorization revoked; registry cleanup requires retry: {error}"))?;
-    ensure!(crate::win::registry_read_string(NATIVE_KEY, "")?.is_none(),
-        "Native host authorization revoked; registry cleanup requires retry");
+    let file = remove_if_present(&manifest);
+    let registry = crate::win::registry_delete_key(NATIVE_KEY);
+    if legacy.is_err() || file.is_err() || registry.is_err()
+        || !read_native_manifest(&manifest).is_ok_and(|value| value.is_none())
+        || !crate::win::registry_read_string(NATIVE_KEY, "").is_ok_and(|value| value.is_none())
+    {
+        return Err(RegistrationIssue("Native host removal incomplete; retry unregister to reconcile manifest and registry").into());
+    }
     Ok(())
 }
 pub fn native_host(origin: &str) -> Result<()> {

@@ -2048,7 +2048,7 @@ mod unknown_browser_undo_regressions {
     #[test]
     fn unknown_mutation_never_authorizes_arbitrary_observed_geometry() {
         let original = bridge::BrowserLayoutSnapshot {
-            tab: TabId::default(), bounds: Rect { x: 0, y: 0, w: 800, h: 600 },
+            tab: TabId { profile:"test".into(), session:"session".into(), tab:1, window:2, url:"https://example.com/".into(), window_bounds:None, focused:false, created_window:false }, bounds: Rect { x: 0, y: 0, w: 800, h: 600 },
             display:"monitor".into(), work:Rect { x:0,y:0,w:1920,h:1080 },
         };
         let expected = Rect { x: 200, ..original.bounds };

@@ -1581,9 +1581,12 @@ pub fn system_dark() -> bool {
     };
     rc == 0 && value == 0
 }
+fn identify_plan<'a>(expected: &'a [Display], current: &[Display]) -> Result<&'a [Display]> {
+    ensure!(crate::backend::same_display_topology(expected, current), "Display topology changed before identification");
+    Ok(expected)
+}
 pub fn identify_displays(expected: &[Display]) -> Result<()> {
-    ensure!(crate::backend::same_display_topology(expected, &displays()?), "Display topology changed before identification");
-    let displays = expected;
+    let displays = identify_plan(expected, &displays()?)?;
     let mut overlays = Vec::new();
     let font = unsafe {
         CreateFontW(
@@ -1633,10 +1636,14 @@ pub fn identify_displays(expected: &[Display]) -> Result<()> {
     }
     let end = std::time::Instant::now() + Duration::from_secs(2);
     let mut topology_valid = true;
+    let mut next_check = std::time::Instant::now();
     while std::time::Instant::now() < end {
-        if !self::displays().is_ok_and(|current| crate::backend::same_display_topology(displays, &current)) {
-            topology_valid = false;
-            break;
+        if std::time::Instant::now() >= next_check {
+            if !self::displays().is_ok_and(|current| crate::backend::same_display_topology(displays, &current)) {
+                topology_valid = false;
+                break;
+            }
+            next_check = std::time::Instant::now() + Duration::from_millis(150);
         }
         let mut msg = Msg::default();
         unsafe {
@@ -2672,5 +2679,19 @@ mod captured_display_regressions {
         assert_eq!(confirmed_capture(Some(a.clone()), Some(&before), &[b.clone(), a.clone()]), Some(a.clone()));
         assert!(confirmed_capture(Some(a.clone()), Some(&before), &[b]).is_none());
         assert!(confirmed_capture(Some(a), None, &before).is_none());
+    }
+}
+
+#[cfg(test)]
+mod identify_plan_regressions {
+    use super::*;
+    #[test]
+    fn identify_uses_ui_order_and_rejects_changed_membership() {
+        let a = Display { id:"a".into(), ..Default::default() };
+        let b = Display { id:"b".into(), ..Default::default() };
+        let expected = vec![a.clone(), b.clone()];
+        assert_eq!(identify_plan(&expected, &[b.clone(),a.clone()]).unwrap(), expected.as_slice());
+        assert!(identify_plan(&expected, &[a]).is_err());
+        assert!(identify_plan(&[b.clone()], &expected).is_err());
     }
 }

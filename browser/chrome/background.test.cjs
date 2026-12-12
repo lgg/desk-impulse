@@ -423,3 +423,17 @@ test("tracked layout never claims geometry after exact tab identity changes",asy
   assert.equal(result.bounds,undefined);
   assert.equal(calls.length,1);
 });
+
+test("lost connection after tracked layout never repeats mutation",async()=>{
+  const {calls}=setup();
+  chrome.system={display:{getInfo:async()=>[display]}};
+  const req={session:null,tab:1,window:3,url:"https://example.com/?x=1#one"};
+  const original=await execute({...req,op:"layout_snapshot",layout:{displays:[native]}});
+  const update=chrome.windows.update;
+  let connected=true;
+  chrome.windows.update=async(...args)=>{const result=await update(...args);connected=false;return result;};
+  const cell={x:200,y:100,w:800,h:600};
+  await assert.rejects(productionDispatch({...req,op:"layout_set_v2",expires_at_ms:Date.now()+1000,layout:{tracked:true,displays:[native],target:"monitor",expected:original.bounds,cell,restore:null}},()=>connected));
+  assert.equal(calls.length,1);
+  assert.deepEqual((await execute({...req,op:"layout_snapshot",layout:{displays:[native]}})).bounds,cell);
+});

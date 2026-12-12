@@ -79,6 +79,13 @@ fn revision_valid(current: u64, queued: u64) -> bool {
 }
 
 const MAX_OUTCOMES: usize = 100;
+fn inventory_generation(event: &Event) -> Option<(u8, u64)> {
+    match event {
+        Event::Inventory(Some(id), ..) | Event::InventoryFailed(Some(id), _) => Some((1,*id)),
+        Event::Tabs(id, _) | Event::TabsFailed(id, _) => Some((2,*id)),
+        _ => None,
+    }
+}
 #[derive(Default)]
 struct EventState {
     queue: VecDeque<Event>,
@@ -88,7 +95,8 @@ struct EventState {
 #[derive(Clone, Default)]
 pub struct EventBus(Arc<Mutex<EventState>>);
 impl EventBus {
-    // Coalesce state notifications by variant; bound pending outcomes by MAX_OUTCOMES.
+    // Inventory successes/failures coalesce by request family and generation;
+    // other state notifications coalesce by variant. Bound pending outcomes by MAX_OUTCOMES.
     // This bounds queued event count, not the size of an individual inventory.
     pub fn send(&self, event: Event) -> std::result::Result<(), ()> {
         let (wake, removed) = {
@@ -97,7 +105,13 @@ impl EventBus {
                 return Err(());
             }
             let empty = s.queue.is_empty();
-            let index = if matches!(&event, Event::Outcome(..)) {
+            let index = if let Some((family, generation)) = inventory_generation(&event) {
+                let pending = s.queue.iter().position(|e| inventory_generation(e).is_some_and(|(f,_)| f == family));
+                if pending.is_some_and(|i| inventory_generation(&s.queue[i]).is_some_and(|(_,id)| id > generation)) {
+                    return Ok(());
+                }
+                pending
+            } else if matches!(&event, Event::Outcome(..)) {
                 if s.queue
                     .iter()
                     .filter(|e| matches!(e, Event::Outcome(..)))
@@ -438,6 +452,9 @@ fn safe_control_error(error: &anyhow::Error, fallback: &str) -> String {
     if let Some(validation) = error.downcast_ref::<SettingsValidation>() {
         return validation.to_string();
     }
+    if let Some(registration) = error.downcast_ref::<bridge::RegistrationIssue>() {
+        return registration.to_string();
+    }
     error
         .downcast_ref::<HotkeyFailure>()
         .map_or_else(|| fallback.to_owned(), ToString::to_string)
@@ -664,7 +681,7 @@ fn settings_access(path: &Path, explicit_read_only: bool) -> Result<Option<fs::F
     match lock_settings(path) {
         Ok(lock) => Ok(Some(lock)),
         Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|e|
-            e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(19))
+            matches!(e.raw_os_error(), Some(5 | 19)) || (e.raw_os_error().is_none() && e.kind() == std::io::ErrorKind::PermissionDenied))
             && existing_config(path)? => Ok(None),
         Err(error) => Err(error),
     }
@@ -2386,5 +2403,21 @@ mod read_only_tests {
         assert!(settings_access(&path, false).is_err());
         drop(lock);
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod inventory_coalescing_regressions {
+    use super::*;
+    #[test]
+    fn late_success_cannot_replace_newer_failure_or_other_request_family() {
+        let bus = EventBus::default();
+        bus.send(Event::InventoryFailed(Some(3), "new".into())).unwrap();
+        bus.send(Event::Inventory(Some(2), vec![], vec![], Default::default())).unwrap();
+        bus.send(Event::Tabs(2, vec![])).unwrap();
+        bus.send(Event::TabsFailed(3, "new".into())).unwrap();
+        assert!(matches!(bus.try_recv().unwrap(), Event::InventoryFailed(Some(3), _)));
+        assert!(matches!(bus.try_recv().unwrap(), Event::TabsFailed(3, _)));
+        assert!(bus.try_recv().is_err());
     }
 }

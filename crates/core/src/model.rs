@@ -1272,5 +1272,9 @@ mod dependency_graph_tests {
         s.actions[1].action = Action::Focus {window:WindowTarget::Foreground,toggle:false,placement:None};
         assert!(s.validate().is_ok());
         assert!(s.actions[0].action.requires_workflow());
+        s.triggers.push(TriggerSpec { id:"shortcut".into(), enabled:true, kind:TriggerKind::External("consumer".into()), action:"one".into() });
+        assert!(s.validate().is_err());
+        s.triggers[0].enabled = false;
+        assert!(s.validate().is_ok());
     }
 }
