@@ -75,9 +75,9 @@ fn button_feedback(ui: &Ui, response: egui::Response) -> egui::Response {
             8.0,
             egui::Stroke::new(
                 if response.is_pointer_button_down_on() {
-                    2.0
+                    2.0_f32
                 } else {
-                    1.0
+                    1.0_f32
                 },
                 ACCENT.gamma_multiply(emphasis),
             ),
@@ -143,16 +143,16 @@ fn dashboard_style(dark: bool) -> egui::Style {
     v.faint_bg_color = surface;
     v.widgets.noninteractive.bg_fill = surface;
     v.widgets.noninteractive.weak_bg_fill = surface;
-    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, border);
-    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, ink);
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, border);
+    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, ink);
     v.widgets.inactive.bg_fill = control;
     v.widgets.inactive.weak_bg_fill = control;
-    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, border);
-    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, ink);
+    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, border);
+    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, ink);
     v.widgets.hovered.bg_fill = hover;
     v.widgets.hovered.weak_bg_fill = hover;
-    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT);
-    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.5, ink);
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT);
+    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.5_f32, ink);
     v.widgets.active = v.widgets.hovered;
     v.widgets.active.bg_fill = if dark {
         Color32::from_gray(68)
@@ -171,14 +171,14 @@ fn dashboard_style(dark: bool) -> egui::Style {
         widget.corner_radius = egui::CornerRadius::same(8);
     }
     v.window_corner_radius = egui::CornerRadius::same(12);
-    v.window_stroke = egui::Stroke::new(1.0, border);
+    v.window_stroke = egui::Stroke::new(1.0_f32, border);
     v.menu_corner_radius = egui::CornerRadius::same(10);
     v.selection.bg_fill = if dark {
         Color32::from_rgb(43, 62, 100)
     } else {
         Color32::from_rgb(211, 226, 255)
     };
-    v.selection.stroke = egui::Stroke::new(1.0, ink);
+    v.selection.stroke = egui::Stroke::new(1.0_f32, ink);
     v.hyperlink_color = if dark {
         Color32::from_rgb(155, 190, 255)
     } else {
