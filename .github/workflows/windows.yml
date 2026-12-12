@@ -1,255 +1,31 @@
 name: Windows x64 Portable
 on:
   push:
-    branches: [master]
-  pull_request:
-    branches: [master]
-    types: [opened, synchronize, reopened]
-  workflow_dispatch:
-    inputs:
-      publish:
-        description: Publish tested master artifact (false validates the selected branch)
-        type: boolean
-        default: false
+    branches: [release/v0.1.14-publish]
 permissions:
   contents: read
-concurrency:
-  group: desk-impulse-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  check-build:
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'workflow_dispatch' && !inputs.publish)
+  dispatch-publication:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/release/v0.1.14-publish'
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 5
     permissions:
       contents: read
-      actions: read
+      actions: write
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
-      - name: Verify immutable source revision
-        shell: pwsh
-        run: |
-          if ((git rev-parse HEAD).Trim() -ne "${{ github.event.pull_request.head.sha || github.sha }}") { throw "Source revision changed; refusing stale build" }
-          if (!(Test-Path Cargo.lock)) { throw "Tracked Cargo.lock required" }
-      - name: Reuse an already validated identical source tree
-        id: reuse
-        if: github.event_name != 'pull_request'
+      - name: Dispatch the existing master publication only
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tree = (git rev-parse 'HEAD^{tree}').Trim()
-          $runs = gh run list --workflow windows.yml --status success --limit 30 --json databaseId,event,headSha | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect prior validation runs' }
-          foreach ($run in $runs | Where-Object { $_.event -in @('pull_request','push','workflow_dispatch') }) {
-            $candidateTree = gh api "repos/$env:GITHUB_REPOSITORY/git/commits/$($run.headSha)" --jq '.tree.sha'
-            if ($LASTEXITCODE -ne 0 -or "$candidateTree".Trim() -ne $tree) { continue }
-            if (Test-Path dist) { Remove-Item dist -Recurse -Force -ErrorAction Stop }
-            gh run download $run.databaseId --name desk-impulse-windows-x64 --dir dist
-            if ($LASTEXITCODE -ne 0) { continue }
-            if (!(Test-Path dist/tested-tree.txt) -or !(Test-Path dist/tested-commit.txt) -or !(Test-Path dist/coverage/rust.lcov) -or !(Test-Path dist/coverage/rustsec.json) -or !(Test-Path dist/coverage/browser.txt) -or !(Test-Path dist/coverage/release.txt) -or !(Test-Path dist/coverage/dependencies.txt) -or !(Test-Path dist/coverage/rustsec-windows.json)) { continue }
-            if ((Get-Content dist/tested-tree.txt -Raw).Trim() -ne $tree) { continue }
-            $testedCommit = (Get-Content dist/tested-commit.txt -Raw).Trim()
-            if ($testedCommit -notmatch '^[0-9a-f]{40}$') { throw 'Invalid tested commit identity' }
-            $testedTree = gh api "repos/$env:GITHUB_REPOSITORY/git/commits/$testedCommit" --jq '.tree.sha'
-            if ($LASTEXITCODE -ne 0 -or "$testedTree".Trim() -ne $tree) { throw 'Tested commit tree mismatch' }
-            $archive = 'dist/DeskImpulse-windows-x64-portable.zip'
-            if (!(Test-Path $archive) -or !(Test-Path "$archive.sha256")) { continue }
-            $expected = ((Get-Content "$archive.sha256" -Raw).Trim() -split '\s+')[0]
-            if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Matching artifact checksum mismatch' }
-            "matched=true" >> $env:GITHUB_OUTPUT
-            Write-Output "Reusing exact tested tree $tree from run $($run.databaseId)"
-            exit 0
-          }
-          if (Test-Path dist) { Remove-Item dist -Recurse -Force -ErrorAction Stop }
-          "matched=false" >> $env:GITHUB_OUTPUT
-      - name: Install Rust toolchain components
-        id: toolchain
-        if: steps.reuse.outputs.matched != 'true'
-        shell: pwsh
-        run: |
-          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal --component rustfmt,clippy,llvm-tools-preview
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          rustup default 1.100.1-x86_64-pc-windows-msvc
-          cargo install cargo-llvm-cov --version 0.9.4 --locked
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo install cargo-audit --version 0.23.0 --locked
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify formatting and retain exact formatter patch on failure
-        if: steps.reuse.outputs.matched != 'true'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist/coverage | Out-Null
-          cargo fmt --all -- --check
-          $formatStatus = $LASTEXITCODE
-          if ($formatStatus -ne 0) {
-            cargo fmt --all
-            if ($LASTEXITCODE -ne 0) { throw 'Rustfmt could not generate a correction' }
-            git diff --binary --output=dist/coverage/rustfmt.patch
-            if ($LASTEXITCODE -ne 0) { throw 'Could not retain formatting correction' }
-            git restore --worktree -- crates
-            if ($LASTEXITCODE -ne 0) { throw 'Could not restore original source for validation' }
-            git diff --exit-code
-            if ($LASTEXITCODE -ne 0) { throw 'Source was modified outside the expected Rust files' }
-            throw 'Formatting check failed; exact correction saved in diagnostic artifact'
-          }
-      - name: Validate source and execute tests
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && steps.reuse.outputs.matched != 'true' }}
-        shell: pwsh
-        run: |
-          $meta = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $versions = @($meta.packages | ForEach-Object { $_.version } | Sort-Object -Unique)
-          $companion = (Get-Content browser/chrome/manifest.json -Raw | ConvertFrom-Json).version
-          if ($versions.Count -ne 1 -or $versions[0] -ne "0.1.14" -or $companion -ne $versions[0]) { throw "Workspace, release and companion versions disagree" }
-          $sources = Get-ChildItem crates -Recurse -Filter *.rs
-          $violations = $sources | Select-String -Pattern '#\s*\[\s*(allow|expect|ignore)\b|\b(todo|unimplemented)!\s*\('
-          if ($violations) { $violations | Write-Output; throw 'Source contains a suppressed lint, skipped test or unfinished implementation' }
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          New-Item -ItemType Directory -Force dist/coverage | Out-Null
-          cargo metadata --locked --filter-platform x86_64-pc-windows-msvc --format-version 1 | Set-Content dist/coverage/windows-metadata.json -Encoding utf8
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo audit --target-arch x86_64 --target-os windows --json | Set-Content dist/coverage/rustsec.json -Encoding utf8
-          $auditExit = $LASTEXITCODE
-          node scripts/audit-target.cjs dist/coverage/rustsec.json dist/coverage/windows-metadata.json Cargo.lock $auditExit dist/coverage/rustsec-windows.json
-          if ($LASTEXITCODE -ne 0) { throw 'Windows RustSec gate failed; inspect complete and target-resolved reports' }
-          cargo tree --locked --target x86_64-pc-windows-msvc -e normal,build,dev | Set-Content dist/coverage/dependencies.txt -Encoding utf8
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo llvm-cov --workspace --locked --lcov --output-path dist/coverage/rust.lcov
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo llvm-cov report | Set-Content dist/coverage/rust-summary.txt -Encoding utf8
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-Content dist/coverage/rust-summary.txt
-          node --check browser/chrome/background.js
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --experimental-test-coverage --test browser/chrome/background.test.cjs | Tee-Object -FilePath dist/coverage/browser.txt
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --experimental-test-coverage --test scripts/release-reconcile.test.cjs scripts/audit-target.test.cjs | Tee-Object -FilePath dist/coverage/release.txt
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git diff --exit-code
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build Windows x64 executable
-        if: steps.reuse.outputs.matched != 'true'
-        shell: pwsh
-        run: |
-          cargo build --release --locked --target x86_64-pc-windows-msvc
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $probe = Resolve-Path target/x86_64-pc-windows-msvc/release/desk-impulse-terminal-probe.exe
-          $probeVersion = & $probe --version
-          if ($LASTEXITCODE -ne 0 -or "$probeVersion".Trim() -ne 'DeskImpulseTerminalProbe.exe 0.1.14') { throw 'Terminal helper version mismatch' }
-          $exe = Resolve-Path target/x86_64-pc-windows-msvc/release/desk-impulse.exe
-          $p = Start-Process -FilePath $exe -ArgumentList '--self-test' -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "Executable self-test failed: $($p.ExitCode)" }
-          $failure = Start-Process -FilePath $exe -ArgumentList '--run' -Wait -PassThru
-          if ($failure.ExitCode -ne 1) { throw "Invalid CLI invocation must exit 1, got $($failure.ExitCode)" }
-          $version = Start-Process -FilePath $exe -ArgumentList "--version" -RedirectStandardOutput "$env:RUNNER_TEMP/deskimpulse-version.txt" -Wait -PassThru
-          if ($version.ExitCode -ne 0 -or (Get-Content "$env:RUNNER_TEMP/deskimpulse-version.txt" -Raw).Trim() -ne "DeskImpulse 0.1.14") { throw "Executable version mismatch" }
-      - name: Package portable release and dependency notices
-        if: steps.reuse.outputs.matched != 'true'
-        shell: pwsh
-        run: |
-          $package = 'dist/DeskImpulse'
-          New-Item -ItemType Directory -Force $package, "$package/licenses" | Out-Null
-          Copy-Item target/x86_64-pc-windows-msvc/release/desk-impulse.exe "$package/DeskImpulse.exe"
-          Copy-Item target/x86_64-pc-windows-msvc/release/desk-impulse-terminal-probe.exe "$package/DeskImpulseTerminalProbe.exe"
-          Copy-Item README.md,CHANGELOG.md,ROADMAP.md "$package/"
-          Copy-Item docs "$package/docs" -Recurse
-          Copy-Item browser "$package/browser" -Recurse
-          Copy-Item assets "$package/assets" -Recurse
-          $metadata = cargo metadata --locked --format-version 1 | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $notice = @('DeskImpulse dependency notices', 'Generated from the locked Cargo dependency graph.', '')
-          foreach ($dep in $metadata.packages | Sort-Object name, version) {
-            if (!$dep.source) { continue }
-            $notice += "$($dep.name) $($dep.version) | $($dep.license) | $($dep.repository)"
-            $folder = Split-Path $dep.manifest_path
-            Get-ChildItem $folder -File | Where-Object { $_.Name -match '^(LICENSE|LICENCE|COPYING|NOTICE|COPYRIGHT)([._-].*)?$' } | ForEach-Object {
-              Copy-Item $_.FullName "$package/licenses/$($dep.name)-$($dep.version)-$($_.Name)"
-            }
-          }
-          $notice | Set-Content "$package/THIRD_PARTY_NOTICES.txt" -Encoding utf8
-          $archive = 'dist/DeskImpulse-windows-x64-portable.zip'
-          Compress-Archive -Path "$package/*" -DestinationPath $archive -CompressionLevel Optimal
-          $digest = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$digest  $(Split-Path $archive -Leaf)" | Set-Content "$archive.sha256" -Encoding ascii
-          git rev-parse HEAD | Set-Content dist/tested-commit.txt -Encoding ascii
-          git rev-parse 'HEAD^{tree}' | Set-Content dist/tested-tree.txt -Encoding ascii
-          Expand-Archive $archive dist/verify
-          if (!(Test-Path dist/verify/DeskImpulse.exe) -or !(Test-Path dist/verify/DeskImpulseTerminalProbe.exe) -or !(Test-Path dist/verify/browser/chrome/manifest.json)) { throw 'Portable ZIP is missing required files' }
-          foreach ($doc in @('ROADMAP.md','docs/SCOPE.md','docs/ARCHITECTURE.md','docs/ADR-001-ui.md','docs/USER-GUIDE.md','docs/WINDOWS-QA.md','assets/logo.svg')) {
-            if (!(Test-Path "dist/verify/$doc")) { throw "Portable ZIP missing linked documentation: $doc" }
-          }
-          $probeVersion = & (Resolve-Path dist/verify/DeskImpulseTerminalProbe.exe) --version
-          if ($LASTEXITCODE -ne 0 -or "$probeVersion".Trim() -ne 'DeskImpulseTerminalProbe.exe 0.1.14') { throw 'Packaged Terminal helper version mismatch' }
-          $test = Start-Process -FilePath (Resolve-Path dist/verify/DeskImpulse.exe) -ArgumentList '--self-test' -Wait -PassThru
-          if ($test.ExitCode -ne 0) { throw 'Packaged executable self-test failed' }
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: desk-impulse-validation-diagnostics
-          path: dist/coverage/**
-          if-no-files-found: ignore
-          retention-days: 30
-      - uses: actions/upload-artifact@v4
-        with:
-          name: desk-impulse-windows-x64
-          path: |
-            dist/*.zip
-            dist/*.sha256
-            dist/tested-commit.txt
-            dist/tested-tree.txt
-            dist/coverage/**
-          if-no-files-found: error
-          retention-days: 30
-
-  publish:
-    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/master'
-    runs-on: windows-2022
-    timeout-minutes: 10
-    permissions:
-      contents: write
-      actions: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-      - name: Retrieve tested artifact matching the merged tree
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $sha = (git rev-parse HEAD).Trim()
-          $tree = (git rev-parse 'HEAD^{tree}').Trim()
-          git merge-base --is-ancestor $sha origin/master
-          if ($LASTEXITCODE -ne 0) { throw 'Release target is not in master' }
-          $runs = gh run list --workflow windows.yml --status success --limit 30 --json databaseId,conclusion,event,headSha | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $matched = $false
-          foreach ($run in $runs | Where-Object { $_.conclusion -eq 'success' -and $_.event -in @('pull_request', 'workflow_dispatch', 'push') }) {
-            $candidateTree = gh api "repos/$env:GITHUB_REPOSITORY/git/commits/$($run.headSha)" --jq '.tree.sha'
-            if ($LASTEXITCODE -ne 0 -or "$candidateTree".Trim() -ne $tree) { continue }
-            if (Test-Path dist) { Remove-Item dist -Recurse -Force -ErrorAction Stop }
-            gh run download $run.databaseId --name desk-impulse-windows-x64 --dir dist
-            if ($LASTEXITCODE -ne 0) { continue }
-            if (!(Test-Path dist/tested-tree.txt) -or !(Test-Path dist/tested-commit.txt) -or !(Test-Path dist/coverage/rust.lcov) -or !(Test-Path dist/coverage/rustsec.json) -or !(Test-Path dist/coverage/browser.txt) -or !(Test-Path dist/coverage/release.txt) -or !(Test-Path dist/coverage/dependencies.txt) -or !(Test-Path dist/coverage/rustsec-windows.json)) { continue }
-            if ((Get-Content dist/tested-tree.txt -Raw).Trim() -ne $tree) { continue }
-            $testedCommit = (Get-Content dist/tested-commit.txt -Raw).Trim()
-            if ($testedCommit -notmatch '^[0-9a-f]{40}$') { throw 'Invalid tested commit identity' }
-            $testedTree = gh api "repos/$env:GITHUB_REPOSITORY/git/commits/$testedCommit" --jq '.tree.sha'
-            if ($LASTEXITCODE -ne 0 -or "$testedTree".Trim() -ne $tree) { throw 'Tested commit tree mismatch' }
-            $matched = $true
-            break
-          }
-          if (!$matched) { throw 'No passing artifact matches the merged source tree; no release was published' }
-          $archive = Get-Item dist/DeskImpulse-windows-x64-portable.zip
-          $checksum = Get-Item "$($archive.FullName).sha256"
-          $expected = ((Get-Content $checksum -Raw).Trim() -split '\s+')[0]
-          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Artifact checksum mismatch' }
-          node scripts/release-reconcile.cjs $sha 'v0.1.14' $archive.FullName $checksum.FullName
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sha = '975cdf6d87e661c1d99dd78618a0c01a1d009e29'
+          $master = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/heads/master" --jq '.object.sha'
+          if ($LASTEXITCODE -ne 0 -or "$master".Trim() -ne $sha) { throw 'Master moved; refusing publication' }
+          $run = gh run view 48983573906 --repo $env:GITHUB_REPOSITORY --json headSha,conclusion,status | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $run.headSha -ne $sha -or $run.conclusion -ne 'success' -or $run.status -ne 'completed') { throw 'Final master CI does not match the release revision' }
+          $runs = gh run list --repo $env:GITHUB_REPOSITORY --workflow windows.yml --event workflow_dispatch --commit $sha --limit 30 --json databaseId,status,conclusion | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect prior dispatches' }
+          if (@($runs | Where-Object { $_.status -ne 'completed' -or $_.conclusion -eq 'success' }).Count -gt 0) { throw 'A dispatch already exists; inspect it before retrying' }
+          gh workflow run windows.yml --repo $env:GITHUB_REPOSITORY --ref master -f publish=true
+          if ($LASTEXITCODE -ne 0) { throw 'Publication dispatch failed' }
+          Write-Output 'Dispatched master publication only; no build requested.'
