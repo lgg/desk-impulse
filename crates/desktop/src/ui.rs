@@ -458,7 +458,7 @@ fn action_picker(ui: &mut Ui, id: &str, value: &mut String, s: &Settings) {
         .actions
         .iter()
         .find(|a| &a.id == value)
-        .map(|a| a.name.clone())
+        .map(|a| preview_name(&a.name))
         .unwrap_or_else(|| t("Select action"));
     egui::ComboBox::from_id_salt(id)
         .selected_text(title)
@@ -466,25 +466,78 @@ fn action_picker(ui: &mut Ui, id: &str, value: &mut String, s: &Settings) {
         .show_ui(ui, |ui| {
             for a in &s.actions {
                 if !matches!(a.action, Action::Workflow { .. }) {
-                    ui.selectable_value(value, a.id.clone(), &a.name);
+                    ui.selectable_value(value, a.id.clone(), preview_name(&a.name));
                 }
             }
         });
 }
+#[derive(Default)]
+struct NameSearch {
+    normalized: Option<Vec<String>>,
+    query: Option<String>,
+    indices: Vec<usize>,
+}
+impl NameSearch {
+    fn invalidate(&mut self) {
+        self.normalized = None;
+        self.query = None;
+    }
+    fn matching<'a>(&mut self, query: &str, names: impl Iterator<Item = &'a str>) -> &[usize] {
+        let normalized = self
+            .normalized
+            .get_or_insert_with(|| names.map(str::to_lowercase).collect());
+        if self.query.as_deref() != Some(query) {
+            let needle = query.to_lowercase();
+            self.indices = normalized
+                .iter()
+                .enumerate()
+                .filter_map(|(i, name)| (needle.is_empty() || name.contains(&needle)).then_some(i))
+                .collect();
+            self.query = Some(query.to_owned());
+        }
+        &self.indices
+    }
+}
+fn preview_name(name: &str) -> String {
+    let mut chars = name.chars();
+    let mut result: String = chars.by_ref().take(100).collect();
+    if chars.next().is_some() {
+        result.push('…');
+    }
+    result
+}
 fn args_editor(ui: &mut Ui, args: &mut Vec<String>) {
     ui.label(t("Arguments · one field per argument"));
     let mut remove = None;
-    for (i, arg) in args.iter_mut().enumerate() {
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(arg)
-                    .desired_width((ui.available_width() - 42.0).max(80.0)),
-            );
-            if ui.small_button("−").clicked() {
-                remove = Some(i);
+    let row_height = ui.spacing().interact_size.y;
+    egui::ScrollArea::vertical()
+        .id_salt("argument_rows")
+        .max_height(240.0)
+        .show_rows(ui, row_height, args.len(), |ui, range| {
+            for i in range {
+                let arg = &mut args[i];
+                ui.push_id(i, |ui| {
+                    ui.horizontal(|ui| {
+                        if arg.len() > 4 * 32767 || arg.encode_utf16().count() >= 32767 {
+                            ui.label(t(
+                                "Oversized argument retained; remove or replace it before running",
+                            ));
+                            if ui.small_button(t("Clear")).clicked() {
+                                arg.clear();
+                            }
+                        } else {
+                            ui.add(
+                                egui::TextEdit::singleline(arg)
+                                    .desired_width((ui.available_width() - 42.0).max(80.0)),
+                            );
+                        }
+                        if ui.small_button("−").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                });
             }
         });
-    }
     if let Some(i) = remove {
         args.remove(i);
     }
@@ -521,6 +574,10 @@ fn preview(ui: &mut Ui, layout: &Layout, count: usize, gap: i32, padding: i32) {
                 ui.visuals().text_color(),
             );
         }
+    } else {
+        ui.label(t(
+            "Layout does not fit the requested count or preview work area",
+        ));
     }
 }
 struct EditorInventory<'a> {
@@ -529,6 +586,24 @@ struct EditorInventory<'a> {
     tabs: &'a [TabId],
     icons: &'a std::collections::BTreeMap<String, egui::TextureHandle>,
 }
+fn apply_launch_preset(
+    preset: (&str, bool),
+    reset: bool,
+    executable: &mut String,
+    args: &mut Vec<String>,
+    cwd: &mut String,
+    mode: &mut LaunchMode,
+    elevated: &mut bool,
+) {
+    *executable = preset.0.into();
+    *elevated = preset.1;
+    *mode = LaunchMode::FocusOrLaunch;
+    if reset {
+        args.clear();
+        cwd.clear();
+    }
+}
+
 fn edit_action(
     ui: &mut Ui,
     a: &mut Action,
@@ -558,11 +633,25 @@ fn edit_action(
                     ("Task Manager", "taskmgr.exe", true),
                     ("Chrome", "chrome.exe", false),
                 ] {
-                    if ui.button(t(label)).clicked() {
-                        *executable = exe.into();
-                        *elevated = admin;
-                        *mode = LaunchMode::FocusOrLaunch;
-                    }
+                    ui.menu_button(t(label), |ui| {
+                        for (reset, description) in [
+                            (true, "Apply standard preset; reset arguments and directory"),
+                            (false, "Apply preset; keep custom arguments and directory"),
+                        ] {
+                            if ui.button(t(description)).clicked() {
+                                apply_launch_preset(
+                                    (exe, admin),
+                                    reset,
+                                    executable,
+                                    args,
+                                    cwd,
+                                    mode,
+                                    elevated,
+                                );
+                                ui.close_menu();
+                            }
+                        }
+                    });
                 }
             });
             text_field(ui, "Executable or full path", executable);
@@ -613,6 +702,7 @@ fn edit_action(
                 *p = None;
             }
             if !*system {
+                let previous_mode = mode.clone();
                 combo(
                     ui,
                     "browser_mode",
@@ -626,6 +716,12 @@ fn edit_action(
                         (BrowserMode::FocusOrOpen, "Focus exact URL or open"),
                     ],
                 );
+                if previous_mode != *mode
+                    && !matches!(mode, BrowserMode::FocusOnly | BrowserMode::FocusOrOpen)
+                    && selected.take().is_some()
+                {
+                    ui.label(t("Pinned tab cleared for the selected creation policy"));
+                }
                 if *mode == BrowserMode::FocusOrOpen {
                     combo(
                         ui,
@@ -672,7 +768,10 @@ fn edit_action(
                             if ui
                                 .selectable_label(
                                     selected.as_ref().is_some_and(|x| {
-                                        x.tab == tab.tab && x.profile == tab.profile
+                                        x.tab == tab.tab
+                                            && x.profile == tab.profile
+                                            && x.session == tab.session
+                                            && x.window == tab.window
                                     }),
                                     &tab.url,
                                 )
@@ -687,7 +786,7 @@ fn edit_action(
                     });
                 placement(ui, p, s, ds);
                 if p.is_some() {
-                    ui.label(RichText::new(t("Placement requires an unambiguous native window and may report a partial result.")).weak());
+                    ui.label(RichText::new(t("Placement requires an exact browser window and unique display mapping; verification may be partial.")).weak());
                 }
             }
         }
@@ -715,14 +814,23 @@ fn edit_action(
             }
             if selection.rule == Selection::WorkflowOutputs {
                 let mut remove = None;
-                for (i, id) in selection.outputs.iter_mut().enumerate() {
-                    ui.push_id(i, |ui| {
-                        action_picker(ui, "layout_output", id, s);
-                        if ui.small_button(t("Remove")).clicked() {
-                            remove = Some(i);
+                let row_height = ui.spacing().interact_size.y;
+                egui::ScrollArea::vertical()
+                    .id_salt("output_rows")
+                    .max_height(240.0)
+                    .show_rows(ui, row_height, selection.outputs.len(), |ui, range| {
+                        for i in range {
+                            let id = &mut selection.outputs[i];
+                            ui.push_id(i, |ui| {
+                                ui.horizontal(|ui| {
+                                    action_picker(ui, "layout_output", id, s);
+                                    if ui.small_button(t("Remove")).clicked() {
+                                        remove = Some(i);
+                                    }
+                                });
+                            });
                         }
                     });
-                }
                 if let Some(i) = remove {
                     selection.outputs.remove(i);
                 }
@@ -938,11 +1046,37 @@ fn edit_action(
         }
     }
 }
+#[derive(Clone)]
+enum PendingSettings {
+    Save(Arc<Settings>),
+    Import(Arc<Settings>),
+}
+impl PendingSettings {
+    fn submitted_draft(&self) -> &Settings {
+        match self {
+            Self::Save(draft) | Self::Import(draft) => draft,
+        }
+    }
+}
+fn adopt_committed_draft(
+    draft: &mut Settings,
+    pending: Option<&PendingSettings>,
+    committed: &Settings,
+) -> bool {
+    if pending.is_some_and(|p| p.submitted_draft() == draft) && draft != committed {
+        *draft = committed.clone();
+        return true;
+    }
+    false
+}
 struct Desktop {
     client: Client,
     draft: Settings,
     saved: Arc<Settings>,
-    pending: Option<Arc<Settings>>,
+    pending: Option<PendingSettings>,
+    import_confirm: Option<(PathBuf, Arc<Settings>)>,
+    action_search: NameSearch,
+    snippet_search: NameSearch,
     page: usize,
     action: Option<String>,
     snippet: Option<String>,
@@ -1039,6 +1173,9 @@ impl Desktop {
         Ok(Self {
             saved: client.initial.clone(),
             pending: None,
+            import_confirm: None,
+            action_search: NameSearch::default(),
+            snippet_search: NameSearch::default(),
             draft,
             client,
             page: 0,
@@ -1143,13 +1280,19 @@ impl Desktop {
     }
 
     fn submit(&mut self, job: Job) {
+        if self.recording.is_some()
+            && matches!(&job, Job::Apply(_) | Job::Import(_) | Job::ExportDraft(..))
+        {
+            self.status = t("Finish or cancel shortcut recording first");
+            return;
+        }
         if self.client.read_only && crate::runtime::writes_settings(&job) {
             self.status = t("Read-only settings: persistent changes are disabled");
             return;
         }
         let pending = match &job {
-            Job::Apply(s) => Some(s.clone()),
-            Job::Import(_) => Some(Arc::new(self.draft.clone())),
+            Job::Apply(s) => Some(PendingSettings::Save(s.clone())),
+            Job::Import(_) => Some(PendingSettings::Import(Arc::new(self.draft.clone()))),
             _ => None,
         };
         if pending.is_some() && self.pending.is_some() {
@@ -1229,9 +1372,9 @@ impl Desktop {
                 }
                 Event::SystemTheme(dark) => self.system_dark = dark,
                 Event::Applied(s) => {
-                    if self.pending.as_deref() == Some(&self.draft) && self.draft != *s {
-                        self.draft = (*s).clone();
-                    }
+                    self.action_search.invalidate();
+                    self.snippet_search.invalidate();
+                    adopt_committed_draft(&mut self.draft, self.pending.as_ref(), &s);
                     self.pending = None;
                     self.saved = s;
                     if self.quit_pending && self.dirty() {
@@ -1239,7 +1382,11 @@ impl Desktop {
                         self.quit_prompt = true;
                         self.status = t("Saved; newer edits are still unsaved");
                     } else {
-                        self.status = t("Saved");
+                        self.status = if self.saved.has_enabled_external_triggers() {
+                            t("Saved; external triggers are unsupported and inactive")
+                        } else {
+                            t("Saved")
+                        };
                     }
                 }
                 Event::Status(s) => self.status = s,
@@ -1290,6 +1437,8 @@ impl Desktop {
                         match verified_rebind(&self.draft, &base, &self.displays, &old, &new) {
                             Ok(candidate) => {
                                 self.draft = candidate;
+                                self.action_search.invalidate();
+                                self.snippet_search.invalidate();
                                 self.status = t("Display rebound; save changes to apply");
                             }
                             Err(error) => self.status = error.to_string(),
@@ -1355,6 +1504,7 @@ impl Desktop {
             if ui.button(t("New action")).clicked() {
                 let id = fresh();
                 let action = new_action(self.new_kind, &self.draft);
+                self.action_search.invalidate();
                 self.draft.actions.push(ActionSpec {
                     id: id.clone(),
                     name: t(KINDS[self.new_kind]),
@@ -1376,15 +1526,17 @@ impl Desktop {
             ui.label(format!("{}: {}", t("Browser tabs"), t(message)));
         }
         text_field(ui, "Search actions", &mut self.filter);
-        let needle = self.filter.to_lowercase();
-        let filtered: Vec<_> = self
-            .draft
-            .actions
-            .iter()
-            .filter(|a| needle.is_empty() || a.name.to_lowercase().contains(&needle))
-            .collect();
+        let filtered = self.action_search.matching(
+            &self.filter,
+            self.draft.actions.iter().map(|a| a.name.as_str()),
+        );
         let mut first = std::collections::HashMap::new();
-        for trigger in &self.draft.triggers {
+        for trigger in self
+            .draft
+            .triggers
+            .iter()
+            .filter(|trigger| trigger.enabled && matches!(trigger.kind, TriggerKind::Hotkey(_)))
+        {
             first
                 .entry(trigger.action.as_str())
                 .or_insert(&trigger.kind);
@@ -1396,7 +1548,8 @@ impl Desktop {
             .id_salt("action-list")
             .max_height(240.0)
             .show_rows(ui, row_height, filtered.len(), |ui, range| {
-                for a in &filtered[range] {
+                for &index in &filtered[range] {
+                    let a = &self.draft.actions[index];
                     let hot = match first.get(a.id.as_str()) {
                         Some(TriggerKind::Hotkey(h)) => h.label(),
                         _ => String::new(),
@@ -1404,7 +1557,12 @@ impl Desktop {
                     if ui
                         .selectable_label(
                             self.action.as_ref() == Some(&a.id),
-                            format!("{}  ·  {}  {}", a.name, t(KINDS[kind(&a.action)]), hot),
+                            format!(
+                                "{}  ·  {}  {}",
+                                preview_name(&a.name),
+                                t(KINDS[kind(&a.action)]),
+                                hot
+                            ),
                         )
                         .clicked()
                     {
@@ -1422,7 +1580,16 @@ impl Desktop {
         let mut duplicate = false;
         let mut delete = false;
         let mut run = false;
-        text_field(ui, "Action name", &mut self.draft.actions[index].name);
+        ui.label(t("Action name"));
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut self.draft.actions[index].name)
+                    .desired_width(f32::INFINITY),
+            )
+            .changed()
+        {
+            self.action_search.invalidate();
+        }
         let mut edited = std::mem::replace(
             &mut self.draft.actions[index].action,
             Action::Workflow { steps: Vec::new() },
@@ -1461,11 +1628,13 @@ impl Desktop {
         for trigger in self.draft.triggers.iter_mut().filter(|x| x.action == id) {
             ui.push_id(&trigger.id, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut trigger.enabled, t("Enabled"));
                     if let TriggerKind::Hotkey(h) = &trigger.kind {
+                        ui.checkbox(&mut trigger.enabled, t("Enabled"));
                         if ui.button(h.label()).clicked() {
                             rec = Some(trigger.id.clone());
                         }
+                    } else {
+                        ui.label(t("Unsupported external trigger; not active"));
                     }
                     if ui.small_button(t("Remove")).clicked() {
                         remove = Some(trigger.id.clone());
@@ -1501,9 +1670,11 @@ impl Desktop {
             a.id = fresh();
             a.name = format!("{} · {}", a.name, t("Copy"));
             self.action = Some(a.id.clone());
+            self.action_search.invalidate();
             self.draft.actions.push(a);
         }
         if delete {
+            self.action_search.invalidate();
             match self.draft.remove_action(&id) {
                 Ok(()) => self.action = None,
                 Err(_) => {
@@ -1523,6 +1694,7 @@ impl Desktop {
         );
         if ui.button(t("New snippet")).clicked() {
             let id = fresh();
+            self.snippet_search.invalidate();
             self.draft.snippets.push(Snippet {
                 id: id.clone(),
                 name: t("New snippet"),
@@ -1532,13 +1704,10 @@ impl Desktop {
             self.snippet_page = 0;
         }
         text_field(ui, "Search snippets", &mut self.filter);
-        let needle = self.filter.to_lowercase();
-        let filtered: Vec<_> = self
-            .draft
-            .snippets
-            .iter()
-            .filter(|s| needle.is_empty() || s.name.to_lowercase().contains(&needle))
-            .collect();
+        let filtered = self.snippet_search.matching(
+            &self.filter,
+            self.draft.snippets.iter().map(|s| s.name.as_str()),
+        );
         let row_height = ui
             .text_style_height(&egui::TextStyle::Body)
             .max(ui.spacing().interact_size.y);
@@ -1546,9 +1715,13 @@ impl Desktop {
             .id_salt("snippet-list")
             .max_height(200.0)
             .show_rows(ui, row_height, filtered.len(), |ui, range| {
-                for s in &filtered[range] {
+                for &index in &filtered[range] {
+                    let s = &self.draft.snippets[index];
                     if ui
-                        .selectable_label(self.snippet.as_ref() == Some(&s.id), &s.name)
+                        .selectable_label(
+                            self.snippet.as_ref() == Some(&s.id),
+                            preview_name(&s.name),
+                        )
                         .clicked()
                     {
                         self.snippet = Some(s.id.clone());
@@ -1563,7 +1736,16 @@ impl Desktop {
             return;
         };
         ui.separator();
-        text_field(ui, "Snippet name", &mut self.draft.snippets[i].name);
+        ui.label(t("Snippet name"));
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut self.draft.snippets[i].name)
+                    .desired_width(f32::INFINITY),
+            )
+            .changed()
+        {
+            self.snippet_search.invalidate();
+        }
         if !snippet_editor(
             ui,
             &id,
@@ -1584,6 +1766,7 @@ impl Desktop {
             s.name = format!("{} · {}", s.name, t("Copy"));
             self.snippet = Some(s.id.clone());
             self.snippet_page = 0;
+            self.snippet_search.invalidate();
             self.draft.snippets.push(s);
         }
         if del {
@@ -1595,6 +1778,7 @@ impl Desktop {
             {
                 self.status = t("Remove actions referencing this snippet first");
             } else {
+                self.snippet_search.invalidate();
                 self.draft.snippets.remove(i);
                 self.snippet = None;
             }
@@ -1609,6 +1793,7 @@ impl Desktop {
             let action = existing.unwrap_or_else(|| {
                 let action = fresh();
                 let name = self.draft.snippets[i].name.clone();
+                self.action_search.invalidate();
                 self.draft.actions.push(ActionSpec {
                     id: action.clone(),
                     name,
@@ -1803,14 +1988,32 @@ impl Desktop {
         text_field(ui, "JSON file path", &mut self.path);
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(!self.client.read_only, egui::Button::new(t("Import")))
+                .add_enabled(
+                    !self.client.read_only && self.pending.is_none(),
+                    egui::Button::new(t("Import")),
+                )
                 .clicked()
                 && !self.path.trim().is_empty()
             {
-                self.submit(Job::Import(PathBuf::from(&self.path)));
+                let path = PathBuf::from(&self.path);
+                if self.dirty() {
+                    self.import_confirm = Some((path, Arc::new(self.draft.clone())));
+                } else {
+                    self.submit(Job::Import(path));
+                }
             }
             if ui.button(t("Export")).clicked() && !self.path.trim().is_empty() {
                 self.submit(Job::Export(PathBuf::from(&self.path)));
+            }
+            if ui
+                .add_enabled(self.dirty(), egui::Button::new(t("Export valid draft")))
+                .clicked()
+                && !self.path.trim().is_empty()
+            {
+                self.submit(Job::ExportDraft(
+                    PathBuf::from(&self.path),
+                    Arc::new(self.draft.clone()),
+                ));
             }
         });
         ui.separator();
@@ -1977,7 +2180,10 @@ impl eframe::App for Desktop {
                 }
                 if ui
                     .add_enabled(
-                        dirty && self.pending.is_none() && !self.client.read_only,
+                        dirty
+                            && self.pending.is_none()
+                            && self.recording.is_none()
+                            && !self.client.read_only,
                         egui::Button::new(t("Save changes")).fill(ACCENT.gamma_multiply(0.55)),
                     )
                     .clicked()
@@ -1985,10 +2191,15 @@ impl eframe::App for Desktop {
                     self.submit(Job::Apply(Arc::new(self.draft.clone())));
                 }
                 if ui
-                    .add_enabled(dirty, egui::Button::new(t("Discard changes")))
+                    .add_enabled(
+                        dirty && self.pending.is_none() && self.recording.is_none(),
+                        egui::Button::new(t("Discard changes")),
+                    )
                     .clicked()
                 {
                     self.draft = (*self.saved).clone();
+                    self.action_search.invalidate();
+                    self.snippet_search.invalidate();
                 }
             });
             if !wide {
@@ -2040,6 +2251,41 @@ impl eframe::App for Desktop {
                 });
         });
         self.recorder(ctx);
+        if let Some((_, confirmed_draft)) = &self.import_confirm {
+            let unchanged = confirmed_draft.as_ref() == &self.draft;
+            let mut decision = None;
+            egui::Window::new(t("Confirm import"))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(t(
+                        "Import replaces unsaved changes. Cancel to save them first.",
+                    ));
+                    if !unchanged {
+                        ui.label(t("Draft changed; cancel and confirm the import again."));
+                    }
+                    if ui
+                        .add_enabled(
+                            unchanged && self.pending.is_none(),
+                            egui::Button::new(t("Discard draft and import")),
+                        )
+                        .clicked()
+                    {
+                        decision = Some(true);
+                    }
+                    if ui.button(t("Cancel")).clicked() {
+                        decision = Some(false);
+                    }
+                });
+            if let Some(confirm) = decision {
+                if let Some((path, draft)) = self.import_confirm.take() {
+                    if confirm && draft.as_ref() == &self.draft {
+                        self.submit(Job::Import(path));
+                    }
+                }
+            }
+        }
         if self.quit_prompt {
             egui::Window::new(t("Confirm exit"))
                 .collapsible(false)
@@ -2056,7 +2302,7 @@ impl eframe::App for Desktop {
                         ui.label(t("Unsaved settings will be lost if discarded."));
                         if ui
                             .add_enabled(
-                                !self.client.read_only,
+                                !self.client.read_only && self.recording.is_none(),
                                 egui::Button::new(t("Save and quit")),
                             )
                             .clicked()
@@ -2281,5 +2527,135 @@ mod inventory_generation_tests {
         assert!(!inventory_reply_matches(None, None));
         assert!(InventoryState::Failed.hint().is_some());
         assert!(InventoryState::Ready.hint().is_none());
+    }
+}
+
+#[cfg(test)]
+mod search_cache_tests {
+    use super::*;
+    #[test]
+    fn search_rebuilds_only_on_query_or_name_revision() {
+        let mut cache = NameSearch::default();
+        let names = ["First", "Действие", "third"];
+        assert_eq!(cache.matching("ДЕЙ", names.iter().copied()), &[1]);
+        assert_eq!(
+            cache.matching("ДЕЙ", std::iter::from_fn(|| panic!("must not scan"))),
+            &[1]
+        );
+        assert_eq!(
+            cache.matching(
+                "third",
+                std::iter::from_fn(|| panic!("must not normalize again"))
+            ),
+            &[2]
+        );
+        cache.invalidate();
+        assert!(cache.matching("ДЕЙ", ["new"].into_iter()).is_empty());
+        assert_eq!(preview_name(&"🦀".repeat(1000)).chars().count(), 101);
+    }
+}
+
+#[cfg(test)]
+mod settings_transaction_regressions {
+    use super::*;
+
+    #[test]
+    fn import_adopts_only_the_confirmed_draft_and_keeps_later_edits() {
+        let original = Settings::default();
+        let mut draft = original.clone();
+        draft.theme = Theme::Dark;
+        let pending = PendingSettings::Import(Arc::new(draft.clone()));
+        let mut imported = original;
+        imported.autostart = true;
+        let mut unchanged = draft.clone();
+        assert!(adopt_committed_draft(
+            &mut unchanged,
+            Some(&pending),
+            &imported
+        ));
+        assert_eq!(unchanged, imported);
+        draft.theme = Theme::Light;
+        let later = draft.clone();
+        assert!(!adopt_committed_draft(
+            &mut draft,
+            Some(&pending),
+            &imported
+        ));
+        assert_eq!(draft, later);
+        assert!(!adopt_committed_draft(&mut draft, None, &imported));
+        assert_eq!(draft, later);
+    }
+
+    #[test]
+    fn save_ack_never_replaces_newer_draft() {
+        let mut draft = Settings::default();
+        let submitted = Arc::new(draft.clone());
+        let pending = PendingSettings::Save(submitted.clone());
+        draft.autostart = true;
+        assert!(!adopt_committed_draft(
+            &mut draft,
+            Some(&pending),
+            &submitted
+        ));
+        assert!(draft.autostart);
+    }
+
+    #[test]
+    fn large_unicode_inventory_is_cached_across_queries() {
+        let names: Vec<_> = (0..1000)
+            .map(|i| format!("{i} {}", "Действие🦀".repeat(256)))
+            .collect();
+        let mut cache = NameSearch::default();
+        assert_eq!(
+            cache
+                .matching("ДЕЙСТВИЕ", names.iter().map(String::as_str))
+                .len(),
+            1000
+        );
+        assert_eq!(
+            cache.matching("999 ", std::iter::from_fn(|| panic!("must not scan"))),
+            &[999]
+        );
+        cache.invalidate();
+        assert_eq!(cache.matching("", ["new"].into_iter()), &[0]);
+    }
+}
+
+#[cfg(test)]
+mod preset_regressions {
+    use super::*;
+
+    #[test]
+    fn standard_preset_resets_only_when_explicitly_requested() {
+        let mut executable = "old.exe".to_owned();
+        let mut args = vec!["custom".to_owned()];
+        let mut cwd = "old-directory".to_owned();
+        let mut mode = LaunchMode::AlwaysNew;
+        let mut elevated = false;
+        apply_launch_preset(
+            ("wt.exe", true),
+            false,
+            &mut executable,
+            &mut args,
+            &mut cwd,
+            &mut mode,
+            &mut elevated,
+        );
+        assert_eq!(executable, "wt.exe");
+        assert_eq!(args, ["custom"]);
+        assert_eq!(cwd, "old-directory");
+        assert_eq!(mode, LaunchMode::FocusOrLaunch);
+        assert!(elevated);
+        apply_launch_preset(
+            ("wt.exe", false),
+            true,
+            &mut executable,
+            &mut args,
+            &mut cwd,
+            &mut mode,
+            &mut elevated,
+        );
+        assert!(args.is_empty() && cwd.is_empty());
+        assert!(!elevated);
     }
 }

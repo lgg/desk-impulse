@@ -36,18 +36,7 @@ extern "system" {
     ) -> i32;
 }
 fn same_path(a: &Path, b: &Path) -> bool {
-    let canonical = (fs::canonicalize(a), fs::canonicalize(b));
-    let pair = match canonical {
-        (Ok(a), Ok(b)) => (Ok(a), Ok(b)),
-        _ => (std::path::absolute(a), std::path::absolute(b)),
-    };
-    match pair {
-        (Ok(a), Ok(b)) => a
-            .as_os_str()
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()),
-        _ => false,
-    }
+    win::same_file_path(a, b)
 }
 fn local_appdata() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
@@ -62,13 +51,16 @@ fn alias_identity(bytes: &[u8]) -> Option<(String, PathBuf)> {
     let payload = bytes.get(8..8 + size)?;
     if payload.len() < 4
         || u32::from_le_bytes(payload[..4].try_into().ok()?) != 3
-        || (payload.len() - 4) % 2 != 0
+        || !(payload.len() - 4).is_multiple_of(2)
     {
         return None;
     }
     let utf: Vec<u16> = payload[4..]
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
         .collect();
     if utf.last() != Some(&0) {
         return None;

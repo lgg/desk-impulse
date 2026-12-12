@@ -3,9 +3,9 @@ members = ["crates/core", "crates/desktop"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.13"
+version = "0.1.14"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.100.1"
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive", "rc"] }

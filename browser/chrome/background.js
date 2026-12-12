@@ -9,6 +9,27 @@ let connecting = false;
 let busy = false;
 const MAX_RETRIES = 5;
 const connectionGuard=Symbol("connectionGuard");
+const mutationIssued=Symbol("mutationIssued");
+let inventorySnapshot=null;
+function issue(m) { checkDeadline(m); m[mutationIssued]=true; }
+function inventoryPage(m, tabs) {
+  if (m.snapshot==null) {
+    if (m.offset!==0 || !Array.isArray(tabs) || tabs.length>4096) throw Error("Invalid inventory start");
+    const text=JSON.stringify(tabs);
+    if (new TextEncoder().encode(text).length>32*1024*1024) throw Error("Browser inventory exceeds supported byte limit");
+    inventorySnapshot={id:crypto.randomUUID(),text,next:0,expires:Date.now()+30000};
+  }
+  const snapshot=inventorySnapshot;
+  if (!snapshot || Date.now()>=snapshot.expires || (m.snapshot!=null&&m.snapshot!==snapshot.id) || m.offset!==snapshot.next) throw Error("Inventory snapshot expired or changed");
+  let end=Math.min(snapshot.text.length,m.offset+65536);
+  if (end<snapshot.text.length && snapshot.text.charCodeAt(end)>=0xdc00 && snapshot.text.charCodeAt(end)<=0xdfff) end--;
+  const chunk=snapshot.text.slice(m.offset,end);
+  const done=end===snapshot.text.length;
+  const result={snapshot:snapshot.id,offset:m.offset,next:end,chunk,done};
+  snapshot.next=end;
+  if(done) inventorySnapshot=null;
+  return result;
+}
 
 async function identity() {
   const saved = await chrome.storage.local.get("profile");
@@ -68,6 +89,7 @@ async function focusWindow(id, m, expectedTab) {
   }
   checkDeadline(m);
   if (w.focused && w.state!=="minimized") return;
+  issue(m);
   await chrome.windows.update(id, w.state === "minimized" ? {state:"normal",focused:true} : {focused:true});
 }
 async function exactTab(m) {
@@ -131,7 +153,7 @@ async function place(m) {
   if (!latest.active || !latestWindow.focused || latestWindow.type && latestWindow.type!=="normal") throw Error("Browser tab no longer active");
   let bounds=placementBounds(m.placement,displays,activeBounds(latestWindow));
   if (latestWindow.state!=="normal") {
-    checkDeadline(m);
+    issue(m);
     await chrome.windows.update(m.window,{state:"normal"});
     displays=await chrome.system.display.getInfo();
     latestWindow=await chrome.windows.get(m.window);
@@ -143,7 +165,7 @@ async function place(m) {
   const planned=unique(displays.filter(d=>inside(requested,rect(d.workArea))),"Placement work area not unique");
   const plannedNative=unique(m.placement.displays.filter(d=>matchesDisplay(d,planned)),"Display coordinate mapping is not unique");
   const plannedWork=rect(planned.workArea);
-  checkDeadline(m);
+  issue(m);
   await chrome.windows.update(m.window,bounds);
   const afterDisplays=await chrome.system.display.getInfo();
   const confirmed=mappedDisplay(m.placement.displays,afterDisplays,plannedNative.id);
@@ -254,6 +276,11 @@ async function execute(m) {
   checkDeadline(m);
   if (m.op === "ping") return true;
   if (m.op === "list") return (await chrome.tabs.query({})).filter(t=>t.id!=null&&typeof (t.pendingUrl||t.url)==="string").map(asTab);
+  if (m.op === "list_page") {
+    const tabs=m.snapshot==null?(await chrome.tabs.query({})).filter(t=>t.id!=null&&typeof (t.pendingUrl||t.url)==="string").map(asTab):null;
+    checkDeadline(m);
+    return inventoryPage(m,tabs);
+  }
   if (!allowed(m.url)) throw Error("Only HTTP(S) URLs without credentials are allowed");
   if (m.op === "place") return place(m);
   if (m.op==="layout_state_v1") {
@@ -272,12 +299,14 @@ async function execute(m) {
   if (m.op === "focus") {
     const t=await exactTab(m);
     checkDeadline(m);
+    issue(m);
     await chrome.tabs.update(t.id,{active:true});
     const activated=await exactTab(m);
     return mutationResult(activated,m,false,!!activated.active);
   }
   if (m.op === "new_window") {
     checkDeadline(m);
+    issue(m);
     const w=await chrome.windows.create({url:m.url,focused:true});
     return createdWindowResult(w,m);
   }
@@ -291,18 +320,21 @@ async function execute(m) {
   if (!w) {
     if (m.op==="replace") throw Error("No active normal browser window");
     checkDeadline(m);
+    issue(m);
     w=await chrome.windows.create({url:m.url,focused:true});
     return createdWindowResult(w,m);
   }
   let t;
   if (m.op==="new_tab") {
     checkDeadline(m);
+    issue(m);
     t=await chrome.tabs.create({windowId:w.id,url:m.url,active:true});
   } else {
     const active=unique(await chrome.tabs.query({windowId:w.id,active:true}),"No unique active tab");
     const current=await chrome.tabs.get(active.id);
     if (current.id!==active.id || !current.active || current.windowId!==w.id) throw Error("Active tab changed before replacement");
     checkDeadline(m);
+    issue(m);
     t=await chrome.tabs.update(active.id,{url:m.url,active:true});
     if (!t || t.id!==active.id) throw Error("Tab mutation identity changed");
   }
@@ -323,15 +355,25 @@ function reconnectNow() {
   void connect();
 }
 async function dispatch(m,isCurrent=()=>true) {
-  if (busy) throw Error("Previous browser operation is still running");
+  if (busy) {
+    if (m.tracked_mutation===true) return {phase:"rejected"};
+    throw Error("Previous browser operation is still running");
+  }
   busy=true;
   const request={...m,[connectionGuard]:isCurrent};
-  try {const result=await execute(request);checkDeadline(request);return result;}
-  finally {busy=false;}
+  try {
+    const result=await execute(request);
+    checkDeadline(request);
+    return request.tracked_mutation===true?{phase:"observed",tab:result}:result;
+  } catch (error) {
+    if(request.tracked_mutation===true) return {phase:request[mutationIssued]?"unknown":"rejected"};
+    throw error;
+  } finally {busy=false;}
 }
 function disconnect(p) {
   if (port!==p) return;
   port=null;
+  inventorySnapshot=null;
   if (readyAt && Date.now()-readyAt>=60000) {retryDelay=1000;retries=0;}
   readyAt=0;
   try {p.disconnect();}
@@ -348,13 +390,21 @@ async function connect() {
     await chrome.storage.session.set({session});
     const p=chrome.runtime.connectNative("space.deskimpulse.bridge");
     port=p;
+    let activeRequest=null;
     p.onMessage.addListener(async m=>{
       if (port!==p) return;
       if (m.op==="ready") {readyAt=Date.now();return;}
       if (typeof m.request!=="string") return;
+      if (m.op==="cancel") {
+        if(activeRequest?.id===m.request) activeRequest.cancelled=true;
+        return;
+      }
+      const current={id:m.request,cancelled:false};
+      if (!activeRequest) activeRequest=current;
       let reply;
-      try {reply={request:m.request,ok:true,result:await dispatch(m,()=>port===p)};}
+      try {reply={request:m.request,ok:true,result:await dispatch(m,()=>port===p&&!current.cancelled)};}
       catch (error) {reply={request:m.request,ok:false,error:String(error.message||"Browser operation failed").slice(0,200)};}
+      if (activeRequest===current) activeRequest=null;
       if (port!==p) return;
       try {p.postMessage(reply);}
       catch (error) {console.warn("DeskImpulse native reply failed",error.name);disconnect(p);}
@@ -363,7 +413,7 @@ async function connect() {
       void chrome.runtime.lastError;
       disconnect(p);
     });
-    p.postMessage({op:"hello",profile});
+    p.postMessage({op:"hello",profile,paged_inventory:true});
   } catch (error) {
     console.warn("DeskImpulse connection failed",error.name);
     if (port) disconnect(port);else scheduleReconnect();

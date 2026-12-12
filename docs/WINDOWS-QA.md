@@ -125,3 +125,13 @@ Pre-CI independent evidence for the code candidate: 33/33 core Rust tests in the
 - A21/A22: move the foreground window between capture and execution, change topology during capture/identify/Undo, reorder monitor enumeration, and confirm the overlay numbers follow the UI snapshot rather than a fresh enumeration.
 
 Automated regressions are in the source; final Windows compile, strict lint, test and package checks must pass on the exact candidate tree. Interactive Windows/Chrome/UAC and real monitor acceptance remain pending in #29; no physical results are claimed.
+
+## v0.1.14 candidate validation additions
+
+Before merging, run the final locked Windows x64 workflow, including formatting, Clippy, RustSec, instrumented Rust tests, Node tests with coverage and Portable archive verification. Record actual coverage, advisory findings and exact artifact/tree identity. Exercise external edits during save, dirty import and failed import, observer loss, mixed-DPI overlays, disappearing/reused windows, uncertain Undo, cancellation during Chrome preflight and after mutation, large paged inventories, NTFS case-sensitive directories, and preset transitions. Verify release-resume behavior with mocked or isolated release state; do not publish a release as part of audit remediation. Physical acceptance remains tracked separately. No new test or coverage result is asserted here.
+
+For the dependency gate, inspect both the complete scanner JSON and the target-resolved classification, including build and dev dependencies. Preserve diagnostic artifacts even when validation fails. Review maintenance advisories individually; a lockfile name match alone is not proof of Windows reachability. Verify CLI large-inventory cancellation/deadline and case-sensitive executable identity on Windows. The source-level regression fixtures do not replace physical acceptance.
+
+## Stable download filenames (v0.1.14 onward)
+
+The ZIP and SHA256 assets are named `DeskImpulse-windows-x64-portable.zip` and `DeskImpulse-windows-x64-portable.zip.sha256` in packaging, artifact reuse and publication. Check the archive name in the SHA256 companion. After explicit publication, verify the release is stable, the latest API returns the same release ID/tag, both assets match their tested hashes, and the permanent [ZIP](https://github.com/lgg/desk-impulse/releases/latest/download/DeskImpulse-windows-x64-portable.zip) and [SHA256](https://github.com/lgg/desk-impulse/releases/latest/download/DeskImpulse-windows-x64-portable.zip.sha256) links download the matching pair. Existing releases retain historical names; direct latest downloads begin working with the first publication using the stable names.

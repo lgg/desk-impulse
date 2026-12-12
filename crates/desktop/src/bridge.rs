@@ -19,7 +19,7 @@ use std::{
     sync::mpsc,
     time::{Duration, Instant},
 };
-const MAX: usize = 1024 * 1024;
+pub(crate) const MAX: usize = 1024 * 1024;
 const PIPE_PROTOCOL: u8 = 2;
 #[link(name = "bcrypt")]
 extern "system" {
@@ -64,6 +64,8 @@ pub struct Endpoint {
     pub profile: String,
     pub pid: u32,
     pub started: u64,
+    #[serde(default)]
+    paged_inventory: bool,
 }
 fn legacy_port_absent(port: &u16) -> bool {
     *port == 0
@@ -80,8 +82,17 @@ impl Endpoint {
             profile,
             pid,
             started,
+            paged_inventory: false,
         })
     }
+    pub fn enable_paged_inventory(&mut self) {
+        self.paged_inventory = true;
+    }
+
+    pub fn supports_paged_inventory(&self) -> bool {
+        self.paged_inventory
+    }
+
     fn valid_descriptor(&self) -> bool {
         self.pid != 0
             && ((self.protocol == PIPE_PROTOCOL && self.port == 0)
@@ -255,17 +266,30 @@ fn send_inner(
         }));
     let mut socket = pipe::connect(&e.token, connect_deadline)?;
     crate::security::verify_pipe_server(&socket, (e.pid, e.started))?;
+    let tracked = body["tracked_mutation"] == true;
     let request = json!({"token":e.token,"body":body});
-    write_socket_frame(&mut socket, &request, deadline, control)?;
-    let reply = read_socket_frame(&mut socket, deadline, control, MAX)?;
-    ensure!(
-        reply["token"].as_str() == Some(e.token.as_str()),
-        "Invalid bridge authentication"
-    );
-    finish_response(reply, || {
-        let ack_deadline = deadline.min(Instant::now() + Duration::from_millis(50));
-        write_socket_frame(&mut socket, &json!({"ack": e.token}), ack_deadline, control)
-    })
+    // Serialization and authentication are preflight; after starting the
+    // write, a lost response cannot establish that no external mutation ran.
+    if tracked {
+        bounded_json(&request, MAX - 1)?;
+    }
+    let result = (|| {
+        write_socket_frame(&mut socket, &request, deadline, control)?;
+        let reply = read_socket_frame(&mut socket, deadline, control, MAX)?;
+        ensure!(
+            reply["token"].as_str() == Some(e.token.as_str()),
+            "Invalid bridge authentication"
+        );
+        finish_response(reply, || {
+            let ack_deadline = deadline.min(Instant::now() + Duration::from_millis(50));
+            write_socket_frame(&mut socket, &json!({"ack": e.token}), ack_deadline, control)
+        })
+    })();
+    if tracked {
+        result.map_err(|_| BrowserMutationUnknown.into())
+    } else {
+        result
+    }
 }
 fn finish_response(reply: Value, acknowledge: impl FnOnce() -> Result<()>) -> Result<Value> {
     ensure!(reply["ok"].is_boolean(), "Invalid bridge response");
@@ -302,17 +326,69 @@ struct Inventory {
     profiles: Vec<(Endpoint, Vec<TabId>)>,
     complete: bool,
 }
+fn browser_inventory(endpoint: &Endpoint, c: &Control<'_>) -> Result<Vec<TabId>> {
+    if !endpoint.paged_inventory {
+        return Ok(serde_json::from_value(send_control(
+            endpoint,
+            json!({"op":"list"}),
+            c,
+        )?)?);
+    }
+    let mut snapshot: Option<String> = None;
+    let mut offset = 0usize;
+    let mut data = String::new();
+    loop {
+        let page = send_control(
+            endpoint,
+            json!({"op":"list_page","snapshot":snapshot,"offset":offset}),
+            c,
+        )?;
+        let id = page["snapshot"]
+            .as_str()
+            .filter(|s| safe_id(s))
+            .ok_or_else(|| anyhow!("Invalid inventory snapshot ID"))?;
+        ensure!(
+            snapshot.as_deref().is_none_or(|previous| previous == id),
+            "Inventory snapshot changed"
+        );
+        ensure!(
+            page["offset"].as_u64() == Some(offset as u64),
+            "Inventory page offset changed"
+        );
+        let chunk = page["chunk"]
+            .as_str()
+            .ok_or_else(|| anyhow!("Invalid inventory page"))?;
+        let length = chunk.encode_utf16().count();
+        ensure!(
+            length > 0
+                && length <= 65536
+                && data.len().saturating_add(chunk.len()) <= 32 * 1024 * 1024,
+            "Inventory page or aggregate exceeds limits"
+        );
+        offset += length;
+        ensure!(
+            page["next"].as_u64() == Some(offset as u64),
+            "Invalid inventory continuation"
+        );
+        data.push_str(chunk);
+        match page["done"].as_bool() {
+            Some(true) => return Ok(serde_json::from_str(&data)?),
+            Some(false) => snapshot = Some(id.to_owned()),
+            None => bail!("Invalid inventory completion flag"),
+        }
+    }
+}
 fn inventory(es: &[Endpoint], profile: Option<&str>, c: &Control<'_>) -> Result<Inventory> {
     let mut found = Inventory {
         profiles: Vec::new(),
         complete: true,
     };
     let mut total = 0usize;
+    let mut total_bytes = 0usize;
     for e in es.iter().filter(|e| profile.is_none_or(|p| p == e.profile)) {
         c.check().map_err(|s| anyhow!("{s:?}"))?;
-        match send_control(e, json!({"op":"list"}), c) {
-            Ok(v) => {
-                let tabs: Vec<TabId> = serde_json::from_value(v)?;
+        match browser_inventory(e, c) {
+            Ok(tabs) => {
                 ensure!(
                     tabs.iter().all(|t| t.profile == e.profile
                         && safe_id(&t.session)
@@ -320,8 +396,22 @@ fn inventory(es: &[Endpoint], profile: Option<&str>, c: &Control<'_>) -> Result<
                         && t.window >= 0),
                     "Invalid browser inventory identity"
                 );
+                let mut identities = std::collections::HashSet::new();
+                let session = tabs.first().map(|tab| tab.session.as_str());
+                for tab in &tabs {
+                    ensure!(
+                        Some(tab.session.as_str()) == session && identities.insert(tab.tab),
+                        "Browser inventory has inconsistent session or duplicate tab identity"
+                    );
+                    total_bytes = total_bytes.saturating_add(
+                        tab.profile.len() + tab.session.len() + tab.url.len() + 128,
+                    );
+                }
                 total = total.saturating_add(tabs.len());
-                ensure!(total <= 4096, "Browser inventory exceeds supported size");
+                ensure!(
+                    total <= 4096 && total_bytes <= 32 * 1024 * 1024,
+                    "Browser inventory exceeds supported size"
+                );
                 found.profiles.push((e.clone(), tabs));
             }
             Err(_) => found.complete = false,
@@ -362,6 +452,31 @@ pub fn action(
     let es = endpoints()?;
     action_from_endpoints(&es, url, profile, mode, fallback, selected, c)
 }
+#[derive(Debug)]
+pub struct BrowserMutationUnknown;
+impl std::fmt::Display for BrowserMutationUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Browser mutation may have occurred; verify before repeating")
+    }
+}
+impl std::error::Error for BrowserMutationUnknown {}
+
+fn send_mutation(endpoint: &Endpoint, mut body: Value, c: &Control<'_>) -> Result<TabId> {
+    c.check().map_err(|status| anyhow!("{status:?}"))?;
+    body["tracked_mutation"] = json!(true);
+    decode_mutation(send_control(endpoint, body, c)?)
+}
+
+fn decode_mutation(response: Value) -> Result<TabId> {
+    let value = match response["phase"].as_str() {
+        Some("observed") => response["tab"].clone(),
+        Some("rejected") => bail!("Browser mutation rejected before issuance"),
+        Some(_) => return Err(BrowserMutationUnknown.into()),
+        None if response.get("phase").is_none() => response,
+        None => return Err(BrowserMutationUnknown.into()),
+    };
+    serde_json::from_value(value).map_err(|_| BrowserMutationUnknown.into())
+}
 fn action_from_endpoints(
     es: &[Endpoint],
     url: &str,
@@ -377,6 +492,10 @@ fn action_from_endpoints(
             "Chrome profile identity is ambiguous"
         );
     }
+    ensure!(
+        selected.is_none() || matches!(mode, BrowserMode::FocusOnly | BrowserMode::FocusOrOpen),
+        "Pinned tab requires a focus policy"
+    );
     let mut selected_endpoint = None;
     if selected.is_some() || matches!(mode, BrowserMode::FocusOnly | BrowserMode::FocusOrOpen) {
         let scanned = inventory(es, selected.map(|s| s.profile.as_str()).or(profile), c)?;
@@ -409,19 +528,19 @@ fn action_from_endpoints(
             );
         }
         if let Some(&(e, t)) = candidates.first() {
-            let result: TabId = serde_json::from_value(send_control(
+            let result = send_mutation(
                 e,
                 json!({"op":"focus","tab":t.tab,"window":t.window,"url":t.url,"session":t.session}),
                 c,
-            )?)?;
-            ensure!(
-                result.profile == t.profile
-                    && result.session == t.session
-                    && result.tab == t.tab
-                    && result.window == t.window
-                    && exact_url(&result.url, &t.url),
-                "Browser returned a different tab or did not focus it"
-            );
+            )?;
+            if !(result.profile == t.profile
+                && result.session == t.session
+                && result.tab == t.tab
+                && result.window == t.window
+                && exact_url(&result.url, &t.url))
+            {
+                return Err(BrowserMutationUnknown.into());
+            }
             return Ok((result, e.clone()));
         }
         ensure!(
@@ -459,15 +578,15 @@ fn action_from_endpoints(
         BrowserMode::ReplaceTab => "replace",
         _ => bail!("Unsupported browser operation"),
     };
-    let result: TabId = serde_json::from_value(send_control(e, json!({"op":op,"url":url}), c)?)?;
-    ensure!(
-        result.profile == e.profile
-            && safe_id(&result.session)
-            && result.tab >= 0
-            && result.window >= 0
-            && exact_url(&result.url, url),
-        "Browser returned an invalid action result"
-    );
+    let result = send_mutation(e, json!({"op":op,"url":url}), c)?;
+    if !(result.profile == e.profile
+        && safe_id(&result.session)
+        && result.tab >= 0
+        && result.window >= 0
+        && exact_url(&result.url, url))
+    {
+        return Err(BrowserMutationUnknown.into());
+    }
     Ok((result, e.clone()))
 }
 #[derive(Serialize)]
@@ -479,20 +598,20 @@ pub struct BrowserPlacement<'a> {
     pub center: bool,
 }
 pub fn place(e: &Endpoint, tab: &TabId, p: BrowserPlacement<'_>, c: &Control<'_>) -> Result<TabId> {
-    let result: TabId = serde_json::from_value(send_control(
+    let result = send_mutation(
         e,
         json!({"op":"place","tab":tab.tab,"window":tab.window,"url":tab.url,"session":tab.session,"placement":p}),
         c,
-    )?)?;
-    ensure!(
-        result.profile == tab.profile
-            && result.session == tab.session
-            && result.tab == tab.tab
-            && result.window == tab.window
-            && exact_url(&result.url, &tab.url)
-            && result.focused,
-        "Browser placement identity changed"
-    );
+    )?;
+    if !(result.profile == tab.profile
+        && result.session == tab.session
+        && result.tab == tab.tab
+        && result.window == tab.window
+        && exact_url(&result.url, &tab.url)
+        && result.focused)
+    {
+        return Err(BrowserMutationUnknown.into());
+    }
     Ok(result)
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -679,10 +798,21 @@ fn request_deadline(body: &Value, now: u64) -> Result<Duration> {
         .ok_or_else(|| anyhow!("Browser request deadline invalid or expired"))?;
     Ok(Duration::from_millis(remaining))
 }
-fn matching_response(rx: &mpsc::Receiver<Value>, id: &str, deadline: Instant) -> Result<Value> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    ensure!(!remaining.is_zero(), "Browser response timed out");
-    let value = rx.recv_timeout(remaining)?;
+fn matching_response(
+    rx: &mpsc::Receiver<Value>,
+    id: &str,
+    deadline: Instant,
+    mut check_client: impl FnMut() -> Result<()>,
+) -> Result<Value> {
+    let value = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "Browser response timed out");
+        match rx.recv_timeout(remaining.min(Duration::from_millis(25))) {
+            Ok(value) => break value,
+            Err(mpsc::RecvTimeoutError::Timeout) => check_client()?,
+            Err(error) => return Err(error.into()),
+        }
+    };
     ensure!(Instant::now() < deadline, "Browser response timed out");
     ensure!(
         value["request"] == id && value["ok"].is_boolean(),
@@ -992,7 +1122,8 @@ pub fn native_host(origin: &str) -> Result<()> {
         hello["op"] == "hello" && safe_id(&profile),
         "Invalid browser handshake"
     );
-    let endpoint = Endpoint::new(profile.clone())?;
+    let mut endpoint = Endpoint::new(profile.clone())?;
+    endpoint.paged_inventory = hello["paged_inventory"].as_bool() == Some(true);
     let mut listener = pipe::Listener::bind(&endpoint.token, crate::security::local_pipe_acl()?)?;
     ensure!(
         !disconnected.load(std::sync::atomic::Ordering::Acquire),
@@ -1080,6 +1211,7 @@ pub fn native_host(origin: &str) -> Result<()> {
             op,
             "ping"
                 | "list"
+                | "list_page"
                 | "focus"
                 | "new_tab"
                 | "new_window"
@@ -1116,17 +1248,27 @@ pub fn native_host(origin: &str) -> Result<()> {
                 continue;
             }
         };
-        let deadline = Instant::now() + remaining.min(Duration::from_secs(10));
+        let deadline = Instant::now() + remaining;
         let id = token()?;
         let mut request = body.clone();
         request["request"] = Value::String(id.clone());
         send_native(request)?;
-        let (response, failed) = match matching_response(&rx, &id, deadline) {
+        let (response, failed) = match matching_response(&rx, &id, deadline, || {
+            socket.set_read_timeout(Duration::from_millis(10));
+            let mut probe = [0u8; 1];
+            match socket.read(&mut probe) {
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(()),
+                _ => bail!("Browser request client disconnected or sent unexpected data"),
+            }
+        }) {
             Ok(v) if !disconnected.load(std::sync::atomic::Ordering::Acquire) => (v, false),
-            _ => (
-                json!({"ok":false,"error":"Browser response missing, expired or invalid"}),
-                true,
-            ),
+            _ => {
+                let _ = send_native(json!({"op":"cancel","request":id}));
+                (
+                    json!({"ok":false,"error":"Browser response missing, expired or invalid"}),
+                    true,
+                )
+            }
         };
         let reply = json!({"token":endpoint.token,"ok":response["ok"],"result":response["result"],"error":response["error"]});
         let _ = reply_and_ack(&mut socket, &reply, &endpoint.token);
@@ -1430,20 +1572,34 @@ mod response_contract_tests {
     fn queued_wrong_or_expired_response_cannot_extend_deadline() {
         let (tx, rx) = mpsc::channel();
         tx.send(json!({"request":"old","ok":true})).unwrap();
-        assert!(
-            matching_response(&rx, "current", Instant::now() + Duration::from_secs(1)).is_err()
-        );
+        assert!(matching_response(
+            &rx,
+            "current",
+            Instant::now() + Duration::from_secs(1),
+            || Ok(())
+        )
+        .is_err());
         tx.send(json!({"request":"current","ok":true})).unwrap();
-        assert!(matching_response(&rx, "current", Instant::now()).is_err());
-        assert!(matching_response(&rx, "current", Instant::now() + Duration::from_secs(1)).is_ok());
+        assert!(matching_response(&rx, "current", Instant::now(), || Ok(())).is_err());
+        assert!(matching_response(
+            &rx,
+            "current",
+            Instant::now() + Duration::from_secs(1),
+            || Ok(())
+        )
+        .is_ok());
     }
     #[test]
     fn malformed_reply_is_not_a_valid_completion() {
         let (tx, rx) = mpsc::channel();
         tx.send(json!({"request":"current","ok":"true"})).unwrap();
-        assert!(
-            matching_response(&rx, "current", Instant::now() + Duration::from_secs(1)).is_err()
-        );
+        assert!(matching_response(
+            &rx,
+            "current",
+            Instant::now() + Duration::from_secs(1),
+            || Ok(())
+        )
+        .is_err());
     }
 }
 
@@ -1778,5 +1934,52 @@ mod registration_transaction_regressions {
         )
         .is_err());
         assert_eq!(*log.borrow(), vec!["replace", "publish", "rollback"]);
+    }
+}
+
+#[cfg(test)]
+mod mutation_phase_tests {
+    use super::*;
+
+    #[test]
+    fn preflight_rejection_is_distinct_from_unknown_or_malformed_receipt() {
+        let rejected = decode_mutation(json!({"phase":"rejected"})).unwrap_err();
+        assert!(!rejected.is::<BrowserMutationUnknown>());
+        for response in [
+            json!({"phase":"unknown"}),
+            json!({"phase":null}),
+            json!({"phase":"observed","tab":{}}),
+            json!({"phase":"unexpected"}),
+        ] {
+            assert!(decode_mutation(response)
+                .unwrap_err()
+                .is::<BrowserMutationUnknown>());
+        }
+        let tab = json!({"profile":"profile","session":"session","window":3,"tab":1,"url":"https://example.com/"});
+        assert_eq!(decode_mutation(tab.clone()).unwrap().tab, 1);
+        assert_eq!(
+            decode_mutation(json!({"phase":"observed","tab":tab}))
+                .unwrap()
+                .window,
+            3
+        );
+    }
+
+    #[test]
+    fn response_wait_observes_client_disconnect_before_deadline() {
+        let (_tx, rx) = mpsc::channel();
+        let mut probes = 0;
+        let error = matching_response(
+            &rx,
+            "request",
+            Instant::now() + Duration::from_secs(2),
+            || {
+                probes += 1;
+                bail!("client disconnected")
+            },
+        )
+        .unwrap_err();
+        assert_eq!(probes, 1);
+        assert_eq!(error.to_string(), "client disconnected");
     }
 }

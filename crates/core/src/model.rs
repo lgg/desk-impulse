@@ -10,6 +10,7 @@ pub const SCHEMA: u32 = 1;
 pub const PROTOCOL: u32 = 1;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WindowId {
     pub handle: u64,
     pub pid: u32,
@@ -53,6 +54,7 @@ pub enum TriggerKind {
     External(String),
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Hotkey {
     pub modifiers: u32,
     pub key: u32,
@@ -96,6 +98,7 @@ impl Hotkey {
     }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TriggerSpec {
     pub id: String,
     pub enabled: bool,
@@ -103,6 +106,7 @@ pub struct TriggerSpec {
     pub action: String,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Snippet {
     pub id: String,
     pub name: String,
@@ -130,6 +134,7 @@ pub enum DisplayTarget {
     Named(String),
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Placement {
     pub display: DisplayTarget,
     pub move_existing: bool,
@@ -144,6 +149,7 @@ pub enum Selection {
     WorkflowOutputs,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WindowSelection {
     pub rule: Selection,
     pub count: usize,
@@ -153,6 +159,7 @@ pub struct WindowSelection {
     pub outputs: Vec<String>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Layout {
     Columns(usize),
     Rows(usize),
@@ -168,6 +175,7 @@ pub enum BrowserMode {
     FocusOrOpen,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TabId {
     pub profile: String,
     #[serde(default)]
@@ -183,6 +191,7 @@ pub struct TabId {
     pub created_window: bool,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum WindowTarget {
     Foreground,
     Exact(WindowId),
@@ -202,6 +211,7 @@ pub enum Condition {
     PreviousSucceeded,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Step {
     pub action: String,
     pub condition: Condition,
@@ -209,7 +219,7 @@ pub struct Step {
     pub timeout_ms: u64,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     CopySnippet {
         snippet: String,
@@ -266,6 +276,7 @@ pub enum Action {
     },
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ActionSpec {
     pub id: String,
     pub name: String,
@@ -310,6 +321,7 @@ pub enum DiagnosticCode {
     ClipboardClearedCloseFailed,
     LaunchFailed,
     BrowserFailed,
+    BrowserOutcomeUnknown,
     CommandFailed,
     CommandUnverified,
     LayoutFailed,
@@ -350,6 +362,7 @@ impl DiagnosticCode {
             Self::BrowserFailed => {
                 "Browser action failed; check extension, profile and permissions"
             }
+            Self::BrowserOutcomeUnknown => "Browser mutation may have occurred; verify the tab or window before repeating",
             Self::CommandFailed => "Command failed; check executable and permissions",
             Self::CommandUnverified => {
                 "Windows accepted command; process completion could not be verified"
@@ -368,6 +381,15 @@ impl DiagnosticCode {
         }
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutSummary {
+    pub verified: usize,
+    pub changed: usize,
+    pub failed: usize,
+    pub remaining: usize,
+    pub unknown: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Outcome {
     pub status: Status,
@@ -375,6 +397,10 @@ pub struct Outcome {
     pub output: Option<Output>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<DiagnosticCode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<DiagnosticCode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layouts: Vec<LayoutSummary>,
 }
 impl Outcome {
     pub fn new(status: Status, message: impl Into<String>) -> Self {
@@ -383,6 +409,8 @@ impl Outcome {
             message: message.into(),
             output: None,
             diagnostic: None,
+            details: Vec::new(),
+            layouts: Vec::new(),
         }
     }
     pub fn success(message: impl Into<String>) -> Self {
@@ -393,7 +421,7 @@ impl Outcome {
         self
     }
     pub fn redacted(&self) -> Self {
-        let message = match self.status {
+        let mut message: String = match self.status {
             Status::Cancelled => "Action cancelled; side effects may have occurred".into(),
             Status::Timeout => "Action timed out; side effects may have occurred".into(),
             Status::Unsupported => "Action unsupported".into(),
@@ -413,12 +441,37 @@ impl Outcome {
                 }
             },
         };
+        let mut details = self.details.clone();
+        if let Some(code) = self.diagnostic {
+            if !details.contains(&code) {
+                details.push(code);
+            }
+        }
+        for code in &details {
+            let text = code.public_message();
+            if !message.contains(text) {
+                message.push_str("; ");
+                message.push_str(text);
+            }
+        }
+        for layout in &self.layouts {
+            message.push_str(&format!(
+                "; {} verified/restored, {} changed, {} failed, {} remaining, {} unknown",
+                layout.verified, layout.changed, layout.failed, layout.remaining, layout.unknown
+            ));
+        }
         Self {
             status: self.status.clone(),
             message,
             output: None,
             diagnostic: self.diagnostic,
+            details,
+            layouts: self.layouts.clone(),
         }
+    }
+    pub fn with_layout(mut self, summary: LayoutSummary) -> Self {
+        self.layouts.push(summary);
+        self
     }
     pub fn with_output(mut self, output: Output) -> Self {
         self.output = Some(output);
@@ -453,6 +506,7 @@ pub struct ExtensionManifest {
     pub capabilities: Vec<String>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Settings {
     pub schema: u32,
     pub theme: Theme,
@@ -546,10 +600,24 @@ impl Action {
             )
     }
     pub fn requires_workflow(&self) -> bool {
-        !self.output_dependencies().is_empty()
+        match self {
+            Self::Focus {
+                window: WindowTarget::Output(_),
+                ..
+            }
+            | Self::Transfer {
+                window: WindowTarget::Output(_),
+                ..
+            } => true,
+            Self::Arrange { selection, .. } => {
+                selection.rule == Selection::WorkflowOutputs && !selection.outputs.is_empty()
+            }
+            _ => false,
+        }
     }
 
-    fn output_dependencies(&self) -> Vec<&str> {
+    // Only the dependency graph is deduplicated. Persisted output order is unchanged.
+    fn output_dependencies(&self) -> HashSet<&str> {
         match self {
             Self::Focus {
                 window: WindowTarget::Output(id),
@@ -558,11 +626,11 @@ impl Action {
             | Self::Transfer {
                 window: WindowTarget::Output(id),
                 ..
-            } => vec![id],
+            } => HashSet::from([id.as_str()]),
             Self::Arrange { selection, .. } if selection.rule == Selection::WorkflowOutputs => {
                 selection.outputs.iter().map(String::as_str).collect()
             }
-            _ => vec![],
+            _ => HashSet::new(),
         }
     }
     pub fn references_action(&self, id: &str) -> bool {
@@ -580,6 +648,12 @@ impl Action {
     }
 }
 impl Settings {
+    pub fn has_enabled_external_triggers(&self) -> bool {
+        self.triggers
+            .iter()
+            .any(|trigger| trigger.enabled && matches!(trigger.kind, TriggerKind::External(_)))
+    }
+
     pub fn remove_action(&mut self, id: &str) -> Result<()> {
         ensure!(
             !self
@@ -675,6 +749,12 @@ impl Settings {
                 "Duplicate or empty display name"
             );
         }
+        let layout_producers: HashSet<_> = self
+            .actions
+            .iter()
+            .filter(|a| a.action.produces_layout_windows())
+            .map(|a| a.id.as_str())
+            .collect();
         for a in &self.actions {
             match &a.action {
                 Action::Launch { placement, .. }
@@ -729,6 +809,10 @@ impl Settings {
                     );
                     if let Some(tab) = selected {
                         ensure!(
+                            matches!(mode, BrowserMode::FocusOnly | BrowserMode::FocusOrOpen),
+                            "Pinned tab requires a focus policy"
+                        );
+                        ensure!(
                             tab.tab >= 0
                                 && tab.window >= 0
                                 && !tab.profile.is_empty()
@@ -761,9 +845,7 @@ impl Settings {
                                 && selection
                                     .outputs
                                     .iter()
-                                    .all(|id| self.actions.iter().any(
-                                        |a| &a.id == id && a.action.produces_layout_windows()
-                                    ))),
+                                    .all(|id| layout_producers.contains(id.as_str()))),
                         "Workflow layout requires valid outputs"
                     );
                     ensure!(
@@ -785,6 +867,12 @@ impl Settings {
                         Layout::Auto => 1,
                     };
                     ensure!((1..=64).contains(&n), "Invalid layout dimensions");
+                    if matches!(layout, Layout::Grid { .. }) {
+                        ensure!(
+                            n >= selection.count,
+                            "Grid has fewer cells than requested windows"
+                        );
+                    }
                 }
                 Action::Swap { first, second, .. } => ensure!(
                     !first.is_empty()
@@ -857,14 +945,12 @@ impl Settings {
 
     fn validate_output_graph(&self) -> Result<()> {
         // Kahn's algorithm avoids recursion on imported action graphs.
-        let mut remaining: std::collections::BTreeMap<&str, usize> = self
-            .actions
-            .iter()
-            .map(|a| (a.id.as_str(), a.action.output_dependencies().len()))
-            .collect();
-        let mut consumers = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+        let mut remaining = BTreeMap::<&str, usize>::new();
+        let mut consumers = BTreeMap::<&str, Vec<&str>>::new();
         for action in &self.actions {
-            for source in action.action.output_dependencies() {
+            let dependencies = action.action.output_dependencies();
+            remaining.insert(action.id.as_str(), dependencies.len());
+            for source in dependencies {
                 consumers
                     .entry(source)
                     .or_default()
@@ -1318,5 +1404,155 @@ mod dependency_graph_tests {
         assert!(s.validate().is_err());
         s.triggers[0].enabled = false;
         assert!(s.validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod audit_policy_tests {
+    use super::*;
+
+    #[test]
+    fn grid_capacity_is_validated() {
+        let mut settings = Settings::default();
+        settings.actions.push(ActionSpec {
+            id: "grid".into(),
+            name: "Grid".into(),
+            action: Action::Arrange {
+                selection: WindowSelection {
+                    rule: Selection::Recent,
+                    count: 6,
+                    executable_filter: String::new(),
+                    include_minimized: false,
+                    outputs: vec![],
+                },
+                display: DisplayTarget::Primary,
+                layout: Layout::Grid {
+                    columns: 2,
+                    rows: 2,
+                },
+                gap: 0,
+                padding: 0,
+            },
+        });
+        assert!(settings.validate().is_err());
+        if let Action::Arrange { selection, .. } = &mut settings.actions[0].action {
+            selection.count = 4;
+        }
+        assert!(settings.validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod pinned_policy_regression {
+    use super::*;
+
+    #[test]
+    fn creation_modes_cannot_use_a_pinned_tab() {
+        let mut settings = Settings::default();
+        settings.actions.push(ActionSpec {
+            id: "tab".into(),
+            name: "Tab".into(),
+            action: Action::Browser {
+                url: "https://example.com/".into(),
+                profile: Some("Default".into()),
+                mode: BrowserMode::FocusOnly,
+                fallback: BrowserMode::NewTab,
+                system: false,
+                selected: Some(TabId {
+                    profile: "Default".into(),
+                    session: "session".into(),
+                    window: 1,
+                    tab: 2,
+                    url: "https://example.com/".into(),
+                    window_bounds: None,
+                    focused: false,
+                    created_window: false,
+                }),
+                placement: None,
+            },
+        });
+        assert!(settings.validate().is_ok());
+        for creation in [
+            BrowserMode::NewTab,
+            BrowserMode::NewWindow,
+            BrowserMode::ReplaceTab,
+        ] {
+            if let Action::Browser { mode, .. } = &mut settings.actions[0].action {
+                *mode = creation;
+            }
+            assert!(settings.validate().is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod external_trigger_compatibility_tests {
+    use super::*;
+
+    #[test]
+    fn imported_external_trigger_is_preserved_and_flagged_as_inactive() {
+        let mut settings = Settings::default();
+        settings.actions.push(ActionSpec {
+            id: "action".into(),
+            name: "Action".into(),
+            action: Action::Undo,
+        });
+        settings.triggers.push(TriggerSpec {
+            id: "external".into(),
+            enabled: true,
+            kind: TriggerKind::External("future-provider".into()),
+            action: "action".into(),
+        });
+        assert!(settings.has_enabled_external_triggers());
+        let decoded = crate::config::decode(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(decoded, settings);
+        assert!(decoded.has_enabled_external_triggers());
+        settings.triggers[0].enabled = false;
+        assert!(!settings.has_enabled_external_triggers());
+    }
+}
+
+#[cfg(test)]
+mod large_output_graph_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_output_references_preserve_settings_but_use_one_graph_edge() {
+        let settings = Settings {
+            actions: vec![
+                ActionSpec {
+                    id: "producer".into(),
+                    name: "Producer".into(),
+                    action: Action::Focus {
+                        window: WindowTarget::Foreground,
+                        toggle: false,
+                        placement: None,
+                    },
+                },
+                ActionSpec {
+                    id: "consumer".into(),
+                    name: "Consumer".into(),
+                    action: Action::Arrange {
+                        selection: WindowSelection {
+                            rule: Selection::WorkflowOutputs,
+                            count: 1,
+                            executable_filter: String::new(),
+                            include_minimized: false,
+                            outputs: vec!["producer".into(); 100_000],
+                        },
+                        display: DisplayTarget::Primary,
+                        layout: Layout::Auto,
+                        gap: 0,
+                        padding: 0,
+                    },
+                },
+            ],
+            ..Settings::default()
+        };
+        assert!(settings.actions[1].action.requires_workflow());
+        assert_eq!(settings.actions[1].action.output_dependencies().len(), 1);
+        assert!(settings.validate().is_ok());
+        let bytes = serde_json::to_vec(&settings).unwrap();
+        assert_eq!(crate::config::decode(&bytes).unwrap(), settings);
     }
 }

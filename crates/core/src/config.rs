@@ -113,7 +113,11 @@ pub fn export_new(
     let (staged, _) = stage_settings(path, s)?;
     publish_new(&staged.0, path)
 }
-pub fn save(path: &Path, s: &Settings, replace: impl Fn(&Path, &Path) -> Result<()>) -> Result<()> {
+pub fn save(
+    path: &Path,
+    s: &Settings,
+    mut replace: impl FnMut(&Path, &Path) -> Result<()>,
+) -> Result<()> {
     let (staged, nonce) = stage_settings(path, s)?;
     let previous = match read_bytes(path) {
         Ok(bytes) => Some(bytes),
@@ -154,6 +158,66 @@ pub fn save(path: &Path, s: &Settings, replace: impl Fn(&Path, &Path) -> Result<
     replace(&staged.0, path)
 }
 
+#[derive(Debug)]
+pub struct SettingsConflict;
+impl std::fmt::Display for SettingsConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Settings changed on disk; draft not committed. Export your valid draft to a new file, then restart to reload external changes.")
+    }
+}
+impl std::error::Error for SettingsConflict {}
+
+#[derive(PartialEq, Eq)]
+pub struct DiskRevision {
+    primary: Option<Vec<u8>>,
+    backup: Option<Vec<u8>>,
+}
+impl DiskRevision {
+    pub fn capture(path: &Path) -> Result<Self> {
+        fn optional(path: &Path) -> Result<Option<Vec<u8>>> {
+            match read_bytes(path) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(error) if not_found(&error) => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
+        Ok(Self {
+            primary: optional(path)?,
+            backup: optional(&backup_path(path))?,
+        })
+    }
+
+    pub fn verify(&self, path: &Path) -> Result<()> {
+        if Self::capture(path)? != *self {
+            return Err(SettingsConflict.into());
+        }
+        Ok(())
+    }
+}
+
+pub fn save_checked(
+    path: &Path,
+    s: &Settings,
+    expected: &mut DiskRevision,
+    replace: impl Fn(&Path, &Path) -> Result<()>,
+) -> Result<()> {
+    expected.verify(path)?;
+    let backup = backup_path(path);
+    save(path, s, |from, to| {
+        let bytes = read_bytes(from)?;
+        // Recheck both files immediately before each publication. Noncooperating
+        // writers still have a race between this check and the OS rename.
+        expected.verify(path)?;
+        replace(from, to)?;
+        if to == backup {
+            expected.backup = Some(bytes);
+        } else {
+            expected.primary = Some(bytes);
+        }
+        Ok(())
+    })
+}
+
 fn write_bounded_json(writer: impl Write, s: &Settings, limit: u64) -> Result<()> {
     struct Bounded<W> {
         inner: W,
@@ -180,10 +244,75 @@ fn write_bounded_json(writer: impl Write, s: &Settings, limit: u64) -> Result<()
     bounded.flush()?;
     Ok(())
 }
+// Validate object member uniqueness before converting to the migration tree.
+struct UniqueValue(serde_json::Value);
+impl<'de> serde::Deserialize<'de> for UniqueValue {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+        use serde_json::Value;
+        struct Unique;
+        impl<'de> Visitor<'de> for Unique {
+            type Value = Value;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("JSON without duplicate object members")
+            }
+            fn visit_bool<E: Error>(self, v: bool) -> std::result::Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_i64<E: Error>(self, v: i64) -> std::result::Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_u64<E: Error>(self, v: u64) -> std::result::Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_f64<E: Error>(self, v: f64) -> std::result::Result<Value, E> {
+                serde_json::Number::from_f64(v)
+                    .map(Value::Number)
+                    .ok_or_else(|| E::custom("Invalid JSON number"))
+            }
+            fn visit_str<E: Error>(self, v: &str) -> std::result::Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_unit<E: Error>(self) -> std::result::Result<Value, E> {
+                Ok(Value::Null)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> std::result::Result<Value, A::Error> {
+                let mut values = Vec::new();
+                while let Some(UniqueValue(value)) = a.next_element()? {
+                    values.push(value);
+                }
+                Ok(Value::Array(values))
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> std::result::Result<Value, A::Error> {
+                let mut values = serde_json::Map::new();
+                while let Some((key, UniqueValue(value))) = a.next_entry::<String, UniqueValue>()? {
+                    if values.insert(key, value).is_some() {
+                        return Err(A::Error::custom("Duplicate JSON object member"));
+                    }
+                }
+                Ok(Value::Object(values))
+            }
+        }
+        d.deserialize_any(Unique).map(Self)
+    }
+}
 pub fn decode(bytes: &[u8]) -> Result<Settings> {
     ensure!(bytes.len() as u64 <= MAX_CONFIG, "Settings file too large");
-    let mut value: serde_json::Value =
-        serde_json::from_slice(bytes).context("Invalid settings JSON")?;
+    // Distinguish invalid syntax (recoverable) from ambiguous valid documents.
+    let mut value = match serde_json::from_slice::<UniqueValue>(bytes) {
+        Ok(UniqueValue(value)) => value,
+        Err(error) => {
+            serde_json::from_slice::<serde::de::IgnoredAny>(bytes)
+                .context("Invalid settings JSON")?;
+            return Err(IncompatibleSettings(error.to_string()).into());
+        }
+    };
     let version = value
         .get("schema")
         .and_then(|v| v.as_u64())
@@ -209,8 +338,24 @@ pub fn decode(bytes: &[u8]) -> Result<Settings> {
     }
     // A parseable document with unsupported fields or semantics is not
     // corruption. Never silently recover an older backup over these bytes.
-    let s: Settings = serde_json::from_value(value)
+    let s: Settings = serde_json::from_value(value.clone())
         .map_err(|_| IncompatibleSettings("Invalid or unsupported settings fields".into()))?;
+    // Unit enum variants and map values must also preserve every supplied member.
+    fn known_members(input: &serde_json::Value, output: &serde_json::Value) -> bool {
+        match (input, output) {
+            (serde_json::Value::Object(a), serde_json::Value::Object(b)) => a
+                .iter()
+                .all(|(key, value)| b.get(key).is_some_and(|v| known_members(value, v))),
+            (serde_json::Value::Array(a), serde_json::Value::Array(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| known_members(a, b))
+            }
+            (serde_json::Value::Object(_) | serde_json::Value::Array(_), _) => false,
+            _ => true,
+        }
+    }
+    if !known_members(&value, &serde_json::to_value(&s)?) {
+        return Err(IncompatibleSettings("Unknown settings fields".into()).into());
+    }
     s.validate()
         .map_err(|error| IncompatibleSettings(error.to_string()))?;
     Ok(s)
@@ -487,6 +632,145 @@ mod compatibility_tests {
         ))
         .is_err());
         assert_eq!(fs::read(backup_path(&path)).unwrap(), primary);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod strict_document_tests {
+    use super::*;
+
+    #[test]
+    fn ambiguous_and_unknown_members_are_incompatible_not_recoverable() {
+        let cases: &[&[u8]] = &[
+            br#"{"schema":0,"schema":1}"#,
+            br#"{"schema":1,"schema":0}"#,
+            br#"{"schema":0,"display_names":{"a":"first","a":"second"}}"#,
+            br#"{"schema":0,"future":true}"#,
+            br#"{"schema":0,"actions":[{"id":"a","name":"A","action":{"type":"undo","future":1}}]}"#,
+        ];
+        for bytes in cases {
+            assert!(decode(bytes).unwrap_err().is::<IncompatibleSettings>());
+        }
+        assert!(decode(br#"{"schema":"#)
+            .unwrap_err()
+            .is::<serde_json::Error>());
+        assert_eq!(decode(br#"{"schema":0}"#).unwrap(), Settings::default());
+    }
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+
+    #[test]
+    fn external_change_cannot_rotate_backup_or_replace_primary() {
+        let root = std::env::temp_dir().join(format!(
+            "deskimpulse-revision-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.json");
+        let s = Settings::default();
+        let mut revision = DiskRevision::capture(&path).unwrap();
+        let replace = |from: &Path, to: &Path| {
+            if to.exists() {
+                fs::remove_file(to)?;
+            }
+            fs::rename(from, to)?;
+            Ok(())
+        };
+        save_checked(&path, &s, &mut revision, replace).unwrap();
+        let mut external = s.clone();
+        external.theme = crate::Theme::Dark;
+        let bytes = serde_json::to_vec(&external).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert!(save_checked(&path, &s, &mut revision, |_, _| {
+            panic!("must not publish stale settings")
+        })
+        .unwrap_err()
+        .is::<SettingsConflict>());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(!backup_path(&path).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod staged_revision_regressions {
+    use super::*;
+
+    fn root() -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "deskimpulse-staged-revision-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn deletion_or_external_backup_change_refuses_save() {
+        let root = root();
+        let path = root.join("settings.json");
+        let bytes = serde_json::to_vec(&Settings::default()).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let mut revision = DiskRevision::capture(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(
+            save_checked(&path, &Settings::default(), &mut revision, |_, _| {
+                panic!("must not replace after deletion")
+            })
+            .unwrap_err()
+            .is::<SettingsConflict>()
+        );
+        fs::write(&path, &bytes).unwrap();
+        fs::write(backup_path(&path), &bytes).unwrap();
+        assert!(
+            save_checked(&path, &Settings::default(), &mut revision, |_, _| {
+                panic!("must not replace external backup")
+            })
+            .unwrap_err()
+            .is::<SettingsConflict>()
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn external_write_between_backup_and_primary_publication_is_preserved() {
+        let root = root();
+        let path = root.join("settings.json");
+        let original = serde_json::to_vec(&Settings::default()).unwrap();
+        fs::write(&path, &original).unwrap();
+        let mut revision = DiskRevision::capture(&path).unwrap();
+        let external = Settings {
+            theme: crate::Theme::Light,
+            ..Settings::default()
+        };
+        let external_bytes = serde_json::to_vec(&external).unwrap();
+        let candidate = Settings {
+            theme: crate::Theme::Dark,
+            ..Settings::default()
+        };
+        let err = save_checked(&path, &candidate, &mut revision, |from, to| {
+            assert_eq!(to, backup_path(&path));
+            fs::rename(from, to)?;
+            fs::write(&path, &external_bytes)?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.is::<SettingsConflict>());
+        assert_eq!(fs::read(&path).unwrap(), external_bytes);
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), original);
         fs::remove_dir_all(root).unwrap();
     }
 }

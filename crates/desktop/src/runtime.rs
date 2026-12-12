@@ -29,6 +29,7 @@ pub enum Job {
     Pause(bool),
     Import(PathBuf),
     Export(PathBuf),
+    ExportDraft(PathBuf, Arc<Settings>),
     Register(String),
     Unregister,
     Shutdown,
@@ -454,6 +455,9 @@ impl std::fmt::Display for SettingsValidation {
 impl std::error::Error for SettingsValidation {}
 
 fn safe_control_error(error: &anyhow::Error, fallback: &str) -> String {
+    if let Some(conflict) = error.downcast_ref::<config::SettingsConflict>() {
+        return conflict.to_string();
+    }
     if let Some(validation) = error.downcast_ref::<SettingsValidation>() {
         return validation.to_string();
     }
@@ -786,11 +790,20 @@ fn startup_value(enable: bool) -> Result<Option<std::ffi::OsString>> {
     if !enable {
         return Ok(None);
     }
-    let exe = std::env::current_exe()?;
+    Ok(Some(startup_command(std::env::current_exe()?.as_os_str())?))
+}
+fn startup_command(exe: &std::ffi::OsStr) -> Result<std::ffi::OsString> {
     let mut value = std::ffi::OsString::from("\"");
-    value.push(exe.as_os_str());
+    value.push(exe);
     value.push("\" --tray");
-    Ok(Some(value))
+    use std::os::windows::ffi::OsStrExt;
+    if value.encode_wide().count() > 260 {
+        return Err(SettingsValidation(
+            "Autostart command exceeds Windows Run length limit".into(),
+        )
+        .into());
+    }
+    Ok(value)
 }
 fn read_startup() -> Result<Option<std::ffi::OsString>> {
     win::registry_read_string(STARTUP_KEY, STARTUP_NAME)
@@ -824,12 +837,20 @@ fn startup_transaction(
         }
         commit()
     })();
-    if result.is_err() && changed && !read().is_ok_and(|actual| actual == previous) {
-        let restored = write(previous.as_deref())
-            .and_then(|_| read())
-            .is_ok_and(|actual| actual == previous);
-        if !restored {
-            return Err(HotkeyFailure::StartupRollback.into());
+    if result.is_err() && changed {
+        match read() {
+            Ok(actual) if actual == previous => {}
+            Ok(actual) if actual == desired => {
+                let restored = write(previous.as_deref())
+                    .and_then(|_| read())
+                    .is_ok_and(|actual| actual == previous);
+                if !restored {
+                    return Err(HotkeyFailure::StartupRollback.into());
+                }
+            }
+            // An unrelated registry writer may have changed the value while
+            // settings were being saved. Never overwrite an unowned value.
+            _ => return Err(HotkeyFailure::StartupRollback.into()),
         }
     }
     result
@@ -841,7 +862,9 @@ fn apply(
     hot: &HotService,
     paused: bool,
     path: &Path,
+    disk: &mut config::DiskRevision,
 ) -> Result<()> {
+    disk.verify(path)?;
     candidate
         .validate()
         .map_err(|error| SettingsValidation(error.to_string()))?;
@@ -856,7 +879,7 @@ fn apply(
     }
     let startup_result = startup_value(candidate.autostart).and_then(|desired| {
         startup_transaction(desired, read_startup, write_startup, || {
-            config::save(path, &candidate, win::atomic_replace)
+            config::save_checked(path, &candidate, disk, win::atomic_replace)
         })
     });
     if let Err(e) = startup_result {
@@ -898,9 +921,9 @@ fn worker(
     hot: Arc<HotService>,
     path: PathBuf,
     paused_state: Arc<AtomicBool>,
-    lifecycle: (Arc<AtomicU64>, Arc<AtomicBool>, bool),
+    lifecycle: (Arc<AtomicU64>, Arc<AtomicBool>, bool, config::DiskRevision),
 ) {
-    let (revision, shutdown, read_only) = lifecycle;
+    let (revision, shutdown, read_only, mut disk) = lifecycle;
     let mut reported_paused = hotkeys_unavailable(&paused_state, &hot.blocked);
     while let Ok(job) = rx.recv() {
         if shutdown.load(Ordering::Acquire) {
@@ -921,8 +944,8 @@ fn worker(
                 "Settings could not be saved or applied; check values, disk and permissions"
             }
             Job::Import(_) => "Settings import failed; check file format and permissions",
-            Job::Export(_) => {
-                "Settings export failed; choose a new file and check disk permissions"
+            Job::Export(_) | Job::ExportDraft(..) => {
+                "Settings export failed; check validity, choose a new file and check permissions"
             }
             Job::Pause(_) => "Shortcut state could not be changed; check conflicts or restart",
             Job::Register(_) => {
@@ -940,12 +963,12 @@ fn worker(
         let result: Result<()> = (|| {
             match job {
                 Job::Apply(s) => {
-                    apply(s.clone(), &settings, &hot, paused, &path)?;
+                    apply(s.clone(), &settings, &hot, paused, &path, &mut disk)?;
                     let _ = events.send(Event::Applied(s));
                 }
                 Job::Import(p) => {
                     let s = Arc::new(config::read(&p)?);
-                    apply(s.clone(), &settings, &hot, paused, &path)?;
+                    apply(s.clone(), &settings, &hot, paused, &path, &mut disk)?;
                     let _ = events.send(Event::Applied(s));
                 }
                 Job::Export(p) => {
@@ -958,6 +981,13 @@ fn worker(
                     let _ = events.send(Event::Status(
                         "Settings exported; file contains private snippets and action parameters"
                             .into(),
+                    ));
+                }
+                Job::ExportDraft(p, draft) => {
+                    safe_export(&p, &path)?;
+                    config::export_new(&p, &draft, win::atomic_publish_new)?;
+                    let _ = events.send(Event::Status(
+                        "Draft exported; keep the private file and restart to reload external settings".into(),
                     ));
                 }
                 Job::Pause(v) => {
@@ -1265,6 +1295,52 @@ fn wait_cli_outcome(
 fn endpoint_path() -> Result<PathBuf> {
     Ok(bridge::ipc_dir()?.join("instance.json"))
 }
+fn action_inventory(s: &Settings) -> Value {
+    json!(s
+        .actions
+        .iter()
+        .map(|a| json!({"id":a.id,"name":a.name}))
+        .collect::<Vec<_>>())
+}
+
+const INVENTORY_CHUNK: usize = 128 * 1024;
+
+#[derive(Default)]
+struct ActionInventoryCache {
+    snapshot: Option<(u64, Arc<str>)>,
+}
+impl ActionInventoryCache {
+    fn snapshot(&mut self, settings: &Settings, revision: u64) -> Result<Arc<str>> {
+        if let Some((cached, data)) = &self.snapshot {
+            if *cached == revision {
+                return Ok(data.clone());
+            }
+        }
+        let data = serde_json::to_string(&action_inventory(settings))?;
+        ensure!(
+            data.len() as u64 <= config::MAX_CONFIG,
+            "Action inventory exceeds configuration limit"
+        );
+        let data: Arc<str> = data.into();
+        self.snapshot = Some((revision, data.clone()));
+        Ok(data)
+    }
+}
+
+fn inventory_page(data: &str, offset: usize, revision: u64) -> Result<Value> {
+    ensure!(
+        offset < data.len() && data.is_char_boundary(offset),
+        "Invalid inventory offset"
+    );
+    let mut end = offset.saturating_add(INVENTORY_CHUNK).min(data.len());
+    while !data.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok(
+        json!({"revision":revision,"offset":offset,"next":end,"done":end==data.len(),"chunk":&data[offset..end]}),
+    )
+}
+
 fn local_server(
     jobs: SyncSender<QueuedAction>,
     revision: Arc<AtomicU64>,
@@ -1273,7 +1349,8 @@ fn local_server(
     events: EventBus,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(PathBuf, bridge::Endpoint, JoinHandle<()>)> {
-    let endpoint = bridge::Endpoint::new("desktop".into())?;
+    let mut endpoint = bridge::Endpoint::new("desktop".into())?;
+    endpoint.enable_paged_inventory();
     let mut listener =
         desk_impulse::pipe::Listener::bind(&endpoint.token, crate::security::local_pipe_acl()?)?;
     let path = endpoint_path()?;
@@ -1283,6 +1360,7 @@ fn local_server(
         .spawn(move || {
             let clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let inventory_cache = Arc::new(Mutex::new(ActionInventoryCache::default()));
             let mut workers = Vec::<JoinHandle<()>>::new();
             while !shutdown.load(Ordering::Acquire) {
                 let mut index = 0;
@@ -1322,6 +1400,7 @@ fn local_server(
                 let slots = clients.clone();
                 let runs = runs.clone();
                 let closing = shutdown.clone();
+                let inventory_cache = inventory_cache.clone();
                 let worker =
                     std::thread::Builder::new()
                         .name("ipc-client".into())
@@ -1359,11 +1438,21 @@ fn local_server(
                                         .read()
                                         .map_err(|_| anyhow!("Settings unavailable"))?
                                         .clone();
-                                    Ok(json!(s
-                                        .actions
-                                        .iter()
-                                        .map(|a| json!({"id":a.id,"name":a.name}))
-                                        .collect::<Vec<_>>()))
+                                    Ok(action_inventory(&s))
+                                }
+                                Some("list_page") => {
+                                    let current = revision.load(Ordering::Acquire);
+                                    ensure!(current & 1 == 0, "Settings transaction in progress");
+                                    let offset = body["offset"].as_u64().and_then(|v| usize::try_from(v).ok()).ok_or_else(|| anyhow!("Inventory offset required"))?;
+                                    ensure!((offset == 0 && body["revision"].is_null()) || body["revision"].as_u64() == Some(current), "Settings changed during inventory");
+                                    let s = settings.read().map_err(|_| anyhow!("Settings unavailable"))?.clone();
+                                    let data = inventory_cache
+                                        .lock()
+                                        .map_err(|_| anyhow!("Inventory cache unavailable"))?
+                                        .snapshot(&s, current)?;
+                                    let page = inventory_page(&data, offset, current)?;
+                                    ensure!(revision_valid(revision.load(Ordering::Acquire), current), "Settings changed during inventory");
+                                    Ok(page)
                                 }
                                 Some("run") => {
                                     if runs.fetch_add(1, Ordering::AcqRel) >= 4 {
@@ -1399,7 +1488,7 @@ fn local_server(
                                         &closing,
                                         Instant::now() + Duration::from_secs(310),
                                     )?;
-                                    Ok(json!({"status":result.status,"message":result.message}))
+                                    Ok(json!({"status":result.status,"message":result.message,"diagnostic":result.diagnostic,"details":result.details,"layouts":result.layouts}))
                                 }
                                 _ => Err(anyhow!("Unsupported command")),
                             })();
@@ -1408,6 +1497,11 @@ fn local_server(
                                 Err(e) => {
                                     json!({"token":endpoint.token,"ok":false,"error":e.to_string()})
                                 }
+                            };
+                            let reply = if serde_json::to_vec(&reply).is_ok_and(|bytes| bytes.len() < bridge::MAX) {
+                                reply
+                            } else {
+                                json!({"token":endpoint.token,"ok":false,"error":"Response exceeds IPC limit; use a matching client with paged inventory support"})
                             };
                             let _ = bridge::reply_and_ack(&mut socket, &reply, &endpoint.token);
                         });
@@ -1518,8 +1612,68 @@ fn remote(body: Value) -> Result<Value> {
     } else {
         Duration::from_secs(3)
     };
-    bridge::send(&e, body, timeout)
+    if body["op"] != "list" || !e.supports_paged_inventory() {
+        return bridge::send(&e, body, timeout);
+    }
+    collect_inventory(
+        Instant::now() + Duration::from_secs(30),
+        |body, remaining| bridge::send(&e, body, remaining.min(timeout)),
+    )
 }
+
+fn collect_inventory(
+    deadline: Instant,
+    mut fetch: impl FnMut(Value, Duration) -> Result<Value>,
+) -> Result<Value> {
+    let mut offset = 0usize;
+    let mut revision = None;
+    let mut data = String::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "Inventory deadline expired");
+        let page = fetch(
+            json!({"op":"list_page","offset":offset,"revision":revision}),
+            remaining,
+        )?;
+        ensure!(Instant::now() < deadline, "Inventory deadline expired");
+        let current = page["revision"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("Invalid inventory revision"))?;
+        ensure!(
+            current & 1 == 0 && revision.is_none_or(|old| old == current),
+            "Inventory revision changed"
+        );
+        ensure!(
+            page["offset"].as_u64() == Some(offset as u64),
+            "Inventory offset changed"
+        );
+        let chunk = page["chunk"]
+            .as_str()
+            .ok_or_else(|| anyhow!("Invalid inventory chunk"))?;
+        ensure!(
+            !chunk.is_empty()
+                && chunk.len() <= INVENTORY_CHUNK
+                && data.len().saturating_add(chunk.len()) as u64 <= config::MAX_CONFIG,
+            "Inventory chunk exceeds limits"
+        );
+        offset += chunk.len();
+        ensure!(
+            page["next"].as_u64() == Some(offset as u64),
+            "Invalid inventory continuation"
+        );
+        data.push_str(chunk);
+        match page["done"].as_bool() {
+            Some(true) => {
+                let inventory: Value = serde_json::from_str(&data)?;
+                ensure!(inventory.is_array(), "Invalid action inventory");
+                return Ok(inventory);
+            }
+            Some(false) => revision = Some(current),
+            None => bail!("Invalid inventory completion flag"),
+        }
+    }
+}
+
 pub fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "--version") {
@@ -1558,7 +1712,7 @@ pub fn main() -> Result<()> {
         }
         return Ok(());
     }
-    win::dpi_init();
+    win::dpi_init()?;
     // HKCU Run and the user's settings are shared across interactive sessions.
     // Allow one writer per Windows account, regardless of session/logon LUID.
     let name = format!(
@@ -1576,7 +1730,9 @@ pub fn main() -> Result<()> {
     let path = config_path()?;
     let settings_lock = settings_access(&path, args.iter().any(|arg| arg == "--read-only"))?;
     let read_only = settings_lock.is_none();
+    let disk = config::DiskRevision::capture(&path)?;
     let (initial, recovered) = config::load(&path)?;
+    disk.verify(&path)?;
     let initial = Arc::new(initial);
     let settings = Arc::new(RwLock::new(initial.clone()));
     let (cancel, visible) = (
@@ -1645,6 +1801,11 @@ pub fn main() -> Result<()> {
     if recovered {
         let _ = event_tx.send(Event::Status("Recovered settings from backup".into()));
     }
+    if initial.has_enabled_external_triggers() {
+        let _ = event_tx.send(Event::Status(
+            "Saved external triggers are unsupported and inactive".into(),
+        ));
+    }
     let _ = event_tx.send(Event::StartupVerified(startup_matches_saved(&initial)));
     let paused_state = Arc::new(AtomicBool::new(paused));
     let hot_blocked = hot.blocked.clone();
@@ -1678,7 +1839,7 @@ pub fn main() -> Result<()> {
                     hot,
                     worker_path,
                     control_paused,
-                    (control_revision, control_shutdown, read_only),
+                    (control_revision, control_shutdown, read_only, disk),
                 )
             })?,
     );
@@ -2325,6 +2486,32 @@ mod startup_transaction_regression {
     }
 
     #[test]
+    fn failed_save_does_not_overwrite_unrelated_registry_edit() {
+        let registry = RefCell::new(Some(OsString::from("old")));
+        let external = Some(OsString::from("external edit"));
+        let writes = Cell::new(0);
+        let result = startup_transaction(
+            None,
+            || Ok(registry.borrow().clone()),
+            |value| {
+                writes.set(writes.get() + 1);
+                registry.replace(value.map(|s| s.to_os_string()));
+                Ok(())
+            },
+            || {
+                registry.replace(external.clone());
+                bail!("external settings change")
+            },
+        );
+        assert!(matches!(
+            result.unwrap_err().downcast_ref::<HotkeyFailure>(),
+            Some(HotkeyFailure::StartupRollback)
+        ));
+        assert_eq!(writes.get(), 1);
+        assert_eq!(*registry.borrow(), external);
+    }
+
+    #[test]
     fn unchanged_saved_setting_can_repair_actual_registry() {
         let registry = RefCell::new(None);
         let desired = Some(OsString::from("current"));
@@ -2455,5 +2642,115 @@ mod inventory_coalescing_regressions {
         ));
         assert!(matches!(bus.try_recv().unwrap(), Event::TabsFailed(3, _)));
         assert!(bus.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod inventory_page_tests {
+    use super::*;
+    #[test]
+    fn large_unicode_inventory_is_lossless_and_every_page_fits() {
+        let mut settings = Settings::default();
+        settings.actions.push(ActionSpec {
+            id: "large".into(),
+            name: "🦀\\\"".repeat(300000),
+            action: Action::Undo,
+        });
+        let mut cache = ActionInventoryCache::default();
+        let data = cache.snapshot(&settings, 2).unwrap();
+        assert!(Arc::ptr_eq(&data, &cache.snapshot(&settings, 2).unwrap()));
+        let mut offset = 0usize;
+        let mut rebuilt = String::new();
+        loop {
+            let page = inventory_page(&data, offset, 2).unwrap();
+            let reply = json!({"token":"0".repeat(64),"ok":true,"result":page});
+            assert!(serde_json::to_vec(&reply).unwrap().len() < bridge::MAX);
+            rebuilt.push_str(page["chunk"].as_str().unwrap());
+            offset = page["next"].as_u64().unwrap() as usize;
+            if page["done"] == true {
+                break;
+            }
+        }
+        assert_eq!(
+            serde_json::from_str::<Value>(&rebuilt).unwrap(),
+            action_inventory(&settings)
+        );
+    }
+}
+
+#[cfg(test)]
+mod startup_length_tests {
+    use super::*;
+    #[test]
+    fn run_key_boundary_counts_full_quoted_utf16_command() {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        let overhead = "\"\" --tray".encode_utf16().count();
+        let name = "a".repeat(260 - overhead);
+        assert_eq!(
+            startup_command(OsStr::new(&name))
+                .unwrap()
+                .encode_wide()
+                .count(),
+            260
+        );
+        assert!(startup_command(OsStr::new(&(name + "a"))).is_err());
+        assert!(startup_command(OsStr::new(&"🦀".repeat(130))).is_err());
+    }
+}
+
+#[cfg(test)]
+mod inventory_transport_regressions {
+    use super::*;
+
+    #[test]
+    fn client_reassembles_large_snapshot_with_actual_page_producer() {
+        let settings = Settings {
+            actions: vec![ActionSpec {
+                id: "large".into(),
+                name: "Действие🦀".repeat(80_000),
+                action: Action::Undo,
+            }],
+            ..Settings::default()
+        };
+        let mut cache = ActionInventoryCache::default();
+        let data = cache.snapshot(&settings, 8).unwrap();
+        let mut pages = 0;
+        let result = collect_inventory(Instant::now() + Duration::from_secs(10), |request, _| {
+            assert_eq!(request["op"], "list_page");
+            if pages == 0 {
+                assert!(request["revision"].is_null());
+            } else {
+                assert_eq!(request["revision"], 8);
+            }
+            pages += 1;
+            inventory_page(&data, request["offset"].as_u64().unwrap() as usize, 8)
+        })
+        .unwrap();
+        assert!(pages > 1);
+        assert_eq!(result, action_inventory(&settings));
+    }
+
+    #[test]
+    fn stale_revision_wrong_offset_or_incomplete_page_never_returns_inventory() {
+        for second in [
+            json!({"revision":4,"offset":1,"next":2,"chunk":"]","done":true}),
+            json!({"revision":2,"offset":0,"next":2,"chunk":"]","done":true}),
+            json!({"revision":2,"offset":1,"next":2,"chunk":"]"}),
+            json!({"revision":2,"offset":1,"next":1,"chunk":"","done":true}),
+        ] {
+            let mut replies = [
+                json!({"revision":2,"offset":0,"next":1,"chunk":"[","done":false}),
+                second,
+            ]
+            .into_iter();
+            assert!(
+                collect_inventory(Instant::now() + Duration::from_secs(1), |_, _| Ok(replies
+                    .next()
+                    .unwrap()),)
+                .is_err()
+            );
+        }
+        assert!(collect_inventory(Instant::now(), |_, _| panic!("expired")).is_err());
     }
 }

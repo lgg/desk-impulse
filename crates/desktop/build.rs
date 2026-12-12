@@ -16,7 +16,7 @@ fn main() {
     );
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let mut rgba = pix.data().to_vec();
-    for p in rgba.chunks_exact_mut(4) {
+    for p in rgba.as_chunks_mut::<4>().0 {
         let a = u32::from(p[3]);
         for x in &mut p[..3] {
             if let Some(value) = (u32::from(*x) * 255 + a / 2).checked_div(a) {

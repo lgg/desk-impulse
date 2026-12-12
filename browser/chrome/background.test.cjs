@@ -437,3 +437,80 @@ test("lost connection after tracked layout never repeats mutation",async()=>{
   assert.equal(calls.length,1);
   assert.deepEqual((await execute({...req,op:"layout_snapshot",layout:{displays:[native]}})).bounds,cell);
 });
+
+test("tracked tab mutation reports rejection before issuance and uncertainty afterwards",async()=>{
+  const {calls}=setup();
+  chrome.windows.getAll=async()=>{throw Error("preflight failed");};
+  const request={op:"new_tab",url:"https://example.com/",tracked_mutation:true};
+  assert.deepEqual(await dispatch(request),{phase:"rejected"});
+  assert.equal(calls.length,0);
+  const x=setup();
+  chrome.tabs.get=async()=>{throw Error("post-create observation failed");};
+  assert.deepEqual(await dispatch(request),{phase:"unknown"});
+  assert.equal(x.calls.filter(c=>c[0]==="create").length,1);
+});
+test("request cancellation during async preflight prevents a subsequent mutation",async()=>{
+  const {calls}=setup();
+  let active=true;
+  const getAll=chrome.windows.getAll;
+  chrome.windows.getAll=async()=>{const result=await getAll();active=false;return result;};
+  const result=await productionDispatch({op:"new_tab",url:"https://example.com/",tracked_mutation:true,expires_at_ms:Date.now()+1000},()=>active);
+  assert.deepEqual(result,{phase:"rejected"});
+  assert.equal(calls.length,0);
+});
+test("paged browser inventory preserves large Unicode snapshots",async()=>{
+  setup();
+  const tabs=Array.from({length:400},(_,i)=>({id:i,windowId:3,url:"https://example.com/?q="+"🦀".repeat(1400)}));
+  chrome.tabs.query=async()=>tabs;
+  let snapshot=null, offset=0, rebuilt="", pages=0;
+  do {
+    const page=await execute({op:"list_page",snapshot,offset});
+    assert.equal(page.offset,offset);
+    assert.ok(Buffer.byteLength(JSON.stringify({request:"a".repeat(64),ok:true,result:page}))<1024*1024);
+    rebuilt+=page.chunk;
+    snapshot=page.snapshot;
+    offset=page.next;
+    pages++;
+    if(page.done)break;
+    chrome.tabs.query=async()=>{throw Error("snapshot must not be rescanned");};
+  } while(pages<100);
+  assert.ok(pages>1&&pages<100);
+  assert.deepEqual(JSON.parse(rebuilt),tabs.map(t=>({profile:null,session:null,window:t.windowId,tab:t.id,url:t.url})));
+});
+
+test("tracked busy request is rejected without a delayed mutation",async()=>{
+  const {calls}=setup();
+  let release;
+  chrome.tabs.query=()=>new Promise(resolve=>{release=resolve;});
+  const first=dispatch({op:"list"});
+  assert.deepEqual(await dispatch({op:"new_tab",url:"https://example.com/",tracked_mutation:true}),{phase:"rejected"});
+  release([]);
+  assert.deepEqual(await first,[]);
+  assert.equal(calls.length,0);
+});
+test("inventory continuation refuses wrong offset or superseded snapshot",async()=>{
+  setup();
+  chrome.tabs.query=async()=>[{id:1,windowId:3,url:"https://example.com/?q="+"a".repeat(200000)}];
+  const first=await execute({op:"list_page",snapshot:null,offset:0});
+  assert.equal(first.done,false);
+  await assert.rejects(execute({op:"list_page",snapshot:first.snapshot,offset:first.next+1}),/expired or changed/);
+  const next=await execute({op:"list_page",snapshot:first.snapshot,offset:first.next});
+  assert.equal(next.offset,first.next);
+  const replacement=await execute({op:"list_page",snapshot:null,offset:0});
+  assert.ok(replacement.snapshot!==first.snapshot);
+  await assert.rejects(execute({op:"list_page",snapshot:first.snapshot,offset:next.next}),/expired or changed/);
+});
+test("cancel after issued mutation returns unknown and does not issue focus",async()=>{
+  const {calls}=setup();
+  let connected=true;
+  const create=chrome.tabs.create;
+  chrome.tabs.create=async options=>{
+    const result=await create(options);
+    connected=false;
+    return result;
+  };
+  const out=await productionDispatch({op:"new_tab",url:"https://example.com/",tracked_mutation:true,expires_at_ms:Date.now()+1000},()=>connected);
+  assert.deepEqual(out,{phase:"unknown"});
+  assert.equal(calls.length,1);
+  assert.equal(await dispatch({op:"ping"}),true);
+});

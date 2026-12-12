@@ -6,7 +6,10 @@ use std::{
     ffi::c_void,
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::Path,
-    sync::{Condvar, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Condvar, Mutex, OnceLock,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 pub type Handle = isize;
@@ -109,6 +112,8 @@ extern "system" {
     ) -> Bool;
     fn GetCursorPos(point: *mut Point) -> Bool;
     fn SetProcessDpiAwarenessContext(context: Handle) -> Bool;
+    fn GetThreadDpiAwarenessContext() -> Handle;
+    fn AreDpiAwarenessContextsEqual(a: Handle, b: Handle) -> Bool;
     pub fn RegisterHotKey(hwnd: Hwnd, id: i32, mods: u32, key: u32) -> Bool;
     pub fn UnregisterHotKey(hwnd: Hwnd, id: i32) -> Bool;
     pub fn PeekMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32, remove: u32) -> Bool;
@@ -200,10 +205,17 @@ pub fn alert(title: &str, message: &str) {
         MessageBoxW(0, wide(message).as_ptr(), wide(title).as_ptr(), 0x10);
     }
 }
-pub fn dpi_init() {
-    unsafe {
-        SetProcessDpiAwarenessContext(-4);
-    }
+fn verify_dpi_context(set: impl FnOnce() -> bool, effective: impl FnOnce() -> bool) -> Result<()> {
+    // Windows may refuse to set an already established correct context.
+    let _ = set();
+    ensure!(effective(), "Per-monitor DPI awareness v2 unavailable");
+    Ok(())
+}
+pub fn dpi_init() -> Result<()> {
+    verify_dpi_context(
+        || unsafe { SetProcessDpiAwarenessContext(-4) != 0 },
+        || unsafe { AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), -4) != 0 },
+    )
 }
 pub struct Owned(pub Handle);
 impl Drop for Owned {
@@ -249,7 +261,7 @@ fn process(pid: u32) -> Option<(u64, String, Option<bool>)> {
             return None;
         }
         let exe = process_image(p.0)
-            .map(|path| path.to_string_lossy().into_owned())
+            .and_then(|path| path.to_str().map(str::to_owned))
             .unwrap_or_default();
         let mut tok = 0;
         let elevated = if OpenProcessToken(p.0, 8, &mut tok) != 0 {
@@ -267,6 +279,7 @@ fn process(pid: u32) -> Option<(u64, String, Option<bool>)> {
         Some(((u64::from(c.hi) << 32) | u64::from(c.lo), exe, elevated))
     }
 }
+static IDENTITY_LOST: AtomicBool = AtomicBool::new(false);
 static GENERATIONS: OnceLock<Mutex<std::collections::HashMap<Hwnd, u64>>> = OnceLock::new();
 static GENERATION: OnceLock<std::sync::atomic::AtomicU64> = OnceLock::new();
 const MAX_GENERATIONS: usize = 16384;
@@ -443,6 +456,9 @@ pub fn process_birth(handle: Handle) -> Option<u64> {
     Some((u64::from(c.hi) << 32) | u64::from(c.lo))
 }
 pub fn identity(hwnd: Hwnd) -> Option<WindowId> {
+    if IDENTITY_LOST.load(Ordering::Acquire) {
+        return None;
+    }
     unsafe {
         if hwnd == 0 || IsWindow(hwnd) == 0 {
             return None;
@@ -453,6 +469,9 @@ pub fn identity(hwnd: Hwnd) -> Option<WindowId> {
         let generation = generation(hwnd);
         let mut current_pid = 0;
         if GetWindowThreadProcessId(hwnd, &mut current_pid) == 0 || current_pid != pid {
+            return None;
+        }
+        if IDENTITY_LOST.load(Ordering::Acquire) {
             return None;
         }
         Some(WindowId {
@@ -757,6 +776,9 @@ pub fn window(hwnd: Hwnd) -> Option<Window> {
     window_cached(hwnd, &mut ScanCache::default())
 }
 fn window_cached(hwnd: Hwnd, cache: &mut ScanCache) -> Option<Window> {
+    if IDENTITY_LOST.load(Ordering::Acquire) {
+        return None;
+    }
     unsafe {
         if hwnd == 0 || hwnd == GetShellWindow() || IsWindowVisible(hwnd) == 0 {
             return None;
@@ -805,6 +827,9 @@ fn window_cached(hwnd: Hwnd, cache: &mut ScanCache) -> Option<Window> {
         let observed_generation = generation(hwnd);
         let mut current_pid = 0;
         if GetWindowThreadProcessId(hwnd, &mut current_pid) == 0 || current_pid != pid {
+            return None;
+        }
+        if IDENTITY_LOST.load(Ordering::Acquire) {
             return None;
         }
         Some(Window {
@@ -862,6 +887,10 @@ fn complete_windows(completed: bool, windows: Vec<Window>) -> Result<Vec<Window>
     Ok(windows)
 }
 fn scan_windows(pid: Option<u32>) -> Result<Vec<Window>> {
+    ensure!(
+        !IDENTITY_LOST.load(Ordering::Acquire),
+        "Window identity observer stopped; restart DeskImpulse"
+    );
     struct Scan {
         pid: Option<u32>,
         windows: Vec<Window>,
@@ -888,6 +917,10 @@ fn scan_windows(pid: Option<u32>) -> Result<Vec<Window>> {
     };
     // SAFETY: scan outlives the synchronous enumeration; the callback does not retain its pointer.
     let completed = unsafe { EnumWindows(cb, (&mut scan as *mut Scan) as isize) };
+    ensure!(
+        !IDENTITY_LOST.load(Ordering::Acquire),
+        "Window identity observer stopped during enumeration"
+    );
     complete_windows(completed != 0, scan.windows)
 }
 pub fn windows() -> Result<Vec<Window>> {
@@ -928,8 +961,26 @@ impl Hook {
         Ok(Self(handles))
     }
 }
+fn invalidate_identity_observer(
+    lost: &AtomicBool,
+    generations: &Mutex<HashMap<Hwnd, u64>>,
+    history: &Mutex<Vec<WindowId>>,
+) {
+    lost.store(true, Ordering::Release);
+    if let Ok(mut generations) = generations.lock() {
+        generations.clear();
+    }
+    if let Ok(mut history) = history.lock() {
+        history.clear();
+    }
+}
 impl Drop for Hook {
     fn drop(&mut self) {
+        invalidate_identity_observer(
+            &IDENTITY_LOST,
+            GENERATIONS.get_or_init(Default::default),
+            HISTORY.get_or_init(Default::default),
+        );
         for h in self.0 {
             unsafe {
                 UnhookWinEvent(h);
@@ -1437,7 +1488,27 @@ pub fn quote_arg(s: &str) -> String {
     out.push('"');
     out
 }
+pub fn validate_command_line(file: &str, args: &[String]) -> Result<()> {
+    const MAX: usize = 32767;
+    ensure!(
+        file.encode_utf16().count() < MAX,
+        "Executable path exceeds command-line limit"
+    );
+    let mut length = quote_arg(file).encode_utf16().count() + 1;
+    for arg in args {
+        ensure!(
+            arg.encode_utf16().count() < MAX,
+            "Argument exceeds command-line limit"
+        );
+        length = length.saturating_add(1 + quote_arg(arg).encode_utf16().count());
+        ensure!(length <= MAX, "Windows command-line length exceeded");
+    }
+    ensure!(length <= MAX, "Windows command-line length exceeded");
+    Ok(())
+}
+
 pub fn shell(file: &str, args: &[String], cwd: &str, elevated: bool) -> Result<Option<Owned>> {
+    validate_command_line(file, args)?;
     let (f, p, d, v) = (
         wide(file),
         wide(
@@ -1597,6 +1668,21 @@ fn identify_plan<'a>(expected: &'a [Display], current: &[Display]) -> Result<&'a
     );
     Ok(expected)
 }
+fn retain_positioned_overlay(
+    handle: Hwnd,
+    position: impl FnOnce(Hwnd) -> bool,
+    destroy: impl FnOnce(Hwnd),
+) -> Option<Hwnd> {
+    if handle == 0 {
+        return None;
+    }
+    if position(handle) {
+        Some(handle)
+    } else {
+        destroy(handle);
+        None
+    }
+}
 pub fn identify_displays(expected: &[Display]) -> Result<()> {
     let displays = identify_plan(expected, &displays()?)?;
     let mut overlays = Vec::new();
@@ -1638,11 +1724,27 @@ pub fn identify_displays(expected: &[Display]) -> Result<()> {
                 std::ptr::null(),
             )
         };
-        if h != 0 {
-            unsafe {
+        let positioned = retain_positioned_overlay(
+            h,
+            |h| unsafe {
                 SendMessageW(h, 0x30, font as usize, 1);
-                SetWindowPos(h, -1, x, y, 180, 110, 0x10 | 0x40);
-            };
+                let mut actual = R::default();
+                SetWindowPos(h, -1, x, y, 180, 110, 0x10 | 0x40) != 0
+                    && IsWindowVisible(h) != 0
+                    && GetWindowRect(h, &mut actual) != 0
+                    && Rect::from(actual)
+                        == (Rect {
+                            x,
+                            y,
+                            w: 180,
+                            h: 110,
+                        })
+            },
+            |h| unsafe {
+                DestroyWindow(h);
+            },
+        );
+        if let Some(h) = positioned {
             overlays.push(h);
         }
     }
@@ -1756,6 +1858,33 @@ extern "system" {
     ) -> Bool;
     fn DestroyIcon(icon: Handle) -> Bool;
 }
+fn rgba_from_icon_backgrounds(black: &[u8], white: &[u8]) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity(black.len());
+    for (b, w) in black
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(white.as_chunks::<4>().0)
+    {
+        // For ordinary alpha and AND masks, white-minus-black is the
+        // transmitted background intensity. Inverting XOR icons are not
+        // representable as static alpha; retain their black-background color.
+        let alpha = if (0..3).any(|i| w[i] < b[i]) {
+            255
+        } else {
+            255 - (0..3).map(|i| u32::from(w[i] - b[i])).sum::<u32>() / 3
+        };
+        for channel in [2, 1, 0] {
+            let value = (u32::from(b[channel]) * 255 + alpha / 2)
+                .checked_div(alpha)
+                .unwrap_or(0);
+            rgba.push(value.min(255) as u8);
+        }
+        rgba.push(alpha as u8);
+    }
+    rgba
+}
+
 pub fn window_icon(executable: &str) -> Option<Vec<u8>> {
     if executable.is_empty() {
         return None;
@@ -1806,15 +1935,14 @@ pub fn window_icon(executable: &str) -> Option<Vec<u8>> {
             std::ptr::write_bytes(bits.cast::<u8>(), 0, 24 * 24 * 4);
             let result = if DrawIconEx(dc, 0, 0, icon, 24, 24, 0, 0, 3) != 0 && GdiFlush() != 0 {
                 // SAFETY: GdiFlush completed drawing; the live 24x24 32-bit DIB owns the pixel buffer until deletion.
-                let mut rgba = std::slice::from_raw_parts(bits.cast::<u8>(), 24 * 24 * 4).to_vec();
-                let has_alpha = rgba.chunks_exact(4).any(|p| p[3] != 0);
-                for p in rgba.chunks_exact_mut(4) {
-                    p.swap(0, 2);
-                    if !has_alpha && p[..3].iter().any(|x| *x != 0) {
-                        p[3] = 255;
-                    }
+                let black = std::slice::from_raw_parts(bits.cast::<u8>(), 24 * 24 * 4).to_vec();
+                std::ptr::write_bytes(bits.cast::<u8>(), 255, 24 * 24 * 4);
+                if DrawIconEx(dc, 0, 0, icon, 24, 24, 0, 0, 3) != 0 && GdiFlush() != 0 {
+                    let white = std::slice::from_raw_parts(bits.cast::<u8>(), 24 * 24 * 4);
+                    Some(rgba_from_icon_backgrounds(&black, white))
+                } else {
+                    None
                 }
-                Some(rgba)
             } else {
                 None
             };
@@ -1831,6 +1959,61 @@ pub fn window_icon(executable: &str) -> Option<Vec<u8>> {
         DestroyIcon(icon);
         result
     }
+}
+
+#[repr(C)]
+#[derive(Default, PartialEq, Eq)]
+struct FileIdentityInfo {
+    volume: u64,
+    identifier: [u8; 16],
+}
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetFileInformationByHandleEx(file: Handle, class: i32, info: *mut c_void, size: u32)
+        -> Bool;
+}
+fn file_identity(path: &Path) -> Option<FileIdentityInfo> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_ID_INFO_CLASS: i32 = 18;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(7)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let mut info = FileIdentityInfo::default();
+    // SAFETY: the live file handle and writable FILE_ID_INFO buffer remain
+    // valid for the synchronous query; backup semantics also permits directory handles.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as Handle,
+            FILE_ID_INFO_CLASS,
+            (&mut info as *mut FileIdentityInfo).cast(),
+            std::mem::size_of::<FileIdentityInfo>() as u32,
+        )
+    };
+    (ok != 0 && info.identifier != [0; 16]).then_some(info)
+}
+fn same_file_path_with(
+    a: &Path,
+    b: &Path,
+    identify: impl Fn(&Path) -> Option<FileIdentityInfo>,
+) -> bool {
+    if !a.is_absolute() || !b.is_absolute() || a.to_str().is_none() || b.to_str().is_none() {
+        return false;
+    }
+    if a.as_os_str() == b.as_os_str() {
+        return true;
+    }
+    match (identify(a), identify(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+pub fn same_file_path(a: &Path, b: &Path) -> bool {
+    same_file_path_with(a, b, file_identity)
 }
 
 pub fn resolve_executable(exe: &str) -> Result<std::path::PathBuf> {
@@ -2285,7 +2468,7 @@ pub fn registry_read_string(sub: &str, name: &str) -> Result<Option<std::ffi::Os
         return Ok(None);
     }
     ensure!(
-        status == 0 && (2..=65536).contains(&size) && size % 2 == 0,
+        status == 0 && (2..=65536).contains(&size) && size.is_multiple_of(2),
         "Registry string unavailable: {status}"
     );
     let mut data = vec![0u16; size as usize / 2];
@@ -2303,7 +2486,7 @@ pub fn registry_read_string(sub: &str, name: &str) -> Result<Option<std::ffi::Os
         )
     };
     ensure!(
-        status == 0 && size >= 2 && size <= capacity && size % 2 == 0,
+        status == 0 && size >= 2 && size <= capacity && size.is_multiple_of(2),
         "Registry string changed or unavailable: {status}"
     );
     data.truncate(size as usize / 2);
@@ -2763,5 +2946,130 @@ mod identify_plan_regressions {
         );
         assert!(identify_plan(&expected, &[a]).is_err());
         assert!(identify_plan(std::slice::from_ref(&b), &expected).is_err());
+    }
+}
+
+#[cfg(test)]
+mod icon_alpha_tests {
+    use super::*;
+    #[test]
+    fn opaque_black_is_not_transparent_and_alpha_is_unpremultiplied() {
+        let black = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 0];
+        let white = [0, 0, 0, 0, 255, 255, 255, 255, 127, 127, 255, 255];
+        assert_eq!(
+            rgba_from_icon_backgrounds(&black, &white),
+            vec![0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 128]
+        );
+    }
+}
+
+#[cfg(test)]
+mod command_and_file_identity_tests {
+    use super::*;
+    #[test]
+    fn command_limit_counts_utf16_quoting_and_empty_arguments() {
+        assert!(validate_command_line("x.exe", &[String::new()]).is_ok());
+        assert!(validate_command_line("x.exe", &["🦀".repeat(16384)]).is_err());
+        assert!(validate_command_line("x.exe", &vec![String::new(); 12000]).is_err());
+        assert!(validate_command_line("x.exe", &["a".repeat(32760)]).is_ok());
+        assert!(validate_command_line("x.exe", &["a".repeat(32761)]).is_err());
+    }
+    #[test]
+    fn file_alias_is_proven_by_file_identity_not_case_folding() {
+        let root = std::env::temp_dir().join(format!("deskimpulse-file-id-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let original = root.join("original.exe");
+        let alias = root.join("alias.exe");
+        let unrelated = root.join("unrelated.exe");
+        std::fs::write(&original, b"one").unwrap();
+        std::fs::write(&unrelated, b"one").unwrap();
+        std::fs::hard_link(&original, &alias).unwrap();
+        assert!(same_file_path(&original, &alias));
+        assert!(!same_file_path(&original, &unrelated));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod native_prerequisite_tests {
+    use super::*;
+
+    #[test]
+    fn dpi_requires_effective_context_even_when_set_succeeds() {
+        assert!(verify_dpi_context(|| true, || true).is_ok());
+        assert!(verify_dpi_context(|| false, || true).is_ok());
+        assert!(verify_dpi_context(|| true, || false).is_err());
+        assert!(verify_dpi_context(|| false, || false).is_err());
+    }
+
+    #[test]
+    fn failed_overlay_position_destroys_created_window() {
+        let mut destroyed = Vec::new();
+        assert_eq!(
+            retain_positioned_overlay(17, |_| false, |h| destroyed.push(h)),
+            None
+        );
+        assert_eq!(destroyed, [17]);
+        assert_eq!(
+            retain_positioned_overlay(18, |_| true, |_| panic!("live overlay")),
+            Some(18)
+        );
+        assert_eq!(
+            retain_positioned_overlay(0, |_| panic!("not created"), |_| panic!("not created")),
+            None
+        );
+    }
+
+    #[test]
+    fn observer_loss_clears_generation_and_activation_history() {
+        let lost = AtomicBool::new(false);
+        let generations = Mutex::new(HashMap::from([(17, 100)]));
+        let history = Mutex::new(vec![WindowId {
+            handle: 17,
+            generation: 100,
+            ..Default::default()
+        }]);
+        invalidate_identity_observer(&lost, &generations, &history);
+        assert!(lost.load(Ordering::Acquire));
+        assert!(generations.lock().unwrap().is_empty());
+        assert!(history.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod file_identity_case_regressions {
+    use super::*;
+
+    #[test]
+    fn distinct_case_sensitive_images_are_not_conflated() {
+        let lower = Path::new(r"C:\apps\example.exe");
+        let upper = Path::new(r"C:\apps\EXAMPLE.exe");
+        assert!(!same_file_path_with(lower, upper, |path| {
+            Some(FileIdentityInfo {
+                volume: 1,
+                identifier: if path.as_os_str() == lower.as_os_str() {
+                    [1; 16]
+                } else {
+                    [2; 16]
+                },
+            })
+        }));
+        assert!(same_file_path_with(lower, upper, |_| {
+            Some(FileIdentityInfo {
+                volume: 1,
+                identifier: [1; 16],
+            })
+        }));
+        assert!(!same_file_path_with(lower, upper, |_| None));
+    }
+
+    #[test]
+    fn unrepresentable_path_cannot_authorize_image_reuse() {
+        let invalid =
+            std::ffi::OsString::from_wide(&[b'C' as u16, b':' as u16, b'\\' as u16, 0xd800]);
+        let path = Path::new(&invalid);
+        assert!(!same_file_path_with(path, path, |_| panic!(
+            "lossy identity"
+        )));
     }
 }

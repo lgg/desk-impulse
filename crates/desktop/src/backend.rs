@@ -21,8 +21,18 @@ enum UndoEntry {
 }
 struct NativeUndo {
     original: Window,
-    applied: Window,
+    applied: Option<Window>,
+    // Only a move whose geometry/state was independently confirmed may
+    // authorize reacquisition of the exact planned state.
+    confirmed_guard: Option<Window>,
 }
+
+enum NativeTransition {
+    Rejected,
+    Observed { matched: bool, actual: Window },
+    Unknown { confirmed: bool },
+}
+
 fn same_native_state(a: &Window, b: &Window) -> bool {
     a.id == b.id
         && a.rect == b.rect
@@ -37,32 +47,94 @@ fn native_transition(
     expected: &Window,
     mut observe: impl FnMut(&WindowId) -> Option<Window>,
     mutate: impl FnOnce(&Window) -> (bool, bool),
-) -> Option<(bool, Window)> {
-    let before = observe(&expected.id)?;
+) -> NativeTransition {
+    let Some(before) = observe(&expected.id) else {
+        return NativeTransition::Rejected;
+    };
     if !same_native_state(expected, &before) {
-        return None;
+        return NativeTransition::Rejected;
     }
     let (matched, issued) = mutate(&before);
     if !issued {
-        return None;
+        return NativeTransition::Rejected;
     }
-    let after = observe(&expected.id)?;
-    (after.id == before.id).then_some((matched, after))
+    match observe(&expected.id).filter(|after| after.id == before.id) {
+        Some(actual) if matched || !same_native_state(&before, &actual) => {
+            NativeTransition::Observed { matched, actual }
+        }
+        // An accepted asynchronous move can complete after the observation.
+        _ => NativeTransition::Unknown { confirmed: matched },
+    }
 }
 impl NativeUndo {
     fn from_change(original: Window, applied: Window) -> Option<Self> {
         if original.id != applied.id || same_native_state(&original, &applied) {
             return None;
         }
-        Some(Self { original, applied })
+        Some(Self {
+            original,
+            applied: Some(applied),
+            confirmed_guard: None,
+        })
     }
+
+    fn unknown(original: Window, confirmed_guard: Option<Window>) -> Self {
+        Self {
+            original,
+            applied: None,
+            confirmed_guard,
+        }
+    }
+
     fn observe_restore(&mut self, matched: bool, actual: Window) -> (bool, bool) {
-        let progress = !same_native_state(&actual, &self.applied);
+        let progress = self
+            .applied
+            .as_ref()
+            .is_some_and(|applied| !same_native_state(&actual, applied));
         let complete = matched && same_native_state(&actual, &self.original);
-        self.applied = actual;
+        self.applied = Some(actual);
+        self.confirmed_guard = None;
         (complete, progress)
     }
+
+    fn restore_with(
+        &mut self,
+        mut observe: impl FnMut(&WindowId) -> Option<Window>,
+        mutate: impl FnOnce(&Window, &Window) -> (bool, bool),
+    ) -> (bool, bool) {
+        let Some(current) = observe(&self.original.id).filter(|w| w.id == self.original.id) else {
+            return (false, false);
+        };
+        // Do not discard an unconfirmed asynchronous operation merely because
+        // its original geometry is still visible; it could complete later.
+        let has_confirmed_state = self.applied.is_some() || self.confirmed_guard.is_some();
+        if has_confirmed_state && same_native_state(&current, &self.original) {
+            return (true, false);
+        }
+        if self.applied.is_none()
+            && self
+                .confirmed_guard
+                .as_ref()
+                .is_some_and(|guard| same_native_state(guard, &current))
+        {
+            self.applied = Some(current);
+            self.confirmed_guard = None;
+        }
+        let Some(expected) = self.applied.as_ref() else {
+            return (false, false);
+        };
+        match native_transition(expected, observe, |before| mutate(before, &self.original)) {
+            NativeTransition::Observed { matched, actual } => self.observe_restore(matched, actual),
+            NativeTransition::Unknown { confirmed } => {
+                self.applied = None;
+                self.confirmed_guard = confirmed.then(|| self.original.clone());
+                (false, false)
+            }
+            NativeTransition::Rejected => (false, false),
+        }
+    }
 }
+
 fn verified_native_geometry(actual: &Window, rect: Rect, displays: &[Display]) -> bool {
     if !rect.valid() {
         return false;
@@ -86,8 +158,31 @@ fn native_move(
         let matched = placed.is_ok() && (!preserve || win::restore_state(before, c).is_ok());
         (matched, issued)
     });
-    let Some((matched, actual)) = result else {
-        return (false, None);
+    let (matched, actual) = match result {
+        NativeTransition::Rejected => return (false, None),
+        NativeTransition::Observed { matched, actual } => (matched, actual),
+        NativeTransition::Unknown { confirmed } => {
+            let guard = if confirmed && rect.valid() {
+                let center = [rect.x + rect.w / 2, rect.y + rect.h / 2];
+                let mut targets = displays.iter().filter(|d| d.area.contains(center));
+                targets
+                    .next()
+                    .filter(|_| targets.next().is_none())
+                    .map(|d| {
+                        let mut expected = original.clone();
+                        expected.rect = rect;
+                        expected.display = d.id.clone();
+                        if !preserve {
+                            expected.minimized = false;
+                            expected.maximized = false;
+                        }
+                        expected
+                    })
+            } else {
+                None
+            };
+            return (false, Some(NativeUndo::unknown(original.clone(), guard)));
+        }
     };
     let expected_state = if preserve {
         actual.minimized == original.minimized && actual.maximized == original.maximized
@@ -154,13 +249,11 @@ impl BrowserUndo {
         let Ok(endpoint) = bridge::layout_endpoint(&self.tab, c) else {
             return (false, false);
         };
-        if self.applied.is_none() {
-            let Ok(snapshot) = bridge::layout_snapshot(&endpoint, &self.tab, displays, c) else {
-                return (false, false);
-            };
-            if self.reconcile(&snapshot) {
-                return (true, false);
-            }
+        let Ok(snapshot) = bridge::layout_snapshot(&endpoint, &self.tab, displays, c) else {
+            return (false, false);
+        };
+        if self.reconcile(&snapshot) {
+            return (true, false);
         }
         let Some(expected) = self.applied else {
             return (false, false);
@@ -247,7 +340,7 @@ fn target(
 }
 fn durable_matches(w: &Window, executable: &str, title: &str, elevated: Option<bool>) -> bool {
     !executable.is_empty()
-        && w.executable.eq_ignore_ascii_case(executable)
+        && win::same_file_path(Path::new(&w.executable), Path::new(executable))
         && w.title == title
         && w.elevated == elevated
 }
@@ -288,6 +381,25 @@ fn selected(
         .filter(|w| &w.id == id)
         .ok_or_else(|| anyhow!("Window closed, inaccessible or changed"))
 }
+fn group_snapshot(
+    snapshot: Vec<Window>,
+    anchor: &Window,
+    include_minimized: bool,
+) -> Result<Vec<Window>> {
+    ensure!(
+        snapshot
+            .iter()
+            .filter(|current| current.id == anchor.id && current.display == anchor.display)
+            .count()
+            == 1,
+        "Group anchor moved or disappeared before selection"
+    );
+    Ok(snapshot
+        .into_iter()
+        .filter(|w| w.display == anchor.display && (include_minimized || !w.minimized))
+        .collect())
+}
+
 fn basename(s: &str) -> String {
     Path::new(s)
         .file_name()
@@ -296,20 +408,7 @@ fn basename(s: &str) -> String {
         .to_lowercase()
 }
 fn exact_image_path(a: &Path, b: &Path) -> bool {
-    if !a.is_absolute() || !b.is_absolute() {
-        return false;
-    }
-    if a.to_string_lossy()
-        .eq_ignore_ascii_case(&b.to_string_lossy())
-    {
-        return true;
-    }
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&b.to_string_lossy()),
-        _ => false,
-    }
+    win::same_file_path(a, b)
 }
 fn matches_resolved(w: &Window, path: &Path, elevated: bool) -> bool {
     w.elevated == Some(elevated) && exact_image_path(Path::new(&w.executable), path)
@@ -414,10 +513,15 @@ fn smart_placement_verified(
         && same_display_topology(before, after)
 }
 fn launch(exe: &str, args: &[String], cwd: &str, elevated: bool) -> Result<Option<Launched>> {
+    win::validate_command_line(exe, args)?;
     if elevated {
         return Ok(win::shell(exe, args, cwd, true)?.map(Launched::Shell));
     }
     let executable = win::resolve_executable(exe)?;
+    let resolved = executable
+        .to_str()
+        .ok_or_else(|| anyhow!("Executable path is not representable"))?;
+    win::validate_command_line(resolved, args)?;
     let mut cmd = Command::new(executable);
     cmd.args(args);
     if !cwd.is_empty() {
@@ -615,20 +719,36 @@ impl Windows {
                 undo.push(UndoEntry::Native(Box::new(entry)));
             }
         }
-        let status = c
-            .check()
-            .err()
-            .unwrap_or(layout_status(verified.len().max(undo.len()), fail));
-        let changed = undo.len();
+        let unknown = undo
+            .iter()
+            .filter(|entry| matches!(entry, UndoEntry::Native(entry) if entry.applied.is_none()))
+            .count();
+        let changed = undo.len().saturating_sub(unknown);
+        let status = c.check().err().unwrap_or(if unknown > 0 {
+            Status::Partial
+        } else {
+            layout_status(verified.len().max(changed), fail)
+        });
         self.commit_undo(displays, undo);
-        Outcome::new(
+        let mut outcome = Outcome::new(
             status,
             format!(
                 "{} verified; {changed} changed; {fail} failed",
                 verified.len()
             ),
         )
-        .with_output(Output::Windows(verified))
+        .with_layout(LayoutSummary {
+            verified: verified.len(),
+            changed,
+            failed: fail,
+            remaining: 0,
+            unknown,
+        })
+        .with_output(Output::Windows(verified));
+        if unknown > 0 {
+            outcome = outcome.with_diagnostic(DiagnosticCode::LayoutOutcomeUnknown);
+        }
+        outcome
     }
     fn arrange_outputs(
         &mut self,
@@ -734,6 +854,9 @@ impl Windows {
                         failed += 1;
                     }
                     if let Some(entry) = entry {
+                        if entry.applied.is_none() {
+                            unknown += 1;
+                        }
                         undo.push(UndoEntry::Native(Box::new(entry)));
                     }
                 }
@@ -815,7 +938,8 @@ impl Windows {
                 "{} verified; {changed} changed; {failed} failed; {unknown} unverified effects retained for Undo",
                 verified.len()
             ),
-        ).with_output(Output::Layout(verified));
+        ).with_layout(LayoutSummary { verified: verified.len(), changed, failed, remaining: 0, unknown })
+        .with_output(Output::Layout(verified));
         if unknown > 0 {
             outcome = outcome.with_diagnostic(DiagnosticCode::LayoutOutcomeUnknown);
         }
@@ -948,9 +1072,15 @@ impl Windows {
                 let launch_args = probe
                     .as_ref()
                     .map_or(args.as_slice(), |probe| probe.args.as_slice());
-                let resolved_launch = direct_path.as_ref().map(|path| path.to_string_lossy());
+                let resolved_launch = direct_path
+                    .as_ref()
+                    .map(|path| {
+                        path.to_str()
+                            .ok_or_else(|| anyhow!("Resolved executable path is not representable"))
+                    })
+                    .transpose()?;
                 let launch_executable = recipe.as_ref().map_or_else(
-                    || resolved_launch.as_deref().unwrap_or(executable.as_str()),
+                    || resolved_launch.unwrap_or(executable.as_str()),
                     |recipe| recipe.executable.as_str(),
                 );
                 ensure!(
@@ -995,7 +1125,10 @@ impl Windows {
                                         "Direct Terminal process image could not be verified"
                                     );
                                 }
-                                actual.to_string_lossy().into_owned()
+                                actual
+                                    .to_str()
+                                    .ok_or_else(|| anyhow!("Process path is not representable"))?
+                                    .to_owned()
                             }
                         };
                         correlate(&before, &process, &expected, *elevated, c).and_then(|window| {
@@ -1141,20 +1274,12 @@ impl Windows {
                         let target_id = match &p.display {
                             DisplayTarget::Existing => None,
                             DisplayTarget::Named(id) => Some(id.clone()),
-                            DisplayTarget::Cursor => Some(
-                                ctx.cursor_display
-                                    .as_ref()
-                                    .ok_or_else(|| anyhow!("Cursor display missing"))?
-                                    .id
-                                    .clone(),
-                            ),
-                            DisplayTarget::Foreground => Some(
-                                ctx.foreground_display
-                                    .as_ref()
-                                    .ok_or_else(|| anyhow!("Foreground display missing"))?
-                                    .id
-                                    .clone(),
-                            ),
+                            DisplayTarget::Cursor => {
+                                Some(captured_target(&ds, ctx.cursor_display.as_ref())?.id)
+                            }
+                            DisplayTarget::Foreground => {
+                                Some(captured_target(&ds, ctx.foreground_display.as_ref())?.id)
+                            }
                             DisplayTarget::Primary => Some(
                                 ds.iter()
                                     .find(|d| d.primary)
@@ -1187,7 +1312,6 @@ impl Windows {
                             tab = placed;
                         }
                         Err(_) => {
-                            interrupted(c)?;
                             return Ok(Outcome::new(
                                 Status::Partial,
                                 "Browser placement not verified",
@@ -1261,10 +1385,7 @@ impl Windows {
                 );
                 ensure!(src.id != dst.id, "Window already on target display");
                 let ws = if *group {
-                    win::windows()?
-                        .into_iter()
-                        .filter(|x| x.display == src.id && (*include_minimized || !x.minimized))
-                        .collect()
+                    group_snapshot(win::windows()?, &w, *include_minimized)?
                 } else {
                     vec![w]
                 };
@@ -1332,23 +1453,17 @@ impl Windows {
                     }
                     let (complete, progress) = match &mut entry {
                         UndoEntry::Native(entry) => {
-                            let result =
-                                native_transition(&entry.applied, native_observation, |before| {
-                                    let (placed, issued) = win::place_tracked(
-                                        &before.id,
-                                        entry.original.rect,
-                                        entry.original.minimized || entry.original.maximized,
-                                        c,
-                                    );
-                                    let matched = placed.is_ok()
-                                        && win::restore_state(&entry.original, c).is_ok();
-                                    (matched, issued)
-                                });
-                            if let Some((matched, actual)) = result {
-                                entry.observe_restore(matched, actual)
-                            } else {
-                                (false, false)
-                            }
+                            entry.restore_with(native_observation, |before, original| {
+                                let (placed, issued) = win::place_tracked(
+                                    &before.id,
+                                    original.rect,
+                                    original.minimized || original.maximized,
+                                    c,
+                                );
+                                let matched =
+                                    placed.is_ok() && win::restore_state(original, c).is_ok();
+                                (matched, issued)
+                            })
                         }
                         UndoEntry::Browser(entry) => entry.restore(&displays, c),
                     };
@@ -1365,8 +1480,13 @@ impl Windows {
                 }
                 remaining.reverse();
                 let count = remaining.len();
-                let unknown = remaining.iter().filter(|entry|
-                    matches!(entry, UndoEntry::Browser(entry) if entry.applied.is_none())).count();
+                let unknown = remaining
+                    .iter()
+                    .filter(|entry| match entry {
+                        UndoEntry::Browser(entry) => entry.applied.is_none(),
+                        UndoEntry::Native(entry) => entry.applied.is_none(),
+                    })
+                    .count();
                 batch.entries = remaining;
                 if count == 0 {
                     self.undo = None;
@@ -1378,7 +1498,14 @@ impl Windows {
                         layout_status(restored + changed, count)
                     }),
                     format!("{restored} restored; {count} remaining; {unknown} unverified"),
-                );
+                )
+                .with_layout(LayoutSummary {
+                    verified: restored,
+                    changed,
+                    failed: 0,
+                    remaining: count,
+                    unknown,
+                });
                 if unknown > 0 {
                     outcome = outcome.with_diagnostic(DiagnosticCode::LayoutOutcomeUnknown);
                 }
@@ -1450,10 +1577,19 @@ impl Platform for Windows {
         };
         let mut outcome = match self.perform(action, settings, ctx, outputs, control) {
             Ok(o) => o,
-            Err(e) => Outcome::new(
-                control.check().err().unwrap_or(Status::Failed),
-                e.to_string(),
-            ),
+            Err(e) => {
+                let uncertain = e.is::<bridge::BrowserMutationUnknown>();
+                let status = control.check().err().unwrap_or(if uncertain {
+                    Status::Partial
+                } else {
+                    Status::Failed
+                });
+                let mut out = Outcome::new(status, e.to_string());
+                if uncertain {
+                    out = out.with_diagnostic(DiagnosticCode::BrowserOutcomeUnknown);
+                }
+                out
+            }
         };
         if matches!(outcome.status, Status::Partial | Status::Failed)
             && outcome.diagnostic.is_none()
@@ -1800,24 +1936,39 @@ mod native_undo_tests {
         }
     }
     #[test]
-    fn unchanged_failed_move_does_not_create_undo() {
+    fn issued_unconfirmed_move_remains_unknown_even_if_initial_bounds_are_unchanged() {
         let before = window(0);
-        let (matched, after) =
-            native_transition(&before, |_| Some(before.clone()), |_| (false, true)).unwrap();
-        assert!(!matched);
-        assert!(NativeUndo::from_change(before, after).is_none());
+        assert!(matches!(
+            native_transition(&before, |_| Some(before.clone()), |_| (false, true)),
+            NativeTransition::Unknown { confirmed: false }
+        ));
+        let mut entry = NativeUndo::unknown(before.clone(), None);
+        assert_eq!(
+            entry.restore_with(|_| Some(before.clone()), |_, _| panic!("unconfirmed")),
+            (false, false)
+        );
+        assert_eq!(
+            entry.restore_with(|_| Some(window(20)), |_, _| panic!("late unconfirmed move")),
+            (false, false)
+        );
+        assert!(entry.applied.is_none());
     }
     #[test]
     fn partially_applied_native_move_records_actual_geometry() {
         let before = window(0);
         let actual = window(40);
         let mut observations = [before.clone(), actual.clone()].into_iter();
-        let (matched, after) =
-            native_transition(&before, |_| observations.next(), |_| (false, true)).unwrap();
+        let NativeTransition::Observed {
+            matched,
+            actual: after,
+        } = native_transition(&before, |_| observations.next(), |_| (false, true))
+        else {
+            panic!("expected observed partial mutation");
+        };
         assert!(!matched);
         let entry = NativeUndo::from_change(before.clone(), after).unwrap();
         assert!(same_native_state(&entry.original, &before));
-        assert!(same_native_state(&entry.applied, &actual));
+        assert!(same_native_state(entry.applied.as_ref().unwrap(), &actual));
     }
     #[test]
     fn changed_or_reused_window_is_not_mutated_by_undo() {
@@ -1832,12 +1983,14 @@ mod native_undo_tests {
                 ..expected.clone()
             },
         ] {
-            assert!(native_transition(
-                &expected,
-                |_| Some(actual.clone()),
-                |_| panic!("unexpected mutation")
-            )
-            .is_none());
+            assert!(matches!(
+                native_transition(
+                    &expected,
+                    |_| Some(actual.clone()),
+                    |_| panic!("unexpected mutation")
+                ),
+                NativeTransition::Rejected
+            ));
         }
     }
     #[test]
@@ -1849,7 +2002,7 @@ mod native_undo_tests {
         let batch = platform.undo.as_ref().unwrap();
         assert_eq!(batch.entries.len(), 1);
         assert!(
-            matches!(&batch.entries[0], UndoEntry::Native(entry) if entry.applied.rect.x == 20)
+            matches!(&batch.entries[0], UndoEntry::Native(entry) if entry.applied.as_ref().unwrap().rect.x == 20)
         );
     }
     #[test]
@@ -1865,11 +2018,14 @@ mod native_undo_tests {
     fn pre_mutation_failure_does_not_claim_external_change() {
         let before = window(0);
         let mut observations = [before.clone(), window(30)].into_iter();
-        assert!(native_transition(&before, |_| observations.next(), |_| (false, false)).is_none());
+        assert!(matches!(
+            native_transition(&before, |_| observations.next(), |_| (false, false)),
+            NativeTransition::Rejected
+        ));
         assert_eq!(observations.next().unwrap().rect.x, 30);
     }
     #[test]
-    fn lost_or_reused_post_mutation_identity_is_not_recorded() {
+    fn lost_or_reused_post_mutation_identity_retains_uncertainty() {
         let before = window(0);
         let mut observations = [
             Some(before.clone()),
@@ -1882,28 +2038,64 @@ mod native_undo_tests {
             }),
         ]
         .into_iter();
-        assert!(
-            native_transition(&before, |_| observations.next().flatten(), |_| (true, true))
-                .is_none()
-        );
+        assert!(matches!(
+            native_transition(&before, |_| observations.next().flatten(), |_| (true, true)),
+            NativeTransition::Unknown { confirmed: true }
+        ));
         let mut observations = [Some(before.clone()), None].into_iter();
-        assert!(
-            native_transition(&before, |_| observations.next().flatten(), |_| (true, true))
-                .is_none()
-        );
+        assert!(matches!(
+            native_transition(&before, |_| observations.next().flatten(), |_| (true, true)),
+            NativeTransition::Unknown { confirmed: true }
+        ));
     }
     #[test]
     fn partial_native_restore_updates_retry_guard() {
         let mut entry = NativeUndo::from_change(window(0), window(40)).unwrap();
         assert_eq!(entry.observe_restore(false, window(20)), (false, true));
-        assert_eq!(entry.applied.rect.x, 20);
-        assert!(native_transition(
-            &entry.applied,
-            |_| Some(window(40)),
-            |_| panic!("stale guard must not mutate")
-        )
-        .is_none());
+        assert_eq!(entry.applied.as_ref().unwrap().rect.x, 20);
+        assert!(matches!(
+            native_transition(
+                entry.applied.as_ref().unwrap(),
+                |_| Some(window(40)),
+                |_| panic!("stale guard must not mutate")
+            ),
+            NativeTransition::Rejected
+        ));
         assert_eq!(entry.observe_restore(true, window(0)), (true, true));
+    }
+
+    #[test]
+    fn confirmed_manual_restore_is_reconciled_without_mutation() {
+        let mut entry = NativeUndo::from_change(window(0), window(20)).unwrap();
+        assert_eq!(
+            entry.restore_with(|_| Some(window(0)), |_, _| panic!("already restored")),
+            (true, false)
+        );
+        assert_eq!(
+            entry.restore_with(|_| Some(window(30)), |_, _| panic!("third state")),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn confirmed_unknown_reacquires_only_its_exact_guard() {
+        let mut entry = NativeUndo::unknown(window(0), Some(window(20)));
+        assert_eq!(
+            entry.restore_with(|_| Some(window(30)), |_, _| panic!("third state")),
+            (false, false)
+        );
+        let mut observations = [window(20), window(20), window(0)].into_iter();
+        assert_eq!(
+            entry.restore_with(
+                |_| observations.next(),
+                |before, original| {
+                    assert_eq!(before.rect.x, 20);
+                    assert_eq!(original.rect.x, 0);
+                    (true, true)
+                }
+            ),
+            (true, true)
+        );
     }
 }
 
@@ -2124,6 +2316,11 @@ mod executable_identity_regressions {
         };
         assert!(matches_resolved(
             &w,
+            Path::new(r"C:\install-a\example.exe"),
+            false
+        ));
+        assert!(!matches_resolved(
+            &w,
             Path::new(r"c:\install-a\EXAMPLE.exe"),
             false
         ));
@@ -2195,5 +2392,71 @@ mod unknown_browser_undo_regressions {
         }));
         assert_eq!(known.applied, Some(expected));
         assert!(unknown.reconcile(&original));
+    }
+}
+
+#[cfg(test)]
+mod snapshot_guard_regressions {
+    use super::*;
+
+    #[test]
+    fn moved_anchor_cannot_select_an_unrelated_group() {
+        let anchor = Window {
+            id: WindowId {
+                handle: 1,
+                generation: 1,
+                ..Default::default()
+            },
+            display: "left".into(),
+            ..Default::default()
+        };
+        let other = Window {
+            id: WindowId {
+                handle: 2,
+                generation: 1,
+                ..Default::default()
+            },
+            ..anchor.clone()
+        };
+        let moved = Window {
+            display: "right".into(),
+            ..anchor.clone()
+        };
+        assert!(group_snapshot(vec![moved, other.clone()], &anchor, true).is_err());
+        assert!(group_snapshot(vec![other.clone()], &anchor, true).is_err());
+        assert!(group_snapshot(vec![anchor.clone(), anchor.clone()], &anchor, true).is_err());
+        assert_eq!(
+            group_snapshot(vec![anchor.clone(), other.clone()], &anchor, true).unwrap(),
+            vec![anchor, other]
+        );
+    }
+
+    #[test]
+    fn captured_monitor_rejects_same_id_with_changed_work_area_or_dpi() {
+        let original = Display {
+            id: "monitor".into(),
+            dpi: 96,
+            work: Rect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1040,
+            },
+            ..Default::default()
+        };
+        assert!(captured_target(std::slice::from_ref(&original), Some(&original)).is_ok());
+        let dpi = Display {
+            dpi: 144,
+            ..original.clone()
+        };
+        assert!(captured_target(&[dpi], Some(&original)).is_err());
+        let work = Display {
+            work: Rect {
+                h: 1000,
+                ..original.work
+            },
+            ..original.clone()
+        };
+        assert!(captured_target(&[work], Some(&original)).is_err());
     }
 }
