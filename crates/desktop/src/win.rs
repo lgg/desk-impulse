@@ -1789,6 +1789,26 @@ extern "system" {
     ) -> Bool;
     fn DestroyIcon(icon: Handle) -> Bool;
 }
+fn rgba_from_icon_backgrounds(black: &[u8], white: &[u8]) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity(black.len());
+    for (b, w) in black.chunks_exact(4).zip(white.chunks_exact(4)) {
+        // For ordinary alpha and AND masks, white-minus-black is the
+        // transmitted background intensity. Inverting XOR icons are not
+        // representable as static alpha; retain their black-background color.
+        let alpha = if (0..3).any(|i| w[i] < b[i]) {
+            255
+        } else {
+            255 - (0..3).map(|i| u32::from(w[i] - b[i])).sum::<u32>() / 3
+        };
+        for channel in [2, 1, 0] {
+            let value = if alpha == 0 { 0 } else { (u32::from(b[channel]) * 255 + alpha / 2) / alpha };
+            rgba.push(value.min(255) as u8);
+        }
+        rgba.push(alpha as u8);
+    }
+    rgba
+}
+
 pub fn window_icon(executable: &str) -> Option<Vec<u8>> {
     if executable.is_empty() {
         return None;
@@ -1839,15 +1859,14 @@ pub fn window_icon(executable: &str) -> Option<Vec<u8>> {
             std::ptr::write_bytes(bits.cast::<u8>(), 0, 24 * 24 * 4);
             let result = if DrawIconEx(dc, 0, 0, icon, 24, 24, 0, 0, 3) != 0 && GdiFlush() != 0 {
                 // SAFETY: GdiFlush completed drawing; the live 24x24 32-bit DIB owns the pixel buffer until deletion.
-                let mut rgba = std::slice::from_raw_parts(bits.cast::<u8>(), 24 * 24 * 4).to_vec();
-                let has_alpha = rgba.chunks_exact(4).any(|p| p[3] != 0);
-                for p in rgba.chunks_exact_mut(4) {
-                    p.swap(0, 2);
-                    if !has_alpha && p[..3].iter().any(|x| *x != 0) {
-                        p[3] = 255;
-                    }
+                let black = std::slice::from_raw_parts(bits.cast::<u8>(), 24 * 24 * 4).to_vec();
+                std::ptr::write_bytes(bits.cast::<u8>(), 255, 24 * 24 * 4);
+                if DrawIconEx(dc, 0, 0, icon, 24, 24, 0, 0, 3) != 0 && GdiFlush() != 0 {
+                    let white = std::slice::from_raw_parts(bits.cast::<u8>(), 24 * 24 * 4);
+                    Some(rgba_from_icon_backgrounds(&black, white))
+                } else {
+                    None
                 }
-                Some(rgba)
             } else {
                 None
             };
@@ -2838,5 +2857,16 @@ mod identify_plan_regressions {
         );
         assert!(identify_plan(&expected, &[a]).is_err());
         assert!(identify_plan(std::slice::from_ref(&b), &expected).is_err());
+    }
+}
+
+#[cfg(test)]
+mod icon_alpha_tests {
+    use super::*;
+    #[test]
+    fn opaque_black_is_not_transparent_and_alpha_is_unpremultiplied() {
+        let black = [0,0,0,0, 0,0,0,0, 0,0,128,0];
+        let white = [0,0,0,0, 255,255,255,255, 127,127,255,255];
+        assert_eq!(rgba_from_icon_backgrounds(&black, &white), vec![0,0,0,255, 0,0,0,0, 255,0,0,128]);
     }
 }
