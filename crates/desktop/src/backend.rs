@@ -738,8 +738,10 @@ impl Windows {
                 elevated,
                 placement,
             } => {
-                let recipe = crate::terminal_recipe::Recipe::resolve(executable, args);
-                ensure!(!crate::terminal::default_recipe(executable, args) || recipe.is_some(),
+                // Custom argument lists are preserved, but reuse still needs
+                // the same exact package identity as a default launch.
+                let recipe = crate::terminal_recipe::Recipe::resolve(executable, &[]);
+                ensure!(!crate::terminal::default_recipe(executable, &[]) || recipe.is_some(),
                     "Windows Terminal alias or registered package could not be verified");
                 ensure!(recipe.as_ref().is_none_or(|recipe| recipe.alias_unchanged()), "Terminal alias changed before inventory");
                 let before = win::windows()?;
@@ -769,7 +771,7 @@ impl Windows {
                     );
                 }
                 interrupted(c)?;
-                let probe = if let Some(recipe) = &recipe {
+                let probe = if let Some(recipe) = recipe.as_ref().filter(|_| args.is_empty()) {
                     if !recipe.privilege_compatible(*elevated)? {
                         return Ok(Outcome::new(Status::Failed, "Terminal default profile requests elevation; select an elevated launch explicitly")
                             .with_diagnostic(DiagnosticCode::TerminalElevationConflict));
@@ -797,7 +799,14 @@ impl Windows {
                         );
                         Ok(window)
                     }),
-                    (None, Some(process)) => correlate(&before, &process, executable, *elevated, c),
+                    (None, Some(process)) => {
+                        let expected = recipe.as_ref().map_or(executable.as_str(), |recipe| recipe.host_image());
+                        correlate(&before, &process, expected, *elevated, c).and_then(|window| {
+                            ensure!(recipe.as_ref().is_none_or(|recipe| recipe.matches_host(&window.executable)),
+                                "Terminal direct launch returned a different package");
+                            Ok(window)
+                        })
+                    },
                     (None, None) => Err(anyhow!("Application launched without observable process")),
                 };
                 let w = match result {

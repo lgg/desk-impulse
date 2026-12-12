@@ -175,13 +175,17 @@ impl Recipe {
         } else {
             return None;
         };
-        if let Some(family) = package_family_for_image(&resolved) {
+        let host_image = if resolved.file_name().and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("wt.exe")) {
+            resolved.with_file_name("WindowsTerminal.exe")
+        } else {
+            resolved.clone()
+        };
+        if let Some(family) = package_family_for_image(&host_image) {
+            host_image.to_str()?;
             return Some(Self {
                 executable: resolved.to_str()?.to_owned(),
-                host: Host::Package {
-                    image: resolved,
-                    family,
-                },
+                host: Host::Package { image: host_image, family },
             });
         }
         let (alias, image, family) = standard_alias()?;
@@ -199,6 +203,12 @@ impl Recipe {
             Host::Alias { image, family } => standard_alias().is_some_and(|(_, current, owner)|
                 same_path(image, &current) && family.eq_ignore_ascii_case(&owner)),
             Host::Package { .. } => true,
+        }
+    }
+
+    pub fn host_image(&self) -> &str {
+        match &self.host {
+            Host::Alias { image, .. } | Host::Package { image, .. } => image.to_str().unwrap_or_default(),
         }
     }
 

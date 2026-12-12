@@ -420,10 +420,18 @@ fn replace_hotkeys(
     }
     Ok(())
 }
+#[derive(Debug)]
+struct SettingsValidation(String);
+impl std::fmt::Display for SettingsValidation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+impl std::error::Error for SettingsValidation {}
+
 fn safe_control_error(error: &anyhow::Error, fallback: &str) -> String {
-    error
-        .downcast_ref::<HotkeyFailure>()
-        .map_or_else(|| fallback.to_owned(), ToString::to_string)
+    if let Some(validation) = error.downcast_ref::<SettingsValidation>() {
+        return validation.to_string();
+    }
+    error.downcast_ref::<HotkeyFailure>().map_or_else(|| fallback.to_owned(), ToString::to_string)
 }
 fn message_is_newer(message: u32, cutoff: u64, now: u64) -> bool {
     let age = u64::from((now as u32).wrapping_sub(message));
@@ -631,9 +639,22 @@ fn lock_settings(path: &Path) -> Result<fs::File> {
     fs::create_dir_all(parent)?;
     let parent = fs::canonicalize(parent)?;
     let path = parent.join(path.file_name().ok_or_else(|| anyhow!("Settings filename missing"))?);
-    fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
-        .share_mode(0).open(path.with_extension("json.lock"))
-        .map_err(|error| anyhow!("Settings are locked or unavailable: {error}"))
+    use std::os::windows::fs::MetadataExt;
+    let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .share_mode(0).custom_flags(0x0020_0000).open(path.with_extension("json.lock"))
+        .map_err(|error| anyhow!("Settings are locked or unavailable: {error}"))?;
+    let metadata = lock.metadata()?;
+    ensure!(metadata.is_file() && metadata.file_attributes() & 0x400 == 0,
+        "Settings lock must be a regular non-reparse file");
+    for candidate in [&path, &config::backup_path(&path)] {
+        match fs::symlink_metadata(candidate) {
+            Ok(meta) => ensure!(meta.is_file() && meta.file_attributes() & 0x400 == 0,
+                "Settings and backup must be regular non-reparse files"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(lock)
 }
 
 fn path_identity(path: &Path) -> Result<PathBuf> {
@@ -745,7 +766,7 @@ fn apply(
     paused: bool,
     path: &Path,
 ) -> Result<()> {
-    candidate.validate()?;
+    candidate.validate().map_err(|error| SettingsValidation(error.to_string()))?;
     let previous = settings
         .read()
         .map_err(|_| anyhow!("Settings lock unavailable"))?

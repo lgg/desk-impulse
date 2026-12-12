@@ -262,7 +262,10 @@ fn send_inner(
         reply["token"].as_str() == Some(e.token.as_str()),
         "Invalid bridge authentication"
     );
-    finish_response(reply, || write_socket_frame(&mut socket, &json!({"ack": e.token}), deadline, control))
+    finish_response(reply, || {
+        let ack_deadline = deadline.min(Instant::now() + Duration::from_millis(50));
+        write_socket_frame(&mut socket, &json!({"ack": e.token}), ack_deadline, control)
+    })
 }
 fn finish_response(reply: Value, acknowledge: impl FnOnce() -> Result<()>) -> Result<Value> {
     ensure!(reply["ok"].is_boolean(), "Invalid bridge response");
@@ -287,9 +290,10 @@ fn send_control(e: &Endpoint, mut body: Value, c: &Control<'_>) -> Result<Value>
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis() as u64;
     body["expires_at_ms"] = json!(now.saturating_add(remaining.as_millis() as u64));
-    let result = send_inner(e, body, Instant::now() + remaining, Some(c));
-    c.check().map_err(|s| anyhow!("{s:?}"))?;
-    result
+    // A verified response remains evidence even when its ACK failed.
+    // The engine still enforces the action deadline, and every subsequent
+    // request rechecks cancellation before performing any mutation.
+    send_inner(e, body, Instant::now() + remaining, Some(c))
 }
 struct Inventory {
     profiles: Vec<(Endpoint, Vec<TabId>)>,

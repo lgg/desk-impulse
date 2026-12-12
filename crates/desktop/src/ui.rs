@@ -1092,12 +1092,6 @@ impl Desktop {
             Job::Tabs => self.tabs.clear(),
             _ => {}
         }
-        if let Job::Apply(settings) = &job {
-            if let Err(error) = settings.validate() {
-                self.status = error.to_string();
-                return;
-            }
-        }
         let pending = match &job {
             Job::Apply(s) => Some(s.clone()),
             Job::Import(_) => Some(Arc::new(self.draft.clone())),

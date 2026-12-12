@@ -494,3 +494,28 @@ impl Write for Stream {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod early_disconnect_tests {
+    use super::*;
+    #[test]
+    fn client_closes_before_connect_named_pipe_is_armed() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let nonce = format!("{:032x}{:032x}", unique, std::process::id());
+        let name = pipe_name(&nonce).unwrap();
+        // Test-only isolated endpoint: the runner's authenticated account
+        // needs access without depending on the desktop binary's SID module.
+        let sddl = "D:P(A;;GA;;;AU)";
+        let handle = create_instance(&name, sddl, true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        drop(connect(&nonce, deadline).unwrap());
+        let pending = Pending::new(handle).unwrap();
+        let mut listener = Listener { name, sddl: sddl.into(), pending };
+        let mut client = connect(&nonce, deadline).unwrap();
+        let mut server = listener.accept(deadline).unwrap();
+        client.write_all(b"ok").unwrap();
+        let mut bytes = [0; 2];
+        server.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"ok");
+    }
+}
