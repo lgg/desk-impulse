@@ -789,13 +789,17 @@ fn startup_value(enable: bool) -> Result<Option<std::ffi::OsString>> {
     if !enable {
         return Ok(None);
     }
-    let exe = std::env::current_exe()?;
+    Ok(Some(startup_command(std::env::current_exe()?.as_os_str())?))
+}
+fn startup_command(exe: &std::ffi::OsStr) -> Result<std::ffi::OsString> {
     let mut value = std::ffi::OsString::from("\"");
-    value.push(exe.as_os_str());
+    value.push(exe);
     value.push("\" --tray");
     use std::os::windows::ffi::OsStrExt;
-    ensure!(value.encode_wide().count() <= 260, "Autostart command exceeds Windows Run length limit");
-    Ok(Some(value))
+    if value.encode_wide().count() > 260 {
+        return Err(SettingsValidation("Autostart command exceeds Windows Run length limit".into()).into());
+    }
+    Ok(value)
 }
 fn read_startup() -> Result<Option<std::ffi::OsString>> {
     win::registry_read_string(STARTUP_KEY, STARTUP_NAME)
@@ -1562,7 +1566,9 @@ fn remote(body: Value) -> Result<Value> {
         let page = match bridge::send(&e, json!({"op":"list_page","offset":offset,"revision":revision}), timeout) {
             Ok(page) => page,
             // Legacy servers support only the original read-only list operation.
-            Err(_) if offset == 0 => return bridge::send(&e, body, timeout),
+            Err(error) if offset == 0 && error.to_string() == "Browser rejected action: Unsupported command" => {
+                return bridge::send(&e, body, timeout);
+            }
             Err(error) => return Err(error),
         };
         let current = page["revision"].as_u64().ok_or_else(|| anyhow!("Invalid inventory revision"))?;
@@ -2538,5 +2544,20 @@ mod inventory_page_tests {
             if page["done"] == true { break; }
         }
         assert_eq!(serde_json::from_str::<Value>(&rebuilt).unwrap(), action_inventory(&settings));
+    }
+}
+
+#[cfg(test)]
+mod startup_length_tests {
+    use super::*;
+    #[test]
+    fn run_key_boundary_counts_full_quoted_utf16_command() {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        let overhead = "\"\" --tray".encode_utf16().count();
+        let name = "a".repeat(260-overhead);
+        assert_eq!(startup_command(OsStr::new(&name)).unwrap().encode_wide().count(), 260);
+        assert!(startup_command(OsStr::new(&(name+"a"))).is_err());
+        assert!(startup_command(OsStr::new(&"🦀".repeat(130))).is_err());
     }
 }

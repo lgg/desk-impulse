@@ -403,10 +403,13 @@ fn smart_placement_verified(
         && same_display_topology(before, after)
 }
 fn launch(exe: &str, args: &[String], cwd: &str, elevated: bool) -> Result<Option<Launched>> {
+    win::validate_command_line(exe, args)?;
     if elevated {
         return Ok(win::shell(exe, args, cwd, true)?.map(Launched::Shell));
     }
     let executable = win::resolve_executable(exe)?;
+    let resolved = executable.to_str().ok_or_else(|| anyhow!("Executable path is not representable"))?;
+    win::validate_command_line(resolved, args)?;
     let mut cmd = Command::new(executable);
     cmd.args(args);
     if !cwd.is_empty() {

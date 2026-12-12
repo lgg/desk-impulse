@@ -437,3 +437,43 @@ test("lost connection after tracked layout never repeats mutation",async()=>{
   assert.equal(calls.length,1);
   assert.deepEqual((await execute({...req,op:"layout_snapshot",layout:{displays:[native]}})).bounds,cell);
 });
+
+test("tracked tab mutation reports rejection before issuance and uncertainty afterwards",async()=>{
+  const {calls}=setup();
+  chrome.windows.getAll=async()=>{throw Error("preflight failed");};
+  const request={op:"new_tab",url:"https://example.com/",tracked_mutation:true};
+  assert.deepEqual(await dispatch(request),{phase:"rejected"});
+  assert.equal(calls.length,0);
+  const x=setup();
+  chrome.tabs.get=async()=>{throw Error("post-create observation failed");};
+  assert.deepEqual(await dispatch(request),{phase:"unknown"});
+  assert.equal(x.calls.filter(c=>c[0]==="create").length,1);
+});
+test("request cancellation during async preflight prevents a subsequent mutation",async()=>{
+  const {calls}=setup();
+  let active=true;
+  const getAll=chrome.windows.getAll;
+  chrome.windows.getAll=async()=>{const result=await getAll();active=false;return result;};
+  const result=await productionDispatch({op:"new_tab",url:"https://example.com/",tracked_mutation:true,expires_at_ms:Date.now()+1000},()=>active);
+  assert.deepEqual(result,{phase:"rejected"});
+  assert.equal(calls.length,0);
+});
+test("paged browser inventory preserves large Unicode snapshots",async()=>{
+  setup();
+  const tabs=Array.from({length:400},(_,i)=>({id:i,windowId:3,url:"https://example.com/?q="+"🦀".repeat(1400)}));
+  chrome.tabs.query=async()=>tabs;
+  let snapshot=null, offset=0, rebuilt="", pages=0;
+  do {
+    const page=await execute({op:"list_page",snapshot,offset});
+    assert.equal(page.offset,offset);
+    assert.ok(Buffer.byteLength(JSON.stringify({request:"a".repeat(64),ok:true,result:page}))<1024*1024);
+    rebuilt+=page.chunk;
+    snapshot=page.snapshot;
+    offset=page.next;
+    pages++;
+    if(page.done)break;
+    chrome.tabs.query=async()=>{throw Error("snapshot must not be rescanned");};
+  } while(pages<100);
+  assert.ok(pages>1&&pages<100);
+  assert.deepEqual(JSON.parse(rebuilt),tabs.map(t=>({profile:null,session:null,window:t.windowId,tab:t.id,url:t.url})));
+});

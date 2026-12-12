@@ -466,14 +466,13 @@ fn action_from_endpoints(
                 json!({"op":"focus","tab":t.tab,"window":t.window,"url":t.url,"session":t.session}),
                 c,
             )?;
-            ensure!(
-                result.profile == t.profile
-                    && result.session == t.session
-                    && result.tab == t.tab
-                    && result.window == t.window
-                    && exact_url(&result.url, &t.url),
-                "Browser returned a different tab or did not focus it"
-            );
+            if !(result.profile == t.profile
+                && result.session == t.session
+                && result.tab == t.tab
+                && result.window == t.window
+                && exact_url(&result.url, &t.url)) {
+                return Err(BrowserMutationUnknown.into());
+            }
             return Ok((result, e.clone()));
         }
         ensure!(
@@ -512,14 +511,13 @@ fn action_from_endpoints(
         _ => bail!("Unsupported browser operation"),
     };
     let result = send_mutation(e, json!({"op":op,"url":url}), c)?;
-    ensure!(
-        result.profile == e.profile
-            && safe_id(&result.session)
-            && result.tab >= 0
-            && result.window >= 0
-            && exact_url(&result.url, url),
-        "Browser returned an invalid action result"
-    );
+    if !(result.profile == e.profile
+        && safe_id(&result.session)
+        && result.tab >= 0
+        && result.window >= 0
+        && exact_url(&result.url, url)) {
+        return Err(BrowserMutationUnknown.into());
+    }
     Ok((result, e.clone()))
 }
 #[derive(Serialize)]

@@ -200,5 +200,8 @@
   "Unsupported external trigger; not active": "Unsupported external trigger; not active",
   "Confirm import": "Confirm import",
   "Import replaces unsaved changes. Cancel to save them first.": "Import replaces unsaved changes. Cancel to save them first.",
-  "Discard draft and import": "Discard draft and import"
+  "Discard draft and import": "Discard draft and import",
+  "Oversized argument retained; remove or replace it before running": "Oversized argument retained; remove or replace it before running",
+  "Layout does not fit the requested count or preview work area": "Layout does not fit the requested count or preview work area",
+  "Clear": "Clear"
 }

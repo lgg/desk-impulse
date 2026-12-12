@@ -880,6 +880,7 @@ fn complete_windows(completed: bool, windows: Vec<Window>) -> Result<Vec<Window>
     Ok(windows)
 }
 fn scan_windows(pid: Option<u32>) -> Result<Vec<Window>> {
+    ensure!(!IDENTITY_LOST.load(Ordering::Acquire), "Window identity observer stopped; restart DeskImpulse");
     struct Scan {
         pid: Option<u32>,
         windows: Vec<Window>,
@@ -906,6 +907,7 @@ fn scan_windows(pid: Option<u32>) -> Result<Vec<Window>> {
     };
     // SAFETY: scan outlives the synchronous enumeration; the callback does not retain its pointer.
     let completed = unsafe { EnumWindows(cb, (&mut scan as *mut Scan) as isize) };
+    ensure!(!IDENTITY_LOST.load(Ordering::Acquire), "Window identity observer stopped during enumeration");
     complete_windows(completed != 0, scan.windows)
 }
 pub fn windows() -> Result<Vec<Window>> {
@@ -1462,7 +1464,21 @@ pub fn quote_arg(s: &str) -> String {
     out.push('"');
     out
 }
+pub fn validate_command_line(file: &str, args: &[String]) -> Result<()> {
+    const MAX: usize = 32767;
+    ensure!(file.encode_utf16().count() < MAX, "Executable path exceeds command-line limit");
+    let mut length = quote_arg(file).encode_utf16().count() + 1;
+    for arg in args {
+        ensure!(arg.encode_utf16().count() < MAX, "Argument exceeds command-line limit");
+        length = length.saturating_add(1 + quote_arg(arg).encode_utf16().count());
+        ensure!(length <= MAX, "Windows command-line length exceeded");
+    }
+    ensure!(length <= MAX, "Windows command-line length exceeded");
+    Ok(())
+}
+
 pub fn shell(file: &str, args: &[String], cwd: &str, elevated: bool) -> Result<Option<Owned>> {
+    validate_command_line(file, args)?;
     let (f, p, d, v) = (
         wide(file),
         wide(
@@ -2868,5 +2884,32 @@ mod icon_alpha_tests {
         let black = [0,0,0,0, 0,0,0,0, 0,0,128,0];
         let white = [0,0,0,0, 255,255,255,255, 127,127,255,255];
         assert_eq!(rgba_from_icon_backgrounds(&black, &white), vec![0,0,0,255, 0,0,0,0, 255,0,0,128]);
+    }
+}
+
+#[cfg(test)]
+mod command_and_file_identity_tests {
+    use super::*;
+    #[test]
+    fn command_limit_counts_utf16_quoting_and_empty_arguments() {
+        assert!(validate_command_line("x.exe", &[String::new()]).is_ok());
+        assert!(validate_command_line("x.exe", &["🦀".repeat(16384)]).is_err());
+        assert!(validate_command_line("x.exe", &vec![String::new(); 12000]).is_err());
+        assert!(validate_command_line("x.exe", &["a".repeat(32760)]).is_ok());
+        assert!(validate_command_line("x.exe", &["a".repeat(32761)]).is_err());
+    }
+    #[test]
+    fn file_alias_is_proven_by_file_identity_not_case_folding() {
+        let root = std::env::temp_dir().join(format!("deskimpulse-file-id-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let original = root.join("original.exe");
+        let alias = root.join("alias.exe");
+        let unrelated = root.join("unrelated.exe");
+        std::fs::write(&original, b"one").unwrap();
+        std::fs::write(&unrelated, b"one").unwrap();
+        std::fs::hard_link(&original, &alias).unwrap();
+        assert!(same_file_path(&original, &alias));
+        assert!(!same_file_path(&original, &unrelated));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

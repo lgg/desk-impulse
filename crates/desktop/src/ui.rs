@@ -506,10 +506,17 @@ fn args_editor(ui: &mut Ui, args: &mut Vec<String>) {
     for i in range {
         let arg = &mut args[i];
         ui.push_id(i, |ui| { ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(arg)
-                    .desired_width((ui.available_width() - 42.0).max(80.0)),
-            );
+            if arg.len() > 4 * 32767 || arg.encode_utf16().count() >= 32767 {
+                ui.label(t("Oversized argument retained; remove or replace it before running"));
+                if ui.small_button(t("Clear")).clicked() {
+                    arg.clear();
+                }
+            } else {
+                ui.add(
+                    egui::TextEdit::singleline(arg)
+                        .desired_width((ui.available_width() - 42.0).max(80.0)),
+                );
+            }
             if ui.small_button("−").clicked() {
                 remove = Some(i);
             }
@@ -552,6 +559,8 @@ fn preview(ui: &mut Ui, layout: &Layout, count: usize, gap: i32, padding: i32) {
                 ui.visuals().text_color(),
             );
         }
+    } else {
+        ui.label(t("Layout does not fit the requested count or preview work area"));
     }
 }
 struct EditorInventory<'a> {
@@ -767,10 +776,12 @@ fn edit_action(
                 for i in range {
                     let id = &mut selection.outputs[i];
                     ui.push_id(i, |ui| {
-                        action_picker(ui, "layout_output", id, s);
-                        if ui.small_button(t("Remove")).clicked() {
-                            remove = Some(i);
-                        }
+                        ui.horizontal(|ui| {
+                            action_picker(ui, "layout_output", id, s);
+                            if ui.small_button(t("Remove")).clicked() {
+                                remove = Some(i);
+                            }
+                        });
                     });
                 }
                 });
