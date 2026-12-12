@@ -1573,8 +1573,9 @@ pub fn system_dark() -> bool {
     };
     rc == 0 && value == 0
 }
-pub fn identify_displays() -> Result<()> {
-    let displays = displays()?;
+pub fn identify_displays(expected: &[Display]) -> Result<()> {
+    ensure!(crate::backend::same_display_topology(expected, &displays()?), "Display topology changed before identification");
+    let displays = expected;
     let mut overlays = Vec::new();
     let font = unsafe {
         CreateFontW(
@@ -1623,7 +1624,12 @@ pub fn identify_displays() -> Result<()> {
         }
     }
     let end = std::time::Instant::now() + Duration::from_secs(2);
+    let mut topology_valid = true;
     while std::time::Instant::now() < end {
+        if !self::displays().is_ok_and(|current| crate::backend::same_display_topology(displays, &current)) {
+            topology_valid = false;
+            break;
+        }
         let mut msg = Msg::default();
         unsafe {
             while PeekMessageW(&mut msg, 0, 0, 0, 1) != 0 {
@@ -1644,6 +1650,8 @@ pub fn identify_displays() -> Result<()> {
             DeleteObject(font);
         }
     }
+    ensure!(topology_valid && crate::backend::same_display_topology(displays, &self::displays()?),
+        "Display topology changed during identification");
     ensure!(count == displays.len(), "Some display overlays failed");
     Ok(())
 }
@@ -1846,6 +1854,30 @@ pub fn resolve_executable(exe: &str) -> Result<std::path::PathBuf> {
         }
     }
     Ok(path)
+}
+#[link(name = "kernel32")]
+extern "system" {
+    fn SearchPathW(path: *const u16, file: *const u16, extension: *const u16,
+        capacity: u32, buffer: *mut u16, file_part: *mut *mut u16) -> u32;
+}
+pub fn resolve_application_image(exe: &str) -> Result<Option<std::path::PathBuf>> {
+    let path = resolve_executable(exe)?;
+    if path.is_absolute() || path.components().count() > 1 {
+        let path = std::path::absolute(path)?;
+        return Ok(path.is_file().then_some(path));
+    }
+    let file = wide(path.as_os_str());
+    let extension = wide(".exe");
+    let mut buffer = vec![0u16; 32768];
+    let len = unsafe {
+        SearchPathW(std::ptr::null(), file.as_ptr(), extension.as_ptr(),
+            buffer.len() as u32, buffer.as_mut_ptr(), std::ptr::null_mut())
+    } as usize;
+    if len == 0 || len >= buffer.len() {
+        return Ok(None);
+    }
+    let resolved = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len]));
+    Ok((resolved.is_absolute() && resolved.is_file()).then_some(resolved))
 }
 pub fn snapshot_external(source: &str) -> InvocationContext {
     let mut ctx = snapshot(source);

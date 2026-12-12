@@ -240,6 +240,21 @@ fn matches(w: &Window, exe: &str, elevated: bool) -> bool {
             || (!wanted.contains('.') && candidate == format!("{wanted}.exe"))
             || (matches!(wanted.as_str(), "wt" | "wt.exe") && candidate == "windowsterminal.exe"))
 }
+fn exact_image_path(a: &Path, b: &Path) -> bool {
+    if !a.is_absolute() || !b.is_absolute() {
+        return false;
+    }
+    if a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()) {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
+        _ => false,
+    }
+}
+fn matches_resolved(w: &Window, path: &Path, elevated: bool) -> bool {
+    w.elevated == Some(elevated) && exact_image_path(Path::new(&w.executable), path)
+}
 fn layout_status(confirmed: usize, failures: usize) -> Status {
     if failures == 0 {
         Status::Success
@@ -770,9 +785,8 @@ impl Windows {
                 // Unpackaged Terminal is a direct launch, not a cooperative
                 // registered recipe. Never guess a host from a bare basename.
                 let direct_terminal = recipe.is_none() && basename(executable) == "windowsterminal.exe";
-                let direct_path = if direct_terminal {
-                    let resolved = win::resolve_executable(executable)?;
-                    resolved.is_absolute().then(|| resolved.to_string_lossy().into_owned())
+                let direct_path = if recipe.is_none() {
+                    win::resolve_application_image(executable)?
                 } else { None };
                 ensure!(
                     recipe
@@ -787,8 +801,7 @@ impl Windows {
                         Some(recipe) => {
                             w.elevated == Some(*elevated) && recipe.matches_host(&w.executable)
                         }
-                        None if direct_terminal => direct_path.as_ref().is_some_and(|path| matches(w, path, *elevated)),
-                        None => matches(w, executable, *elevated),
+                        None => direct_path.as_ref().is_some_and(|path| matches_resolved(w, path, *elevated)),
                     });
                     if let Some(w) = found {
                         ensure!(
@@ -830,9 +843,10 @@ impl Windows {
                 let launch_args = probe
                     .as_ref()
                     .map_or(args.as_slice(), |probe| probe.args.as_slice());
+                let resolved_launch = direct_path.as_ref().map(|path| path.to_string_lossy());
                 let launch_executable = recipe
                     .as_ref()
-                    .map_or(executable.as_str(), |recipe| recipe.executable.as_str());
+                    .map_or_else(|| resolved_launch.as_deref().unwrap_or(executable.as_str()), |recipe| recipe.executable.as_str());
                 ensure!(
                     recipe
                         .as_ref()
@@ -851,18 +865,24 @@ impl Windows {
                         Ok(window)
                     }),
                     (None, Some(process)) => {
-                        let actual_image = if direct_terminal {
-                            win::process_image(process.handle())
-                                .map(|path| path.to_string_lossy().into_owned())
-                        } else { None };
-                        let expected = recipe.as_ref().map_or_else(
-                            || actual_image.as_deref().or(direct_path.as_deref()).unwrap_or(executable),
-                            |recipe| recipe.host_image());
-                        if direct_terminal {
-                            ensure!(actual_image.as_ref().is_some_and(|image| basename(image) == "windowsterminal.exe"),
-                                "Direct Terminal process image could not be verified");
-                        }
-                        correlate(&before, &process, expected, *elevated, c).and_then(|window| {
+                        (|| -> Result<Window> {
+                            let actual_image = win::process_image(process.handle());
+                            let expected = match recipe.as_ref() {
+                                Some(recipe) => recipe.host_image().to_owned(),
+                                None => {
+                                    let actual = actual_image.as_ref().ok_or_else(|| anyhow!("Direct process image could not be verified"))?;
+                                    ensure!(actual.is_absolute(), "Direct process image is not absolute");
+                                    if let Some(resolved) = &direct_path {
+                                        ensure!(exact_image_path(actual, resolved), "Launched image differs from selected executable");
+                                    }
+                                    if direct_terminal {
+                                        ensure!(basename(&actual.to_string_lossy()) == "windowsterminal.exe",
+                                            "Direct Terminal process image could not be verified");
+                                    }
+                                    actual.to_string_lossy().into_owned()
+                                }
+                            };
+                        correlate(&before, &process, &expected, *elevated, c).and_then(|window| {
                             ensure!(
                                 recipe
                                     .as_ref()
@@ -871,6 +891,7 @@ impl Windows {
                             );
                             Ok(window)
                         })
+                        })()
                     }
                     (None, None) => Err(anyhow!("Application launched without observable process")),
                 };
@@ -1962,5 +1983,22 @@ mod post_mutation_topology_regressions {
         let before = Display { id: "display-a".into(), ..Default::default() };
         let after = Display { id: "display-b".into(), ..before.clone() };
         assert!(!same_display_topology(&[before], &[after]));
+    }
+}
+
+#[cfg(test)]
+mod executable_identity_regressions {
+    use super::*;
+    #[test]
+    fn reuse_requires_exact_absolute_image_and_elevation() {
+        let w = Window {
+            executable: r"C:\install-a\example.exe".into(),
+            elevated: Some(false),
+            ..Default::default()
+        };
+        assert!(matches_resolved(&w, Path::new(r"c:\install-a\EXAMPLE.exe"), false));
+        assert!(!matches_resolved(&w, Path::new(r"C:\install-b\example.exe"), false));
+        assert!(!matches_resolved(&w, Path::new("example.exe"), false));
+        assert!(!matches_resolved(&w, Path::new(r"C:\install-a\example.exe"), true));
     }
 }

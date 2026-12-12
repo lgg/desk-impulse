@@ -24,7 +24,7 @@ pub enum Job {
     RunUi(String, win::UiInvocation),
     Scan(u64),
     ScanRebind(u64),
-    Identify,
+    Identify(Vec<Display>),
     Tabs(u64),
     Pause(bool),
     Import(PathBuf),
@@ -51,6 +51,7 @@ pub enum Event {
     TabsFailed(u64, String),
     Paused(bool),
     StartupVerified(bool),
+    IdentifyFailed,
 }
 struct QueuedAction {
     job: Job,
@@ -181,8 +182,7 @@ impl Client {
         if bit != 0 {
             if self.inventory_pending.fetch_or(bit, Ordering::AcqRel) & bit != 0 {
                 // The caller must not interpret an older request as accepted.
-                // Identify has no result inventory and may coalesce.
-                return matches!(job, Job::Identify);
+                return false;
             }
             if self.inventory.try_send(job).is_ok() {
                 return true;
@@ -933,7 +933,7 @@ fn worker(
                     hot.set(triggers)?;
                     paused_state.store(v, Ordering::Release);
                 }
-                Job::Scan(_) | Job::ScanRebind(_) | Job::Identify | Job::Tabs(_) => {
+                Job::Scan(_) | Job::ScanRebind(_) | Job::Identify(_) | Job::Tabs(_) => {
                     bail!("Inventory request routed to settings queue")
                 }
                 Job::Register(id) => {
@@ -972,7 +972,7 @@ fn worker(
 fn inventory_bit(job: &Job) -> u8 {
     match job {
         Job::Scan(_) => 1,
-        Job::Identify => 2,
+        Job::Identify(_) => 2,
         Job::Tabs(_) => 4,
         Job::ScanRebind(_) => 8,
         _ => 0,
@@ -982,6 +982,7 @@ fn inventory_failure(bit: u8, request: Option<u64>, message: &str) -> Event {
     match bit {
         1 | 8 => Event::InventoryFailed(request, message.into()),
         4 => Event::TabsFailed(request.unwrap_or_default(), message.into()),
+        2 => Event::IdentifyFailed,
         _ => Event::Status(message.into()),
     }
 }
@@ -1004,7 +1005,7 @@ fn inventory_worker(
         };
         let failure = match &job {
             Job::Scan(_) | Job::ScanRebind(_) => "Window inventory failed",
-            Job::Identify => "Display identification failed",
+            Job::Identify(_) => "Display identification failed",
             Job::Tabs(_) => {
                 "Browser inventory unavailable or incomplete; check the extension and profiles"
             }
@@ -1044,8 +1045,8 @@ fn inventory_worker(
                 );
                 Ok(Event::Inventory(request, windows, displays, icons))
             }
-            Job::Identify => {
-                win::identify_displays()?;
+            Job::Identify(displays) => {
+                win::identify_displays(&displays)?;
                 Ok(Event::Status("Displays identified".into()))
             }
             Job::Tabs(_) => {
@@ -2357,7 +2358,7 @@ mod inventory_failure_tests {
         ));
         assert!(matches!(
             inventory_failure(2, None, "failed"),
-            Event::Status(_)
+            Event::IdentifyFailed
         ));
     }
 }

@@ -1317,6 +1317,10 @@ impl Desktop {
                     self.status = t("Browser tabs refreshed");
                 }
                 Event::StartupVerified(verified) => self.startup_verified = Some(verified),
+                Event::IdentifyFailed => {
+                    self.refresh_windows();
+                    self.status = t("Display identification failed; refresh required");
+                }
                 Event::Paused(v) => {
                     self.paused = v;
                     self.status = t(if v {
@@ -1618,8 +1622,9 @@ impl Desktop {
             if ui.button(t("Refresh displays")).clicked() {
                 self.refresh_windows();
             }
-            if ui.button(t("Identify displays")).clicked() {
-                self.submit(Job::Identify);
+            if ui.add_enabled(self.inventory_state == InventoryState::Ready && !self.displays.is_empty(),
+                egui::Button::new(t("Identify displays"))).clicked() {
+                self.submit(Job::Identify(self.displays.clone()));
             }
         });
         if let Some(message) = self.inventory_state.hint() {
