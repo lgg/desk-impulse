@@ -6,8 +6,8 @@ const { reconcile } = require("./release-reconcile.cjs");
 const target = "a".repeat(40);
 const version = "v0.1.14";
 const expected = new Map([
-  ["a.zip", {path:"a.zip",digest:"sha256:"+"b".repeat(64)}],
-  ["a.zip.sha256", {path:"a.zip.sha256",digest:"sha256:"+"c".repeat(64)}]
+  ["DeskImpulse-windows-x64-portable.zip", {path:"DeskImpulse-windows-x64-portable.zip",digest:"sha256:"+"b".repeat(64)}],
+  ["DeskImpulse-windows-x64-portable.zip.sha256", {path:"DeskImpulse-windows-x64-portable.zip.sha256",digest:"sha256:"+"c".repeat(64)}]
 ]);
 
 function fixture() {
@@ -16,6 +16,7 @@ function fixture() {
   const api = {
     tag: () => tag,
     find: () => record ? JSON.parse(JSON.stringify(record)) : null,
+    latest: () => record && !record.draft ? JSON.parse(JSON.stringify(record)) : null,
     createDraft(v,t) {
       calls.push("create");
       record = {id:1,tag_name:v,target_commitish:t,draft:true,prerelease:false,assets:[]};
@@ -44,7 +45,7 @@ test("resume incomplete draft without repeating verified upload", () => {
   f.failUpload(false);
   assert.equal(reconcile(f.api,target,version,expected),1);
   assert.equal(f.calls.filter(c=>c==="create").length,1);
-  assert.equal(f.calls.filter(c=>c==="upload:a.zip").length,1);
+  assert.equal(f.calls.filter(c=>c==="upload:DeskImpulse-windows-x64-portable.zip").length,1);
   assert.equal(f.calls.filter(c=>c==="publish").length,1);
 });
 
@@ -66,7 +67,7 @@ test("conflicting tag, target or digest cannot publish or overwrite", () => {
   f.api.createDraft(version,"d".repeat(40));
   assert.throws(()=>reconcile(f.api,target,version,expected),/target mismatch/);
   f.record().target_commitish=target;
-  f.record().assets.push({name:"a.zip",state:"uploaded",digest:"sha256:wrong"});
+  f.record().assets.push({name:"DeskImpulse-windows-x64-portable.zip",state:"uploaded",digest:"sha256:wrong"});
   assert.throws(()=>reconcile(f.api,target,version,expected),/digest mismatch/);
   assert.deepEqual(f.calls,["create"]);
 });
@@ -85,4 +86,21 @@ test("lookup failure does not turn into release creation", () => {
   f.api.find=()=>{throw Error("network error");};
   assert.throws(()=>reconcile(f.api,target,version,expected),/network error/);
   assert.deepEqual(f.calls,[]);
+});
+
+test("versioned asset names are rejected before creating a release", () => {
+  const f = fixture();
+  const versioned = new Map([
+    ["DeskImpulse-v0.1.14-windows-x64-portable.zip", {path:"old.zip",digest:"sha256:"+"b".repeat(64)}],
+    ["DeskImpulse-v0.1.14-windows-x64-portable.zip.sha256", {path:"old.zip.sha256",digest:"sha256:"+"c".repeat(64)}]
+  ]);
+  assert.throws(()=>reconcile(f.api,target,version,versioned),/Stable ZIP/);
+  assert.deepEqual(f.calls,[]);
+});
+
+test("successful publication requires the latest endpoint to identify the exact stable release", () => {
+  const f = fixture();
+  f.api.latest=()=>({id:99,tag_name:"v0.1.10",draft:false,prerelease:false});
+  assert.throws(()=>reconcile(f.api,target,version,expected),/Latest stable release/);
+  assert.equal(f.calls.filter(c=>c==="publish").length,1);
 });

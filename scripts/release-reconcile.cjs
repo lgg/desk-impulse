@@ -1,5 +1,8 @@
 "use strict";
 
+const ARCHIVE_NAME = "DeskImpulse-windows-x64-portable.zip";
+const CHECKSUM_NAME = ARCHIVE_NAME + ".sha256";
+
 function requireState(condition, message) {
   if (!condition) throw new Error(message);
 }
@@ -23,7 +26,7 @@ function verifyRecord(record, target, version, expected, tagCommit, complete) {
 function reconcile(api, target, version, expected) {
   requireState(/^[a-f0-9]{40}$/.test(target), "Invalid release commit");
   requireState(/^v\d+\.\d+\.\d+$/.test(version), "Invalid stable version");
-  requireState(expected.size === 2, "Exactly two expected assets required");
+  requireState(expected.size === 2 && expected.has(ARCHIVE_NAME) && expected.has(CHECKSUM_NAME), "Stable ZIP and SHA256 asset names required");
   function checkTag() {
     const tag = api.tag(version);
     requireState(tag === null || tag === target, "Conflicting existing tag");
@@ -56,6 +59,9 @@ function reconcile(api, target, version, expected) {
   }
   refresh(true);
   requireState(record.draft === false && tag === target, "Stable release or tag not verified");
+  const latest = api.latest();
+  requireState(latest?.id === record.id && latest.tag_name === version && latest.draft === false && latest.prerelease === false, "Latest stable release does not match the verified release");
+  verifyRecord(latest, target, version, expected, tag, true);
   return record.id;
 }
 
@@ -94,6 +100,9 @@ if (require.main === module) {
       requireState(matches.length <= 1, "Multiple releases for tag");
       if (!matches.length) return null;
       return JSON.parse(run("gh", ["api", "repos/" + repo + "/releases/" + matches[0].id]));
+    },
+    latest() {
+      return JSON.parse(run("gh", ["api", "repos/" + repo + "/releases/latest"]));
     },
     createDraft(tag, commit) {
       run("gh", ["release", "create", tag, "--repo", repo, "--draft", "--target", commit, "--title", "DeskImpulse " + tag, "--notes-file", "CHANGELOG.md"]);

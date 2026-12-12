@@ -1,5 +1,7 @@
 # v0.1.14 — candidate (unpublished)
 
+- Use version-independent portable ZIP and SHA256 filenames for permanent GitHub latest-download links; verify the latest release identity after publication.
+
 - Harden settings parsing, revision checks and import confirmations; preserve incompatible settings rather than silently rewriting them.
 - Improve native identity, display checks, uncertain Undo outcomes and browser cancellation/diagnostics.
 - Add bounded inventory paging, editor search caching and explicit preset/pinned-tab behavior.

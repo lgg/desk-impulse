@@ -57,7 +57,7 @@ jobs:
             if ($testedCommit -notmatch '^[0-9a-f]{40}$') { throw 'Invalid tested commit identity' }
             $testedTree = gh api "repos/$env:GITHUB_REPOSITORY/git/commits/$testedCommit" --jq '.tree.sha'
             if ($LASTEXITCODE -ne 0 -or "$testedTree".Trim() -ne $tree) { throw 'Tested commit tree mismatch' }
-            $archive = 'dist/DeskImpulse-v0.1.14-windows-x64-portable.zip'
+            $archive = 'dist/DeskImpulse-windows-x64-portable.zip'
             if (!(Test-Path $archive) -or !(Test-Path "$archive.sha256")) { continue }
             $expected = ((Get-Content "$archive.sha256" -Raw).Trim() -split '\s+')[0]
             if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Matching artifact checksum mismatch' }
@@ -173,7 +173,7 @@ jobs:
             }
           }
           $notice | Set-Content "$package/THIRD_PARTY_NOTICES.txt" -Encoding utf8
-          $archive = 'dist/DeskImpulse-v0.1.14-windows-x64-portable.zip'
+          $archive = 'dist/DeskImpulse-windows-x64-portable.zip'
           Compress-Archive -Path "$package/*" -DestinationPath $archive -CompressionLevel Optimal
           $digest = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           "$digest  $(Split-Path $archive -Leaf)" | Set-Content "$archive.sha256" -Encoding ascii
@@ -247,7 +247,7 @@ jobs:
             break
           }
           if (!$matched) { throw 'No passing artifact matches the merged source tree; no release was published' }
-          $archive = Get-Item dist/DeskImpulse-v0.1.14-windows-x64-portable.zip
+          $archive = Get-Item dist/DeskImpulse-windows-x64-portable.zip
           $checksum = Get-Item "$($archive.FullName).sha256"
           $expected = ((Get-Content $checksum -Raw).Trim() -split '\s+')[0]
           if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Artifact checksum mismatch' }
