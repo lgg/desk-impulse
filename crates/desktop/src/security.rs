@@ -275,8 +275,8 @@ pub fn user_sid_string() -> Result<String> {
         .iter()
         .fold(0u64, |acc, &b| (acc << 8) | u64::from(b));
     let mut text = format!("S-1-{authority}");
-    for part in sid[8..].chunks_exact(4) {
-        text.push_str(&format!("-{}", u32::from_le_bytes(part.try_into()?)));
+    for &part in sid[8..].as_chunks::<4>().0 {
+        text.push_str(&format!("-{}", u32::from_le_bytes(part)));
     }
     Ok(text)
 }

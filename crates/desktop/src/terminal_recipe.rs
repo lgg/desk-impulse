@@ -51,13 +51,16 @@ fn alias_identity(bytes: &[u8]) -> Option<(String, PathBuf)> {
     let payload = bytes.get(8..8 + size)?;
     if payload.len() < 4
         || u32::from_le_bytes(payload[..4].try_into().ok()?) != 3
-        || (payload.len() - 4) % 2 != 0
+        || !(payload.len() - 4).is_multiple_of(2)
     {
         return None;
     }
     let utf: Vec<u16> = payload[4..]
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
         .collect();
     if utf.last() != Some(&0) {
         return None;

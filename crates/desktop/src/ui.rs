@@ -2550,7 +2550,7 @@ mod search_cache_tests {
             &[2]
         );
         cache.invalidate();
-        assert_eq!(cache.matching("ДЕЙ", ["new"].into_iter()), &[]);
+        assert!(cache.matching("ДЕЙ", ["new"].into_iter()).is_empty());
         assert_eq!(preview_name(&"🦀".repeat(1000)).chars().count(), 101);
     }
 }

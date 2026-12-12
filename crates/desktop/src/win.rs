@@ -1860,7 +1860,7 @@ extern "system" {
 }
 fn rgba_from_icon_backgrounds(black: &[u8], white: &[u8]) -> Vec<u8> {
     let mut rgba = Vec::with_capacity(black.len());
-    for (b, w) in black.chunks_exact(4).zip(white.chunks_exact(4)) {
+    for (b, w) in black.as_chunks::<4>().0.iter().zip(white.as_chunks::<4>().0) {
         // For ordinary alpha and AND masks, white-minus-black is the
         // transmitted background intensity. Inverting XOR icons are not
         // representable as static alpha; retain their black-background color.
@@ -1870,11 +1870,9 @@ fn rgba_from_icon_backgrounds(black: &[u8], white: &[u8]) -> Vec<u8> {
             255 - (0..3).map(|i| u32::from(w[i] - b[i])).sum::<u32>() / 3
         };
         for channel in [2, 1, 0] {
-            let value = if alpha == 0 {
-                0
-            } else {
-                (u32::from(b[channel]) * 255 + alpha / 2) / alpha
-            };
+            let value = (u32::from(b[channel]) * 255 + alpha / 2)
+                .checked_div(alpha)
+                .unwrap_or(0);
             rgba.push(value.min(255) as u8);
         }
         rgba.push(alpha as u8);
@@ -2465,7 +2463,7 @@ pub fn registry_read_string(sub: &str, name: &str) -> Result<Option<std::ffi::Os
         return Ok(None);
     }
     ensure!(
-        status == 0 && (2..=65536).contains(&size) && size % 2 == 0,
+        status == 0 && (2..=65536).contains(&size) && size.is_multiple_of(2),
         "Registry string unavailable: {status}"
     );
     let mut data = vec![0u16; size as usize / 2];
@@ -2483,7 +2481,7 @@ pub fn registry_read_string(sub: &str, name: &str) -> Result<Option<std::ffi::Os
         )
     };
     ensure!(
-        status == 0 && size >= 2 && size <= capacity && size % 2 == 0,
+        status == 0 && size >= 2 && size <= capacity && size.is_multiple_of(2),
         "Registry string changed or unavailable: {status}"
     );
     data.truncate(size as usize / 2);
