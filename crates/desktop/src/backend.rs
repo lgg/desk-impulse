@@ -994,7 +994,7 @@ impl Windows {
                                     .clone(),
                             ),
                         };
-                        bridge::place(
+                        let placed = bridge::place(
                             &endpoint,
                             &tab,
                             bridge::BrowserPlacement {
@@ -1005,7 +1005,9 @@ impl Windows {
                                 center: p.center,
                             },
                             c,
-                        )
+                        )?;
+                        ensure!(same_display_topology(&ds, &win::displays()?), "Native display topology changed during Chrome placement");
+                        Ok(placed)
                     })();
                     match result {
                         Ok(mut placed) => {

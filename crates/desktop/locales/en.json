@@ -188,5 +188,10 @@
   "Save and quit": "Save and quit",
   "Discard and quit": "Discard and quit",
   "Saved autostart and the Windows Run entry do not match or could not be verified.": "Saved autostart and the Windows Run entry do not match or could not be verified.",
-  "Repair saved autostart": "Repair saved autostart"
+  "Repair saved autostart": "Repair saved autostart",
+  "Verifying current display topology": "Verifying current display topology",
+  "Refresh inventory to select current items": "Refresh inventory to select current items",
+  "Refreshing inventory…": "Refreshing inventory…",
+  "Inventory unavailable; refresh before selecting items": "Inventory unavailable; refresh before selecting items",
+  "Browser tabs": "Browser tabs"
 }

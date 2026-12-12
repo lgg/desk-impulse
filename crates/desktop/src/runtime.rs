@@ -23,6 +23,7 @@ pub enum Job {
     Run(String, InvocationContext, Option<Sender<Outcome>>),
     RunUi(String, win::UiInvocation),
     Scan,
+    ScanRebind(u64),
     Identify,
     Tabs,
     Pause(bool),
@@ -40,12 +41,13 @@ pub enum Event {
     Status(String),
     Outcome(String, Outcome),
     Inventory(
+        Option<u64>,
         Vec<Window>,
         Vec<Display>,
         std::collections::BTreeMap<String, Vec<u8>>,
     ),
     Tabs(Vec<TabId>),
-    InventoryFailed(String),
+    InventoryFailed(Option<u64>, String),
     TabsFailed(String),
     Paused(bool),
     StartupVerified(bool),
@@ -177,7 +179,8 @@ impl Client {
         let bit = inventory_bit(&job);
         if bit != 0 {
             if self.inventory_pending.fetch_or(bit, Ordering::AcqRel) & bit != 0 {
-                return true;
+                // A rebind needs its own fresh result, not a coalesced older scan.
+                return !matches!(job, Job::ScanRebind(_));
             }
             if self.inventory.try_send(job).is_ok() {
                 return true;
@@ -900,7 +903,7 @@ fn worker(
                     hot.set(triggers)?;
                     paused_state.store(v, Ordering::Release);
                 }
-                Job::Scan | Job::Identify | Job::Tabs => {
+                Job::Scan | Job::ScanRebind(_) | Job::Identify | Job::Tabs => {
                     bail!("Inventory request routed to settings queue")
                 }
                 Job::Register(id) => {
@@ -941,12 +944,13 @@ fn inventory_bit(job: &Job) -> u8 {
         Job::Scan => 1,
         Job::Identify => 2,
         Job::Tabs => 4,
+        Job::ScanRebind(_) => 8,
         _ => 0,
     }
 }
-fn inventory_failure(bit: u8, message: &str) -> Event {
+fn inventory_failure(bit: u8, request: Option<u64>, message: &str) -> Event {
     match bit {
-        1 => Event::InventoryFailed(message.into()),
+        1 | 8 => Event::InventoryFailed(request, message.into()),
         4 => Event::TabsFailed(message.into()),
         _ => Event::Status(message.into()),
     }
@@ -964,8 +968,9 @@ fn inventory_worker(
             break;
         }
         let bit = inventory_bit(&job);
+        let request = match &job { Job::ScanRebind(id) => Some(*id), _ => None };
         let failure = match &job {
-            Job::Scan => "Window inventory failed",
+            Job::Scan | Job::ScanRebind(_) => "Window inventory failed",
             Job::Identify => "Display identification failed",
             Job::Tabs => {
                 "Browser inventory unavailable or incomplete; check the extension and profiles"
@@ -973,7 +978,7 @@ fn inventory_worker(
             _ => "Inventory request failed",
         };
         let result: Result<Event> = (|| match job {
-            Job::Scan => {
+            Job::Scan | Job::ScanRebind(_) => {
                 let displays = win::displays()?;
                 let windows = win::windows()?;
                 anyhow::ensure!(
@@ -1004,7 +1009,7 @@ fn inventory_worker(
                     crate::backend::same_display_topology(&displays, &win::displays()?),
                     "Display topology changed before inventory publication"
                 );
-                Ok(Event::Inventory(windows, displays, icons))
+                Ok(Event::Inventory(request, windows, displays, icons))
             }
             Job::Identify => {
                 win::identify_displays()?;
@@ -1022,7 +1027,7 @@ fn inventory_worker(
             _ => bail!("Unexpected inventory request"),
         })();
         pending.fetch_and(!bit, Ordering::AcqRel);
-        let event = result.unwrap_or_else(|_| inventory_failure(bit, failure));
+        let event = result.unwrap_or_else(|_| inventory_failure(bit, request, failure));
         let _ = events.send(event);
     }
 }
@@ -1505,7 +1510,7 @@ pub fn main() -> Result<()> {
     );
     let (job_tx, job_rx) = mpsc::sync_channel(8);
     let (action_tx, action_rx) = mpsc::sync_channel(16);
-    let (inventory_tx, inventory_rx) = mpsc::sync_channel(3);
+    let (inventory_tx, inventory_rx) = mpsc::sync_channel(4);
     let inventory_pending = Arc::new(std::sync::atomic::AtomicU8::new(0));
     let revision = Arc::new(AtomicU64::new(0));
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -2304,13 +2309,13 @@ mod inventory_failure_tests {
     #[test]
     fn failed_refresh_is_a_typed_invalidation_not_generic_status() {
         assert!(matches!(
-            inventory_failure(1, "failed"),
-            Event::InventoryFailed(_)
+            inventory_failure(1, None, "failed"),
+            Event::InventoryFailed(None, _)
         ));
         assert!(matches!(
-            inventory_failure(4, "failed"),
+            inventory_failure(4, None, "failed"),
             Event::TabsFailed(_)
         ));
-        assert!(matches!(inventory_failure(2, "failed"), Event::Status(_)));
+        assert!(matches!(inventory_failure(2, None, "failed"), Event::Status(_)));
     }
 }
