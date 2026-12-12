@@ -4,7 +4,9 @@ mod terminal_protocol;
 
 #[cfg(windows)]
 mod native {
-    use super::terminal_protocol::{selected_user_tab, Receipt, TabObservation, HOST_CLASS, MAX_RECEIPT, PROBE_NAME};
+    use super::terminal_protocol::{
+        selected_user_tab, Receipt, TabObservation, HOST_CLASS, MAX_RECEIPT, PROBE_NAME,
+    };
     use anyhow::{ensure, Result};
     use std::{
         io::{Read, Write},
@@ -15,11 +17,14 @@ mod native {
         core::VARIANT,
         Win32::{
             Foundation::HWND,
-            System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED},
+            System::Com::{
+                CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+                COINIT_MULTITHREADED,
+            },
             UI::Accessibility::{
-                CUIAutomation8, IUIAutomation2, IUIAutomationElement, IUIAutomationSelectionItemPattern,
-                TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_SelectionItemPatternId,
-                UIA_TabItemControlTypeId,
+                CUIAutomation8, IUIAutomation2, IUIAutomationElement,
+                IUIAutomationSelectionItemPattern, TreeScope_Descendants,
+                UIA_ControlTypePropertyId, UIA_SelectionItemPatternId, UIA_TabItemControlTypeId,
             },
         },
     };
@@ -125,18 +130,27 @@ mod native {
         // calls are made against the independently observed Terminal owner.
         unsafe {
             let root = automation.ElementFromHandle(HWND(hwnd as usize as *mut _))?;
-            ensure!(root.CurrentProcessId()? == pid as i32, "Terminal UIA owner changed");
+            ensure!(
+                root.CurrentProcessId()? == pid as i32,
+                "Terminal UIA owner changed"
+            );
             let condition = automation.CreatePropertyCondition(
                 UIA_ControlTypePropertyId,
                 &VARIANT::from(UIA_TabItemControlTypeId.0),
             )?;
             let array = root.FindAll(TreeScope_Descendants, &condition)?;
-            ensure!(array.Length()? == 2, "Terminal startup tabs not established");
+            ensure!(
+                array.Length()? == 2,
+                "Terminal startup tabs not established"
+            );
             let mut observations = Vec::new();
             let mut elements = Vec::new();
             for index in 0..2 {
                 let element = array.GetElement(index)?;
-                ensure!(element.CurrentProcessId()? == pid as i32, "Terminal tab owner changed");
+                ensure!(
+                    element.CurrentProcessId()? == pid as i32,
+                    "Terminal tab owner changed"
+                );
                 let pattern: IUIAutomationSelectionItemPattern =
                     element.GetCurrentPatternAs(UIA_SelectionItemPatternId)?;
                 observations.push(TabObservation {
@@ -157,7 +171,10 @@ mod native {
                 return None;
             }
             let (mut created, mut exit, mut kernel, mut user) = (
-                FileTime::default(), FileTime::default(), FileTime::default(), FileTime::default()
+                FileTime::default(),
+                FileTime::default(),
+                FileTime::default(),
+                FileTime::default(),
             );
             let ok = GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user);
             CloseHandle(handle);
@@ -177,8 +194,12 @@ mod native {
         let server_pid: u32 = args[2].parse()?;
         let server_birth: u64 = args[3].parse()?;
         ensure!(
-            server_pid != 0 && server_birth != 0 && !title.is_empty() && title.len() <= 256
-                && token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()),
+            server_pid != 0
+                && server_birth != 0
+                && !title.is_empty()
+                && title.len() <= 256
+                && token.len() == 64
+                && token.bytes().all(|b| b.is_ascii_hexdigit()),
             "Invalid Terminal verification request"
         );
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -191,16 +212,21 @@ mod native {
         };
         let _com = Com::initialize()?;
         // SAFETY: this helper owns the COM apartment and all interfaces.
-        let automation: IUIAutomation2 = unsafe {
-            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?
-        };
+        let automation: IUIAutomation2 =
+            unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)? };
         unsafe {
             automation.SetConnectionTimeout(500)?;
             automation.SetTransactionTimeout(500)?;
         }
         let (tabs, elements) = loop {
-            ensure!(Instant::now() < deadline, "Terminal intended user tab unavailable");
-            ensure!(owner() == Some((console, handle, pid, started)), "Terminal owner changed");
+            ensure!(
+                Instant::now() < deadline,
+                "Terminal intended user tab unavailable"
+            );
+            ensure!(
+                owner() == Some((console, handle, pid, started)),
+                "Terminal owner changed"
+            );
             if let Ok((tabs, elements)) = observe_tabs(&automation, handle, pid) {
                 if selected_user_tab(&tabs, title) {
                     break (tabs, elements);
@@ -209,8 +235,10 @@ mod native {
             std::thread::sleep(Duration::from_millis(50));
         };
         let mut socket = desk_impulse::pipe::connect(token, deadline)?;
-        ensure!(socket.peer_pid()? == server_pid && process_birth(server_pid) == Some(server_birth),
-            "Terminal verification server identity mismatch");
+        ensure!(
+            socket.peer_pid()? == server_pid && process_birth(server_pid) == Some(server_birth),
+            "Terminal verification server identity mismatch"
+        );
         socket.set_write_timeout(Duration::from_secs(1));
         socket.set_read_timeout(Duration::from_secs(2));
         ensure!(
@@ -233,15 +261,25 @@ mod native {
         socket.read_exact(&mut ack)?;
         ensure!(ack == *b"1", "Terminal receipt not accepted");
         let (tabs, current) = observe_tabs(&automation, handle, pid)?;
-        ensure!(selected_user_tab(&tabs, title)
-            && owner() == Some((console, handle, pid, started))
-            && socket.peer_pid()? == server_pid
-            && process_birth(server_pid) == Some(server_birth),
-            "Terminal user tab or owner changed");
+        ensure!(
+            selected_user_tab(&tabs, title)
+                && owner() == Some((console, handle, pid, started))
+                && socket.peer_pid()? == server_pid
+                && process_birth(server_pid) == Some(server_birth),
+            "Terminal user tab or owner changed"
+        );
         // SAFETY: compare the two live UIA elements on this same COM apartment.
-        ensure!(unsafe { automation.CompareElements(&elements[0], &current[0])?.as_bool()
-            && automation.CompareElements(&elements[1], &current[1])?.as_bool() },
-            "Terminal startup tab identities changed");
+        ensure!(
+            unsafe {
+                automation
+                    .CompareElements(&elements[0], &current[0])?
+                    .as_bool()
+                    && automation
+                        .CompareElements(&elements[1], &current[1])?
+                        .as_bool()
+            },
+            "Terminal startup tab identities changed"
+        );
         socket.write_all(b"2")?;
         socket.read_exact(&mut ack)?;
         ensure!(ack == *b"3", "Terminal final proof was not accepted");

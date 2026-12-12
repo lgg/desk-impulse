@@ -477,7 +477,12 @@ fn unique_physical_id(paths: &PhysicalPaths, source: &str) -> Option<String> {
         return None;
     }
     let id = &ids[0];
-    (paths.values().flatten().filter(|other| other.eq_ignore_ascii_case(id)).count() == 1)
+    (paths
+        .values()
+        .flatten()
+        .filter(|other| other.eq_ignore_ascii_case(id))
+        .count()
+        == 1)
         .then(|| id.clone())
 }
 
@@ -494,21 +499,33 @@ fn physical_paths() -> Result<PhysicalPaths> {
         let status = unsafe {
             GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
         };
-        ensure!(status == 0 && (1..=1024).contains(&path_count)
-            && (1..=4096).contains(&mode_count), "Active display paths unavailable");
+        ensure!(
+            status == 0 && (1..=1024).contains(&path_count) && (1..=4096).contains(&mode_count),
+            "Active display paths unavailable"
+        );
         // SAFETY: these SDK C records contain integer fields and unions for which zero
         // is a valid bit pattern. QueryDisplayConfig initializes the returned entries.
-        let mut paths = vec![unsafe { std::mem::zeroed::<DISPLAYCONFIG_PATH_INFO>() }; path_count as usize];
-        let mut modes = vec![unsafe { std::mem::zeroed::<DISPLAYCONFIG_MODE_INFO>() }; mode_count as usize];
+        let mut paths =
+            vec![unsafe { std::mem::zeroed::<DISPLAYCONFIG_PATH_INFO>() }; path_count as usize];
+        let mut modes =
+            vec![unsafe { std::mem::zeroed::<DISPLAYCONFIG_MODE_INFO>() }; mode_count as usize];
         let status = unsafe {
-            QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut path_count, paths.as_mut_ptr(),
-                &mut mode_count, modes.as_mut_ptr(), std::ptr::null_mut())
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
         };
         if status == 122 {
             continue;
         }
-        ensure!(status == 0 && path_count as usize <= paths.len()
-            && mode_count as usize <= modes.len(), "Active display query failed");
+        ensure!(
+            status == 0 && path_count as usize <= paths.len() && mode_count as usize <= modes.len(),
+            "Active display query failed"
+        );
         paths.truncate(path_count as usize);
         let mut result = PhysicalPaths::new();
         for path in paths {
@@ -521,7 +538,10 @@ fn physical_paths() -> Result<PhysicalPaths> {
             source.header.id = path.sourceInfo.id;
             let status = unsafe { DisplayConfigGetDeviceInfo(&mut source.header) };
             let name = string(&source.viewGdiDeviceName).to_ascii_uppercase();
-            ensure!(status == 0 && !name.is_empty(), "Display source identity unavailable");
+            ensure!(
+                status == 0 && !name.is_empty(),
+                "Display source identity unavailable"
+            );
             let mut target: DISPLAYCONFIG_TARGET_DEVICE_NAME = unsafe { std::mem::zeroed() };
             target.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
             target.header.size = std::mem::size_of_val(&target) as u32;
@@ -604,15 +624,12 @@ pub fn displays() -> Result<Vec<Display>> {
         paths: before.clone().unwrap_or_default(),
         displays: Vec::new(),
     };
-    let completed = unsafe {
-        EnumDisplayMonitors(
-            0,
-            std::ptr::null(),
-            cb,
-            (&mut scan as *mut Scan) as isize,
-        )
-    };
-    ensure!(before == physical_paths().ok(), "Active display paths changed during enumeration");
+    let completed =
+        unsafe { EnumDisplayMonitors(0, std::ptr::null(), cb, (&mut scan as *mut Scan) as isize) };
+    ensure!(
+        before == physical_paths().ok(),
+        "Active display paths changed during enumeration"
+    );
     complete_displays(completed != 0, scan.displays)
 }
 fn display_of_with(hwnd: Hwnd, paths: &PhysicalPaths) -> Option<Display> {
@@ -1262,7 +1279,10 @@ pub fn clipboard(
         if control.check().is_err() {
             let closed = CloseClipboard() != 0;
             GlobalFree(mem);
-            ensure!(closed, "Clipboard operation interrupted; clipboard close failed");
+            ensure!(
+                closed,
+                "Clipboard operation interrupted; clipboard close failed"
+            );
             bail!("Clipboard operation interrupted");
         }
         let cleared = EmptyClipboard() != 0;
@@ -2120,25 +2140,46 @@ pub fn registry_read_string(sub: &str, name: &str) -> Result<Option<std::ffi::Os
     let mut size = 0u32;
     // SAFETY: both UTF-16 names are terminated and the size pointer is writable.
     let status = unsafe {
-        RegGetValueW(HKCU, sub.as_ptr(), name.as_ptr(), 2, std::ptr::null_mut(),
-            std::ptr::null_mut(), &mut size)
+        RegGetValueW(
+            HKCU,
+            sub.as_ptr(),
+            name.as_ptr(),
+            2,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        )
     };
     if status == 2 {
         return Ok(None);
     }
-    ensure!(status == 0 && (2..=65536).contains(&size) && size % 2 == 0,
-        "Registry string unavailable: {status}");
+    ensure!(
+        status == 0 && (2..=65536).contains(&size) && size % 2 == 0,
+        "Registry string unavailable: {status}"
+    );
     let mut data = vec![0u16; size as usize / 2];
     let capacity = size;
     // SAFETY: the UTF-16 buffer is aligned and writable for capacity bytes.
     let status = unsafe {
-        RegGetValueW(HKCU, sub.as_ptr(), name.as_ptr(), 2, std::ptr::null_mut(),
-            data.as_mut_ptr().cast(), &mut size)
+        RegGetValueW(
+            HKCU,
+            sub.as_ptr(),
+            name.as_ptr(),
+            2,
+            std::ptr::null_mut(),
+            data.as_mut_ptr().cast(),
+            &mut size,
+        )
     };
-    ensure!(status == 0 && size >= 2 && size <= capacity && size % 2 == 0,
-        "Registry string changed or unavailable: {status}");
+    ensure!(
+        status == 0 && size >= 2 && size <= capacity && size % 2 == 0,
+        "Registry string changed or unavailable: {status}"
+    );
     data.truncate(size as usize / 2);
-    ensure!(data.pop() == Some(0) && !data.contains(&0), "Invalid registry string");
+    ensure!(
+        data.pop() == Some(0) && !data.contains(&0),
+        "Invalid registry string"
+    );
     Ok(Some(std::ffi::OsString::from_wide(&data)))
 }
 
@@ -2475,15 +2516,34 @@ mod placement_coordinate_tests {
     #[test]
     fn tool_windows_do_not_receive_workspace_offset() {
         let display = Display {
-            area: Rect { x: -1200, y: 0, w: 1200, h: 800 },
-            work: Rect { x: -1160, y: 30, w: 1160, h: 770 },
+            area: Rect {
+                x: -1200,
+                y: 0,
+                w: 1200,
+                h: 800,
+            },
+            work: Rect {
+                x: -1160,
+                y: 30,
+                w: 1160,
+                h: 770,
+            },
             ..Default::default()
         };
-        let rect = Rect { x: -1000, y: 100, w: 300, h: 200 };
+        let rect = Rect {
+            x: -1000,
+            y: 100,
+            w: 300,
+            h: 200,
+        };
         assert_eq!(placement_to_screen(rect, &display, true), Some(rect));
         assert_eq!(
             placement_to_screen(rect, &display, false),
-            Some(Rect { x: -960, y: 130, ..rect })
+            Some(Rect {
+                x: -960,
+                y: 130,
+                ..rect
+            })
         );
     }
 }

@@ -1183,9 +1183,8 @@ impl Desktop {
                 Event::Inventory(w, d, icons) => {
                     self.windows = w;
                     self.displays = d;
-                    self.rebind.retain(|old, new| {
-                        eligible_rebind(&self.draft, &self.displays, old, new)
-                    });
+                    self.rebind
+                        .retain(|old, new| eligible_rebind(&self.draft, &self.displays, old, new));
                     self.icons.retain(|exe, _| icons.contains_key(exe));
                     for (exe, bytes) in icons
                         .into_iter()
@@ -1376,7 +1375,9 @@ impl Desktop {
         if delete {
             match self.draft.remove_action(&id) {
                 Ok(()) => self.action = None,
-                Err(_) => self.status = t("Remove this action from dependent workflows and layouts first"),
+                Err(_) => {
+                    self.status = t("Remove this action from dependent workflows and layouts first")
+                }
             }
         }
         if run {
@@ -1619,9 +1620,16 @@ impl Desktop {
         );
         ui.checkbox(&mut self.draft.autostart, t("Start with Windows"));
         if self.startup_verified == Some(false) {
-            ui.label(t("Saved autostart and the Windows Run entry do not match or could not be verified."));
-            if ui.add_enabled(self.pending.is_none() && !self.dirty(),
-                egui::Button::new(t("Repair saved autostart"))).clicked() {
+            ui.label(t(
+                "Saved autostart and the Windows Run entry do not match or could not be verified.",
+            ));
+            if ui
+                .add_enabled(
+                    self.pending.is_none() && !self.dirty(),
+                    egui::Button::new(t("Repair saved autostart")),
+                )
+                .clicked()
+            {
                 self.submit(Job::Apply(self.saved.clone()));
             }
         }
@@ -2023,10 +2031,23 @@ mod rebind_selection_tests {
     fn stale_or_duplicate_display_cannot_receive_rebinding() {
         let mut s = Settings::default();
         s.display_names.insert("old".into(), "Old".into());
-        let target = Display { id: "new".into(), ..Default::default() };
-        assert!(eligible_rebind(&s, std::slice::from_ref(&target), "old", "new"));
+        let target = Display {
+            id: "new".into(),
+            ..Default::default()
+        };
+        assert!(eligible_rebind(
+            &s,
+            std::slice::from_ref(&target),
+            "old",
+            "new"
+        ));
         assert!(!eligible_rebind(&s, &[], "old", "new"));
-        assert!(!eligible_rebind(&s, &[target.clone(), target.clone()], "old", "new"));
+        assert!(!eligible_rebind(
+            &s,
+            &[target.clone(), target.clone()],
+            "old",
+            "new"
+        ));
         s.display_names.insert("new".into(), "Already named".into());
         assert!(!eligible_rebind(&s, &[target], "old", "new"));
     }
