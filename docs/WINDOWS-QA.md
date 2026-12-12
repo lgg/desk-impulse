@@ -115,3 +115,13 @@ Audit candidate v0.1.13: repeat the above acceptance on the named-pipe transport
 - Additional manual investigation: minimized-from-maximized restore behavior across transfer/swap/Undo remains #29, not claimed fixed by #33.
 
 Pre-CI independent evidence for the code candidate: 33/33 core Rust tests in the Rust Playground (source modules assembled as a single test crate) and 31/31 Chrome mock-API tests in a BrowserOS Chromium harness. Native tests, strict Clippy and portable packaging are gated by final Windows CI. These prechecks are not native acceptance.
+
+## Independent control audit #35 (A12–A23)
+
+- A12–A16: preserve unreadable, newer-schema and semantically invalid settings and backups; recover only from valid backup for missing/invalid JSON primary; test explicit and automatic read-only modes, competing lock, stale success/failure scan and rebind generations, cyclic and standalone workflow dependencies and valid conditional producers.
+- A13/A20/A23: test unpackaged and registered Terminal, two different applications with the same executable filename, App Paths, direct/elevated launch and denied foreground activation after a verified restoration; verify no guessed or unrelated window is moved.
+- A17/A18: disconnect before and after a Chrome mutation, lose the observation reply, retry observation and Undo after reconnect; verify rejected/observed/unknown effects, no replay, unchanged guard and topology changes during mixed layout and restoration.
+- A19: inject manifest stage/replacement, registry write/verification, rollback and unregister failures; verify actual manifest bytes, registry value, effective authorization and actionable repair diagnostics.
+- A21/A22: move the foreground window between capture and execution, change topology during capture/identify/Undo, reorder monitor enumeration, and confirm the overlay numbers follow the UI snapshot rather than a fresh enumeration.
+
+Automated regressions are in the source; final Windows compile, strict lint, test and package checks must pass on the exact candidate tree. Interactive Windows/Chrome/UAC and real monitor acceptance remain pending in #29; no physical results are claimed.

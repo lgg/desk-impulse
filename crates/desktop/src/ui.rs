@@ -971,7 +971,9 @@ struct Desktop {
     startup_verified: Option<bool>,
     shown: bool,
     pending_rebind: Option<(u64, String, String, Settings)>,
-    rebind_request: u64,
+    next_request: u64,
+    window_request: Option<u64>,
+    tabs_request: Option<u64>,
     inventory_state: InventoryState,
     tabs_state: InventoryState,
     _tray: TrayIcon,
@@ -1026,7 +1028,7 @@ impl Desktop {
         let paused = client.paused;
         let shown = client.visible.load(Ordering::Acquire);
         let inventory_state = if shown {
-            if client.submit(Job::Scan) {
+            if client.submit(Job::Scan(1)) {
                 InventoryState::Pending
             } else {
                 InventoryState::Failed
@@ -1067,7 +1069,9 @@ impl Desktop {
             startup_verified: None,
             shown,
             pending_rebind: None,
-            rebind_request: 0,
+            next_request: 1,
+            window_request: (inventory_state == InventoryState::Pending).then_some(1),
+            tabs_request: None,
             inventory_state,
             tabs_state: InventoryState::Unloaded,
             _tray: tray,
@@ -1085,15 +1089,17 @@ impl Desktop {
         self.icons.clear();
         self.rebind.clear();
         self.pending_rebind = None;
+        self.window_request = None;
     }
 
     fn request_rebind(&mut self, old: String, new: String) {
         let base = self.draft.clone();
         self.invalidate_windows();
-        self.rebind_request = self.rebind_request.wrapping_add(1);
-        let request = self.rebind_request;
+        self.next_request = self.next_request.wrapping_add(1);
+        let request = self.next_request;
         if self.client.submit(Job::ScanRebind(request)) {
             self.pending_rebind = Some((request, old, new, base));
+            self.window_request = Some(request);
             self.inventory_state = InventoryState::Pending;
             self.status = t("Verifying current display topology");
         } else {
@@ -1102,16 +1108,44 @@ impl Desktop {
         }
     }
 
-    fn submit(&mut self, job: Job) {
-        let scan = matches!(&job, Job::Scan);
-        let tabs = matches!(&job, Job::Tabs);
-        if scan {
-            self.invalidate_windows();
-            self.inventory_state = InventoryState::Pending;
+    fn refresh_windows(&mut self) {
+        // Already accepted ordinary scan: do not invalidate or pretend a second
+        // request was queued. A manual refresh explicitly cancels pending rebind.
+        if self.window_request.is_some() && self.pending_rebind.is_none() {
+            return;
         }
-        if tabs {
-            self.tabs.clear();
+        self.invalidate_windows();
+        self.next_request = self.next_request.wrapping_add(1);
+        let request = self.next_request;
+        if self.client.submit(Job::Scan(request)) {
+            self.window_request = Some(request);
+            self.inventory_state = InventoryState::Pending;
+        } else {
+            self.inventory_state = InventoryState::Failed;
+            self.status = t("Action queue is full");
+        }
+    }
+
+    fn refresh_tabs(&mut self) {
+        if self.tabs_request.is_some() {
+            return;
+        }
+        self.tabs.clear();
+        self.next_request = self.next_request.wrapping_add(1);
+        let request = self.next_request;
+        if self.client.submit(Job::Tabs(request)) {
+            self.tabs_request = Some(request);
             self.tabs_state = InventoryState::Pending;
+        } else {
+            self.tabs_state = InventoryState::Failed;
+            self.status = t("Action queue is full");
+        }
+    }
+
+    fn submit(&mut self, job: Job) {
+        if self.client.read_only && crate::runtime::writes_settings(&job) {
+            self.status = t("Read-only settings: persistent changes are disabled");
+            return;
         }
         let pending = match &job {
             Job::Apply(s) => Some(s.clone()),
@@ -1123,12 +1157,6 @@ impl Desktop {
             return;
         }
         if !self.client.submit(job) {
-            if scan {
-                self.inventory_state = InventoryState::Failed;
-            }
-            if tabs {
-                self.tabs_state = InventoryState::Failed;
-            }
             self.status = t("Action queue is full");
         } else {
             if pending.is_some() {
@@ -1235,10 +1263,10 @@ impl Desktop {
                     self.history.truncate(100);
                 }
                 Event::Inventory(request, w, d, icons) => {
-                    if !inventory_reply_matches(request, self.pending_rebind.as_ref().map(|p| p.0))
-                    {
+                    if !inventory_reply_matches(request, self.window_request) {
                         continue;
                     }
+                    self.window_request = None;
                     self.inventory_state = InventoryState::Ready;
                     self.windows = w;
                     self.displays = d;
@@ -1269,25 +1297,36 @@ impl Desktop {
                     }
                 }
                 Event::InventoryFailed(request, message) => {
-                    if !inventory_reply_matches(request, self.pending_rebind.as_ref().map(|p| p.0))
-                    {
+                    if !inventory_reply_matches(request, self.window_request) {
                         continue;
                     }
                     self.invalidate_windows();
                     self.inventory_state = InventoryState::Failed;
                     self.status = t(&message);
                 }
-                Event::TabsFailed(message) => {
+                Event::TabsFailed(request, message) => {
+                    if self.tabs_request != Some(request) {
+                        continue;
+                    }
+                    self.tabs_request = None;
                     self.tabs.clear();
                     self.tabs_state = InventoryState::Failed;
                     self.status = t(&message);
                 }
-                Event::Tabs(tabs) => {
+                Event::Tabs(request, tabs) => {
+                    if self.tabs_request != Some(request) {
+                        continue;
+                    }
+                    self.tabs_request = None;
                     self.tabs_state = InventoryState::Ready;
                     self.tabs = tabs;
                     self.status = t("Browser tabs refreshed");
                 }
                 Event::StartupVerified(verified) => self.startup_verified = Some(verified),
+                Event::IdentifyFailed => {
+                    self.refresh_windows();
+                    self.status = t("Display identification failed; refresh required");
+                }
                 Event::Paused(v) => {
                     self.paused = v;
                     self.status = t(if v {
@@ -1324,10 +1363,10 @@ impl Desktop {
                 self.action = Some(id);
             }
             if ui.button(t("Refresh windows")).clicked() {
-                self.submit(Job::Scan);
+                self.refresh_windows();
             }
             if ui.button(t("Refresh tabs")).clicked() {
-                self.submit(Job::Tabs);
+                self.refresh_tabs();
             }
         });
         if let Some(message) = self.inventory_state.hint() {
@@ -1393,7 +1432,10 @@ impl Desktop {
             delete = ui.button(t("Delete")).clicked();
             run = ui
                 .add_enabled(
-                    self.saved.actions.iter().any(|a| a.id == id),
+                    self.saved
+                        .actions
+                        .iter()
+                        .any(|a| a.id == id && !a.action.requires_workflow()),
                     egui::Button::new(t("Run saved action")),
                 )
                 .clicked();
@@ -1587,10 +1629,16 @@ impl Desktop {
         );
         ui.horizontal(|ui| {
             if ui.button(t("Refresh displays")).clicked() {
-                self.submit(Job::Scan);
+                self.refresh_windows();
             }
-            if ui.button(t("Identify displays")).clicked() {
-                self.submit(Job::Identify);
+            if ui
+                .add_enabled(
+                    self.inventory_state == InventoryState::Ready && !self.displays.is_empty(),
+                    egui::Button::new(t("Identify displays")),
+                )
+                .clicked()
+            {
+                self.submit(Job::Identify(self.displays.clone()));
             }
         });
         if let Some(message) = self.inventory_state.hint() {
@@ -1708,7 +1756,7 @@ impl Desktop {
             ));
             if ui
                 .add_enabled(
-                    self.pending.is_none() && !self.dirty(),
+                    self.pending.is_none() && !self.dirty() && !self.client.read_only,
                     egui::Button::new(t("Repair saved autostart")),
                 )
                 .clicked()
@@ -1725,14 +1773,26 @@ impl Desktop {
         ));
         text_field(ui, "Extension ID", &mut self.extension_id);
         ui.horizontal_wrapped(|ui| {
-            if ui.button(t("Register native host")).clicked() {
+            if ui
+                .add_enabled(
+                    !self.client.read_only,
+                    egui::Button::new(t("Register native host")),
+                )
+                .clicked()
+            {
                 self.submit(Job::Register(self.extension_id.clone()));
             }
-            if ui.button(t("Unregister native host")).clicked() {
+            if ui
+                .add_enabled(
+                    !self.client.read_only,
+                    egui::Button::new(t("Unregister native host")),
+                )
+                .clicked()
+            {
                 self.submit(Job::Unregister);
             }
             if ui.button(t("Refresh tabs")).clicked() {
-                self.submit(Job::Tabs);
+                self.refresh_tabs();
             }
         });
         ui.separator();
@@ -1742,7 +1802,11 @@ impl Desktop {
         ));
         text_field(ui, "JSON file path", &mut self.path);
         ui.horizontal_wrapped(|ui| {
-            if ui.button(t("Import")).clicked() && !self.path.trim().is_empty() {
+            if ui
+                .add_enabled(!self.client.read_only, egui::Button::new(t("Import")))
+                .clicked()
+                && !self.path.trim().is_empty()
+            {
                 self.submit(Job::Import(PathBuf::from(&self.path)));
             }
             if ui.button(t("Export")).clicked() && !self.path.trim().is_empty() {
@@ -1886,7 +1950,7 @@ impl eframe::App for Desktop {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
             if visible {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                self.submit(Job::Scan);
+                self.refresh_windows();
             }
             self.shown = visible;
         }
@@ -1902,6 +1966,9 @@ impl eframe::App for Desktop {
                 ui.image((self.brand.id(), Vec2::splat(30.0)));
                 ui.heading(RichText::new("DeskImpulse").size(23.0).strong());
                 ui.label(RichText::new(env!("CARGO_PKG_VERSION")).weak());
+                if self.client.read_only {
+                    ui.label(t("Read-only settings: persistent changes are disabled"));
+                }
                 if ui
                     .button(t(if self.paused { "Resume" } else { "Pause" }))
                     .clicked()
@@ -1910,7 +1977,7 @@ impl eframe::App for Desktop {
                 }
                 if ui
                     .add_enabled(
-                        dirty && self.pending.is_none(),
+                        dirty && self.pending.is_none() && !self.client.read_only,
                         egui::Button::new(t("Save changes")).fill(ACCENT.gamma_multiply(0.55)),
                     )
                     .clicked()
@@ -1987,7 +2054,13 @@ impl eframe::App for Desktop {
                         }
                     } else {
                         ui.label(t("Unsaved settings will be lost if discarded."));
-                        if ui.button(t("Save and quit")).clicked() {
+                        if ui
+                            .add_enabled(
+                                !self.client.read_only,
+                                egui::Button::new(t("Save and quit")),
+                            )
+                            .clicked()
+                        {
                             self.submit(Job::Apply(Arc::new(self.draft.clone())));
                             if self.pending.is_some() {
                                 self.quit_pending = true;
@@ -2028,7 +2101,7 @@ impl InventoryState {
 }
 
 fn inventory_reply_matches(request: Option<u64>, pending: Option<u64>) -> bool {
-    request == pending
+    request.is_some() && request == pending
 }
 
 fn verified_rebind(
@@ -2205,7 +2278,7 @@ mod inventory_generation_tests {
         assert!(!inventory_reply_matches(Some(1), Some(2)));
         assert!(!inventory_reply_matches(Some(2), None));
         assert!(inventory_reply_matches(Some(2), Some(2)));
-        assert!(inventory_reply_matches(None, None));
+        assert!(!inventory_reply_matches(None, None));
         assert!(InventoryState::Failed.hint().is_some());
         assert!(InventoryState::Ready.hint().is_none());
     }

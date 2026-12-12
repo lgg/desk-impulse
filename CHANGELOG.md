@@ -1,5 +1,13 @@
 # DeskImpulse v0.1.13 (audit candidate)
 
+### Independent control audit (#35; candidate)
+
+- Preserve incompatible and unreadable settings and their backups; only invalid JSON or absent primary permits recovery from a validated backup. Support authoritative read-only settings without allowing persistent edits.
+- Resolve exact application images for reuse and direct launch, including unpackaged Terminal; preserve the verified registered alias recipe. Report a verified window restore with denied foreground activation as partial.
+- Correlate inventory results to request generations, reject cyclic/standalone workflow-output dependencies, capture foreground monitor identity at invocation, and identify displays in the UI snapshot's order.
+- Preserve uncertain Chrome mutation receipts for guarded recovery, verify topology after mixed layout and Undo, and reconcile native-host manifest/registry publication with explicit rollback and revocation failure diagnostics.
+- Regression coverage added for A12–A23. Final Windows validation and physical acceptance are separate gates; no release publication is asserted by this entry.
+
 ### Independent post-merge audit (#33)
 
 - Resolve the actual enabled Terminal alias from its bounded AppExecLink metadata and registered package; verify the exact package host for reuse, custom arguments and receipts. Check only that package's default-profile elevation settings. Reject unknown alias formats rather than guessing.

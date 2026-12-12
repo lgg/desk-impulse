@@ -22,10 +22,10 @@ pub enum Job {
     Apply(Arc<Settings>),
     Run(String, InvocationContext, Option<Sender<Outcome>>),
     RunUi(String, win::UiInvocation),
-    Scan,
+    Scan(u64),
     ScanRebind(u64),
-    Identify,
-    Tabs,
+    Identify(Vec<Display>),
+    Tabs(u64),
     Pause(bool),
     Import(PathBuf),
     Export(PathBuf),
@@ -46,11 +46,12 @@ pub enum Event {
         Vec<Display>,
         std::collections::BTreeMap<String, Vec<u8>>,
     ),
-    Tabs(Vec<TabId>),
+    Tabs(u64, Vec<TabId>),
     InventoryFailed(Option<u64>, String),
-    TabsFailed(String),
+    TabsFailed(u64, String),
     Paused(bool),
     StartupVerified(bool),
+    IdentifyFailed,
 }
 struct QueuedAction {
     job: Job,
@@ -78,6 +79,13 @@ fn revision_valid(current: u64, queued: u64) -> bool {
 }
 
 const MAX_OUTCOMES: usize = 100;
+fn inventory_generation(event: &Event) -> Option<(u8, u64)> {
+    match event {
+        Event::Inventory(Some(id), ..) | Event::InventoryFailed(Some(id), _) => Some((1, *id)),
+        Event::Tabs(id, _) | Event::TabsFailed(id, _) => Some((2, *id)),
+        _ => None,
+    }
+}
 #[derive(Default)]
 struct EventState {
     queue: VecDeque<Event>,
@@ -87,7 +95,8 @@ struct EventState {
 #[derive(Clone, Default)]
 pub struct EventBus(Arc<Mutex<EventState>>);
 impl EventBus {
-    // Coalesce state notifications by variant; bound pending outcomes by MAX_OUTCOMES.
+    // Inventory successes/failures coalesce by request family and generation;
+    // other state notifications coalesce by variant. Bound pending outcomes by MAX_OUTCOMES.
     // This bounds queued event count, not the size of an individual inventory.
     pub fn send(&self, event: Event) -> std::result::Result<(), ()> {
         let (wake, removed) = {
@@ -96,7 +105,18 @@ impl EventBus {
                 return Err(());
             }
             let empty = s.queue.is_empty();
-            let index = if matches!(&event, Event::Outcome(..)) {
+            let index = if let Some((family, generation)) = inventory_generation(&event) {
+                let pending = s
+                    .queue
+                    .iter()
+                    .position(|e| inventory_generation(e).is_some_and(|(f, _)| f == family));
+                if pending.is_some_and(|i| {
+                    inventory_generation(&s.queue[i]).is_some_and(|(_, id)| id > generation)
+                }) {
+                    return Ok(());
+                }
+                pending
+            } else if matches!(&event, Event::Outcome(..)) {
                 if s.queue
                     .iter()
                     .filter(|e| matches!(e, Event::Outcome(..)))
@@ -162,6 +182,7 @@ pub struct Client {
     pub cancel: Arc<AtomicBool>,
     pub shutdown: Arc<AtomicBool>,
     pub path: PathBuf,
+    pub read_only: bool,
     pub initial: Arc<Settings>,
     pub visible: Arc<AtomicBool>,
     pub paused: bool,
@@ -173,14 +194,14 @@ impl Client {
         self.cancel.store(true, Ordering::Release);
     }
     pub fn submit(&self, job: Job) -> bool {
-        if self.shutdown.load(Ordering::Acquire) {
+        if self.shutdown.load(Ordering::Acquire) || (self.read_only && writes_settings(&job)) {
             return false;
         }
         let bit = inventory_bit(&job);
         if bit != 0 {
             if self.inventory_pending.fetch_or(bit, Ordering::AcqRel) & bit != 0 {
-                // A rebind needs its own fresh result, not a coalesced older scan.
-                return !matches!(job, Job::ScanRebind(_));
+                // The caller must not interpret an older request as accepted.
+                return false;
             }
             if self.inventory.try_send(job).is_ok() {
                 return true;
@@ -436,6 +457,9 @@ fn safe_control_error(error: &anyhow::Error, fallback: &str) -> String {
     if let Some(validation) = error.downcast_ref::<SettingsValidation>() {
         return validation.to_string();
     }
+    if let Some(registration) = error.downcast_ref::<bridge::RegistrationIssue>() {
+        return registration.to_string();
+    }
     error
         .downcast_ref::<HotkeyFailure>()
         .map_or_else(|| fallback.to_owned(), ToString::to_string)
@@ -640,6 +664,45 @@ fn choose_config_with_local(portable: &Path, local: PathBuf) -> Result<PathBuf> 
     }
     choose_config(portable, || Ok(local))
 }
+fn validate_settings_files(path: &Path) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    for candidate in [path.to_path_buf(), config::backup_path(path)] {
+        match fs::symlink_metadata(candidate) {
+            Ok(meta) => ensure!(
+                meta.is_file() && meta.file_attributes() & 0x400 == 0,
+                "Settings and backup must be regular non-reparse files"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn settings_access(path: &Path, explicit_read_only: bool) -> Result<Option<fs::File>> {
+    validate_settings_files(path)?;
+    if explicit_read_only {
+        ensure!(
+            existing_config(path)?,
+            "Read-only mode requires existing settings"
+        );
+        return Ok(None);
+    }
+    match lock_settings(path) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(error)
+            if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                matches!(e.raw_os_error(), Some(5 | 19))
+                    || (e.raw_os_error().is_none()
+                        && e.kind() == std::io::ErrorKind::PermissionDenied)
+            }) && existing_config(path)? =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn lock_settings(path: &Path) -> Result<fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     let parent = path
@@ -660,22 +723,13 @@ fn lock_settings(path: &Path) -> Result<fs::File> {
         .share_mode(0)
         .custom_flags(0x0020_0000)
         .open(path.with_extension("json.lock"))
-        .map_err(|error| anyhow!("Settings are locked or unavailable: {error}"))?;
+        .map_err(|error| anyhow::Error::new(error).context("Settings are locked or unavailable"))?;
     let metadata = lock.metadata()?;
     ensure!(
         metadata.is_file() && metadata.file_attributes() & 0x400 == 0,
         "Settings lock must be a regular non-reparse file"
     );
-    for candidate in [&path, &config::backup_path(&path)] {
-        match fs::symlink_metadata(candidate) {
-            Ok(meta) => ensure!(
-                meta.is_file() && meta.file_attributes() & 0x400 == 0,
-                "Settings and backup must be regular non-reparse files"
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
+    validate_settings_files(&path)?;
     Ok(lock)
 }
 
@@ -830,6 +884,13 @@ fn apply(
 fn hotkeys_unavailable(paused: &AtomicBool, blocked: &AtomicBool) -> bool {
     paused.load(Ordering::Acquire) || blocked.load(Ordering::Acquire)
 }
+pub fn writes_settings(job: &Job) -> bool {
+    matches!(
+        job,
+        Job::Apply(_) | Job::Import(_) | Job::Register(_) | Job::Unregister
+    )
+}
+
 fn worker(
     rx: Receiver<Job>,
     events: EventBus,
@@ -837,15 +898,24 @@ fn worker(
     hot: Arc<HotService>,
     path: PathBuf,
     paused_state: Arc<AtomicBool>,
-    lifecycle: (Arc<AtomicU64>, Arc<AtomicBool>),
+    lifecycle: (Arc<AtomicU64>, Arc<AtomicBool>, bool),
 ) {
-    let (revision, shutdown) = lifecycle;
+    let (revision, shutdown, read_only) = lifecycle;
     let mut reported_paused = hotkeys_unavailable(&paused_state, &hot.blocked);
     while let Ok(job) = rx.recv() {
         if shutdown.load(Ordering::Acquire) {
             break;
         }
         let settings_job = matches!(&job, Job::Apply(_) | Job::Import(_));
+        if read_only && writes_settings(&job) {
+            let message = "Read-only settings: persistent changes are disabled".into();
+            let _ = events.send(if settings_job {
+                Event::ApplyFailed(message)
+            } else {
+                Event::Status(message)
+            });
+            continue;
+        }
         let failure = match &job {
             Job::Apply(_) => {
                 "Settings could not be saved or applied; check values, disk and permissions"
@@ -903,7 +973,7 @@ fn worker(
                     hot.set(triggers)?;
                     paused_state.store(v, Ordering::Release);
                 }
-                Job::Scan | Job::ScanRebind(_) | Job::Identify | Job::Tabs => {
+                Job::Scan(_) | Job::ScanRebind(_) | Job::Identify(_) | Job::Tabs(_) => {
                     bail!("Inventory request routed to settings queue")
                 }
                 Job::Register(id) => {
@@ -941,9 +1011,9 @@ fn worker(
 }
 fn inventory_bit(job: &Job) -> u8 {
     match job {
-        Job::Scan => 1,
-        Job::Identify => 2,
-        Job::Tabs => 4,
+        Job::Scan(_) => 1,
+        Job::Identify(_) => 2,
+        Job::Tabs(_) => 4,
         Job::ScanRebind(_) => 8,
         _ => 0,
     }
@@ -951,7 +1021,8 @@ fn inventory_bit(job: &Job) -> u8 {
 fn inventory_failure(bit: u8, request: Option<u64>, message: &str) -> Event {
     match bit {
         1 | 8 => Event::InventoryFailed(request, message.into()),
-        4 => Event::TabsFailed(message.into()),
+        4 => Event::TabsFailed(request.unwrap_or_default(), message.into()),
+        2 => Event::IdentifyFailed,
         _ => Event::Status(message.into()),
     }
 }
@@ -969,19 +1040,19 @@ fn inventory_worker(
         }
         let bit = inventory_bit(&job);
         let request = match &job {
-            Job::ScanRebind(id) => Some(*id),
+            Job::Scan(id) | Job::ScanRebind(id) | Job::Tabs(id) => Some(*id),
             _ => None,
         };
         let failure = match &job {
-            Job::Scan | Job::ScanRebind(_) => "Window inventory failed",
-            Job::Identify => "Display identification failed",
-            Job::Tabs => {
+            Job::Scan(_) | Job::ScanRebind(_) => "Window inventory failed",
+            Job::Identify(_) => "Display identification failed",
+            Job::Tabs(_) => {
                 "Browser inventory unavailable or incomplete; check the extension and profiles"
             }
             _ => "Inventory request failed",
         };
         let result: Result<Event> = (|| match job {
-            Job::Scan | Job::ScanRebind(_) => {
+            Job::Scan(_) | Job::ScanRebind(_) => {
                 let displays = win::displays()?;
                 let windows = win::windows()?;
                 anyhow::ensure!(
@@ -1014,17 +1085,17 @@ fn inventory_worker(
                 );
                 Ok(Event::Inventory(request, windows, displays, icons))
             }
-            Job::Identify => {
-                win::identify_displays()?;
+            Job::Identify(displays) => {
+                win::identify_displays(&displays)?;
                 Ok(Event::Status("Displays identified".into()))
             }
-            Job::Tabs => {
+            Job::Tabs(_) => {
                 let c = Control {
                     cancelled: &shutdown,
                     deadline: Instant::now() + Duration::from_secs(15),
                 };
                 let tabs = bridge::tabs(&c)?;
-                Ok(Event::Tabs(tabs))
+                Ok(Event::Tabs(request.unwrap_or_default(), tabs))
             }
 
             _ => bail!("Unexpected inventory request"),
@@ -1376,7 +1447,7 @@ fn join_worker(handle: JoinHandle<()>, deadline: Instant) -> Result<()> {
 
 struct RuntimeTasks {
     _mutex: win::Owned,
-    _settings_lock: fs::File,
+    _settings_lock: Option<fs::File>,
     shutdown: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     events: EventBus,
@@ -1503,7 +1574,8 @@ pub fn main() -> Result<()> {
         return Ok(());
     }
     let path = config_path()?;
-    let settings_lock = lock_settings(&path)?;
+    let settings_lock = settings_access(&path, args.iter().any(|arg| arg == "--read-only"))?;
+    let read_only = settings_lock.is_none();
     let (initial, recovered) = config::load(&path)?;
     let initial = Arc::new(initial);
     let settings = Arc::new(RwLock::new(initial.clone()));
@@ -1552,6 +1624,8 @@ pub fn main() -> Result<()> {
                 }
             })?,
     );
+    // Populate the nonblocking hotkey capture cache before accepting shortcuts.
+    let _ = win::displays();
     let hot = Arc::new(start_hotkeys(
         action_tx.clone(),
         event_tx.clone(),
@@ -1604,7 +1678,7 @@ pub fn main() -> Result<()> {
                     hot,
                     worker_path,
                     control_paused,
-                    (control_revision, control_shutdown),
+                    (control_revision, control_shutdown, read_only),
                 )
             })?,
     );
@@ -1650,6 +1724,7 @@ pub fn main() -> Result<()> {
         cancel,
         shutdown: shutdown.clone(),
         path,
+        read_only,
         initial,
         visible,
         paused,
@@ -1704,6 +1779,7 @@ mod dispatch_tests {
             cancel: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(AtomicBool::new(false)),
             path: PathBuf::new(),
+            read_only: false,
             initial: Arc::new(Settings::default()),
             visible: Arc::new(AtomicBool::new(false)),
             paused: false,
@@ -1767,19 +1843,22 @@ mod mailbox_tests {
             cancel: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(AtomicBool::new(false)),
             path: PathBuf::new(),
+            read_only: false,
             initial: Arc::new(Settings::default()),
             visible: Arc::new(AtomicBool::new(false)),
             paused: false,
             system_dark: false,
         };
-        for _ in 0..1000 {
-            assert!(c.submit(Job::Scan));
-            assert!(c.submit(Job::Tabs));
+        assert!(c.submit(Job::Scan(1)));
+        assert!(c.submit(Job::Tabs(2)));
+        for n in 3..1003 {
+            assert!(!c.submit(Job::Scan(n)));
+            assert!(!c.submit(Job::Tabs(n)));
         }
         assert!(c.submit(Job::Pause(true)));
         assert!(matches!(control.try_recv().unwrap(), Job::Pause(true)));
-        assert!(matches!(rx.try_recv().unwrap(), Job::Scan));
-        assert!(matches!(rx.try_recv().unwrap(), Job::Tabs));
+        assert!(matches!(rx.try_recv().unwrap(), Job::Scan(1)));
+        assert!(matches!(rx.try_recv().unwrap(), Job::Tabs(2)));
         assert!(rx.try_recv().is_err());
     }
 }
@@ -2280,13 +2359,13 @@ mod lifecycle_regression {
         tx.try_send(Job::Shutdown).unwrap();
         join_worker(worker, Instant::now() + Duration::from_secs(2)).unwrap();
         let (tx, rx) = mpsc::sync_channel(1);
-        tx.try_send(Job::Scan).unwrap();
+        tx.try_send(Job::Scan(1)).unwrap();
         assert!(matches!(
             tx.try_send(Job::Shutdown),
             Err(mpsc::TrySendError::Full(_))
         ));
         assert!(stop.load(Ordering::Acquire));
-        assert!(matches!(rx.recv().unwrap(), Job::Scan));
+        assert!(matches!(rx.recv().unwrap(), Job::Scan(1)));
     }
 }
 
@@ -2312,16 +2391,69 @@ mod inventory_failure_tests {
     #[test]
     fn failed_refresh_is_a_typed_invalidation_not_generic_status() {
         assert!(matches!(
-            inventory_failure(1, None, "failed"),
-            Event::InventoryFailed(None, _)
+            inventory_failure(1, Some(1), "failed"),
+            Event::InventoryFailed(Some(1), _)
         ));
         assert!(matches!(
-            inventory_failure(4, None, "failed"),
-            Event::TabsFailed(_)
+            inventory_failure(4, Some(2), "failed"),
+            Event::TabsFailed(2, _)
         ));
         assert!(matches!(
             inventory_failure(2, None, "failed"),
-            Event::Status(_)
+            Event::IdentifyFailed
         ));
+    }
+}
+
+#[cfg(test)]
+mod read_only_tests {
+    use super::*;
+    #[test]
+    fn read_only_access_never_creates_lock_and_excludes_all_persistent_jobs() {
+        let dir = std::env::temp_dir().join(format!(
+            "desk-impulse-readonly-{}",
+            bridge::token().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        assert!(settings_access(&path, true).is_err());
+        fs::write(&path, serde_json::to_vec(&Settings::default()).unwrap()).unwrap();
+        assert!(settings_access(&path, true).unwrap().is_none());
+        assert!(!path.with_extension("json.lock").exists());
+        assert!(writes_settings(&Job::Apply(Arc::new(Settings::default()))));
+        assert!(writes_settings(&Job::Import(path.clone())));
+        assert!(writes_settings(&Job::Register("example".into())));
+        assert!(writes_settings(&Job::Unregister));
+        assert!(!writes_settings(&Job::Export(dir.join("export.json"))));
+        let lock = settings_access(&path, false).unwrap().unwrap();
+        assert!(settings_access(&path, false).is_err());
+        drop(lock);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod inventory_coalescing_regressions {
+    use super::*;
+    #[test]
+    fn late_success_cannot_replace_newer_failure_or_other_request_family() {
+        let bus = EventBus::default();
+        bus.send(Event::InventoryFailed(Some(3), "new".into()))
+            .unwrap();
+        bus.send(Event::Inventory(
+            Some(2),
+            vec![],
+            vec![],
+            Default::default(),
+        ))
+        .unwrap();
+        bus.send(Event::Tabs(2, vec![])).unwrap();
+        bus.send(Event::TabsFailed(3, "new".into())).unwrap();
+        assert!(matches!(
+            bus.try_recv().unwrap(),
+            Event::InventoryFailed(Some(3), _)
+        ));
+        assert!(matches!(bus.try_recv().unwrap(), Event::TabsFailed(3, _)));
+        assert!(bus.try_recv().is_err());
     }
 }

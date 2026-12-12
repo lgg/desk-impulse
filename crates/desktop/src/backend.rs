@@ -104,7 +104,10 @@ fn native_move(
 struct BrowserUndo {
     tab: TabId,
     original: bridge::BrowserLayoutSnapshot,
-    applied: Rect,
+    applied: Option<Rect>,
+    // A known planned or previous guard may be reacquired by exact observation.
+    // Unknown transport outcomes have no authorization to move arbitrary bounds.
+    retry_guard: Option<Rect>,
 }
 impl BrowserUndo {
     fn from_change(
@@ -118,8 +121,77 @@ impl BrowserUndo {
         Some(Self {
             tab,
             original,
-            applied: change.bounds,
+            applied: Some(change.bounds),
+            retry_guard: None,
         })
+    }
+    fn unknown(
+        tab: TabId,
+        original: bridge::BrowserLayoutSnapshot,
+        retry_guard: Option<Rect>,
+    ) -> Self {
+        Self {
+            tab,
+            original,
+            applied: None,
+            retry_guard,
+        }
+    }
+    fn reconcile(&mut self, snapshot: &bridge::BrowserLayoutSnapshot) -> bool {
+        if snapshot.bounds == self.original.bounds
+            && snapshot.display == self.original.display
+            && snapshot.work == self.original.work
+        {
+            return true;
+        }
+        if self.retry_guard == Some(snapshot.bounds) {
+            self.applied = Some(snapshot.bounds);
+            self.retry_guard = None;
+        }
+        false
+    }
+    fn restore(&mut self, displays: &[Display], c: &Control<'_>) -> (bool, bool) {
+        let Ok(endpoint) = bridge::layout_endpoint(&self.tab, c) else {
+            return (false, false);
+        };
+        if self.applied.is_none() {
+            let Ok(snapshot) = bridge::layout_snapshot(&endpoint, &self.tab, displays, c) else {
+                return (false, false);
+            };
+            if self.reconcile(&snapshot) {
+                return (true, false);
+            }
+        }
+        let Some(expected) = self.applied else {
+            return (false, false);
+        };
+        if !win::displays().is_ok_and(|current| same_display_topology(displays, &current)) {
+            return (false, false);
+        }
+        match bridge::layout_set(
+            &endpoint,
+            &self.tab,
+            bridge::BrowserLayoutMutation {
+                displays,
+                target: &self.original.display,
+                expected,
+                cell: None,
+                restore: Some(&self.original),
+            },
+            c,
+        ) {
+            Ok(bridge::BrowserLayoutResult::Observed(actual)) => {
+                let progress = actual.bounds != expected;
+                self.applied = Some(actual.bounds);
+                (actual.matched, progress)
+            }
+            Ok(bridge::BrowserLayoutResult::Rejected) => (false, false),
+            Ok(bridge::BrowserLayoutResult::Unknown(_)) | Err(_) => {
+                self.applied = None;
+                self.retry_guard = Some(expected);
+                (false, false)
+            }
+        }
     }
 }
 enum PreparedLayout {
@@ -142,6 +214,15 @@ fn named(displays: &[Display], id: &str) -> Result<Display> {
     ensure!(ds.next().is_none(), "Display identity is ambiguous");
     Ok(d.clone())
 }
+fn captured_target(displays: &[Display], captured: Option<&Display>) -> Result<Display> {
+    let captured = captured.ok_or_else(|| anyhow!("Captured display unavailable or changed"))?;
+    let current = named(displays, &captured.id)?;
+    ensure!(
+        &current == captured,
+        "Captured display changed before action"
+    );
+    Ok(current)
+}
 fn target(
     displays: &[Display],
     t: &DisplayTarget,
@@ -150,20 +231,8 @@ fn target(
 ) -> Result<Display> {
     match t {
         DisplayTarget::Named(id) => named(displays, id),
-        DisplayTarget::Cursor => named(
-            displays,
-            &ctx.cursor_display
-                .as_ref()
-                .ok_or_else(|| anyhow!("Cursor display missing"))?
-                .id,
-        ),
-        DisplayTarget::Foreground => named(
-            displays,
-            &ctx.foreground_display
-                .as_ref()
-                .ok_or_else(|| anyhow!("Foreground display missing"))?
-                .id,
-        ),
+        DisplayTarget::Cursor => captured_target(displays, ctx.cursor_display.as_ref()),
+        DisplayTarget::Foreground => captured_target(displays, ctx.foreground_display.as_ref()),
         DisplayTarget::Existing => named(
             displays,
             &w.ok_or_else(|| anyhow!("Existing window required"))?
@@ -226,19 +295,24 @@ fn basename(s: &str) -> String {
         .to_string_lossy()
         .to_lowercase()
 }
-fn matches(w: &Window, exe: &str, elevated: bool) -> bool {
-    let candidate = basename(&w.executable);
-    let wanted = basename(exe);
-    if Path::new(exe)
-        .parent()
-        .is_some_and(|p| !p.as_os_str().is_empty())
-    {
-        return w.elevated == Some(elevated) && w.executable.eq_ignore_ascii_case(exe);
+fn exact_image_path(a: &Path, b: &Path) -> bool {
+    if !a.is_absolute() || !b.is_absolute() {
+        return false;
     }
-    w.elevated == Some(elevated)
-        && (candidate == wanted
-            || (!wanted.contains('.') && candidate == format!("{wanted}.exe"))
-            || (matches!(wanted.as_str(), "wt" | "wt.exe") && candidate == "windowsterminal.exe"))
+    if a.to_string_lossy()
+        .eq_ignore_ascii_case(&b.to_string_lossy())
+    {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy()),
+        _ => false,
+    }
+}
+fn matches_resolved(w: &Window, path: &Path, elevated: bool) -> bool {
+    w.elevated == Some(elevated) && exact_image_path(Path::new(&w.executable), path)
 }
 fn layout_status(confirmed: usize, failures: usize) -> Status {
     if failures == 0 {
@@ -271,6 +345,17 @@ fn existing_placement(
     effect: win::FocusEffect,
 ) -> Option<&Placement> {
     placement.filter(|p| p.move_existing && effect == win::FocusEffect::Activated)
+}
+fn focus_partial(w: &Window, code: DiagnosticCode) -> Outcome {
+    let mut out = Outcome::new(
+        Status::Partial,
+        "Window restored but foreground activation not verified",
+    )
+    .with_diagnostic(code);
+    if win::valid(&w.id) {
+        out = out.with_output(Output::Window(w.id.clone()));
+    }
+    out
 }
 fn window_placement_partial(w: &Window) -> Outcome {
     let mut out = Outcome::new(
@@ -387,7 +472,7 @@ fn unique_launched_window(
     let mut candidates = candidates.into_iter().filter(|w| {
         w.id.pid == pid
             && w.id.started == started
-            && matches(w, exe, elevated)
+            && matches_resolved(w, Path::new(exe), elevated)
             && !before.iter().any(|b| b.id == w.id)
             && live(&w.id)
     });
@@ -631,6 +716,7 @@ impl Windows {
         let mut undo = Vec::new();
         let mut verified = Vec::new();
         let mut failed = 0;
+        let mut unknown = 0;
         for (window, cell) in prepared.into_iter().zip(cells) {
             if c.check().is_err() {
                 break;
@@ -670,8 +756,11 @@ impl Windows {
                         c,
                     );
                     match result {
-                        Ok(applied) => {
-                            if applied.matched {
+                        Ok(bridge::BrowserLayoutResult::Observed(applied)) => {
+                            if applied.matched
+                                && win::displays()
+                                    .is_ok_and(|current| same_display_topology(&displays, &current))
+                            {
                                 verified.push(LayoutWindow::Browser(tab.clone()));
                             } else {
                                 failed += 1;
@@ -680,7 +769,31 @@ impl Windows {
                                 undo.push(UndoEntry::Browser(Box::new(entry)));
                             }
                         }
-                        Err(_) => failed += 1,
+                        Ok(bridge::BrowserLayoutResult::Rejected) => failed += 1,
+                        uncertain => {
+                            let guard = match uncertain {
+                                Ok(bridge::BrowserLayoutResult::Unknown(guard)) => guard,
+                                _ => None,
+                            };
+                            let mut entry = BrowserUndo::unknown(tab, original, guard);
+                            // A fresh exact snapshot is safe; another mutation is not.
+                            let resolved =
+                                bridge::layout_snapshot(&endpoint, &entry.tab, &displays, c)
+                                    .ok()
+                                    .filter(|_| {
+                                        win::displays().is_ok_and(|current| {
+                                            same_display_topology(&displays, &current)
+                                        })
+                                    })
+                                    .is_some_and(|snapshot| entry.reconcile(&snapshot));
+                            if !resolved {
+                                if entry.applied.is_none() {
+                                    unknown += 1;
+                                }
+                                undo.push(UndoEntry::Browser(Box::new(entry)));
+                            }
+                            failed += 1;
+                        }
                     }
                 }
             }
@@ -694,16 +807,19 @@ impl Windows {
                 Status::Success
             }
         });
-        let changed = undo.len();
+        let changed = undo.len().saturating_sub(unknown);
         self.commit_undo(displays, undo);
-        Ok(Outcome::new(
+        let mut outcome = Outcome::new(
             status,
             format!(
-                "{} verified; {changed} changed; {failed} failed",
+                "{} verified; {changed} changed; {failed} failed; {unknown} unverified effects retained for Undo",
                 verified.len()
             ),
-        )
-        .with_output(Output::Layout(verified)))
+        ).with_output(Output::Layout(verified));
+        if unknown > 0 {
+            outcome = outcome.with_diagnostic(DiagnosticCode::LayoutOutcomeUnknown);
+        }
+        Ok(outcome)
     }
     fn perform(
         &mut self,
@@ -731,6 +847,13 @@ impl Windows {
             } => {
                 let w = selected(window, ctx, o)?;
                 let effect = win::focus(&w.id, *toggle, c)?;
+                if effect == win::FocusEffect::RestoredWithoutActivation {
+                    interrupted(c)?;
+                    return Ok(focus_partial(
+                        &w,
+                        DiagnosticCode::WindowRestoredFocusUnverified,
+                    ));
+                }
                 if let Some(p) = existing_placement(placement.as_ref(), effect) {
                     if move_near(&w, p, ctx, c).is_err() {
                         interrupted(c)?;
@@ -750,10 +873,21 @@ impl Windows {
                 // Custom argument lists are preserved, but reuse still needs
                 // the same exact package identity as a default launch.
                 let recipe = crate::terminal_recipe::Recipe::resolve(executable, &[]);
+                let bare_alias =
+                    matches!(executable.to_ascii_lowercase().as_str(), "wt" | "wt.exe");
                 ensure!(
-                    !crate::terminal::default_recipe(executable, &[]) || recipe.is_some(),
-                    "Windows Terminal alias or registered package could not be verified"
+                    !bare_alias || recipe.is_some(),
+                    "Windows Terminal alias could not be verified"
                 );
+                // Unpackaged Terminal is a direct launch, not a cooperative
+                // registered recipe. Never guess a host from a bare basename.
+                let direct_terminal =
+                    recipe.is_none() && basename(executable) == "windowsterminal.exe";
+                let direct_path = if recipe.is_none() {
+                    win::resolve_application_image(executable)?
+                } else {
+                    None
+                };
                 ensure!(
                     recipe
                         .as_ref()
@@ -767,7 +901,9 @@ impl Windows {
                         Some(recipe) => {
                             w.elevated == Some(*elevated) && recipe.matches_host(&w.executable)
                         }
-                        None => matches(w, executable, *elevated),
+                        None => direct_path
+                            .as_ref()
+                            .is_some_and(|path| matches_resolved(w, path, *elevated)),
                     });
                     if let Some(w) = found {
                         ensure!(
@@ -777,6 +913,13 @@ impl Windows {
                             "Terminal alias changed before reuse"
                         );
                         let effect = win::focus(&w.id, *mode == LaunchMode::Toggle, c)?;
+                        if effect == win::FocusEffect::RestoredWithoutActivation {
+                            interrupted(c)?;
+                            return Ok(focus_partial(
+                                w,
+                                DiagnosticCode::WindowRestoredFocusUnverified,
+                            ));
+                        }
                         if let Some(p) = existing_placement(placement.as_ref(), effect) {
                             if move_near(w, p, ctx, c).is_err() {
                                 interrupted(c)?;
@@ -805,9 +948,11 @@ impl Windows {
                 let launch_args = probe
                     .as_ref()
                     .map_or(args.as_slice(), |probe| probe.args.as_slice());
-                let launch_executable = recipe
-                    .as_ref()
-                    .map_or(executable.as_str(), |recipe| recipe.executable.as_str());
+                let resolved_launch = direct_path.as_ref().map(|path| path.to_string_lossy());
+                let launch_executable = recipe.as_ref().map_or_else(
+                    || resolved_launch.as_deref().unwrap_or(executable.as_str()),
+                    |recipe| recipe.executable.as_str(),
+                );
                 ensure!(
                     recipe
                         .as_ref()
@@ -825,11 +970,35 @@ impl Windows {
                         );
                         Ok(window)
                     }),
-                    (None, Some(process)) => {
-                        let expected = recipe
-                            .as_ref()
-                            .map_or(executable.as_str(), |recipe| recipe.host_image());
-                        correlate(&before, &process, expected, *elevated, c).and_then(|window| {
+                    (None, Some(process)) => (|| -> Result<Window> {
+                        let actual_image = win::process_image(process.handle());
+                        let expected = match recipe.as_ref() {
+                            Some(recipe) => recipe.host_image().to_owned(),
+                            None => {
+                                let actual = actual_image.as_ref().ok_or_else(|| {
+                                    anyhow!("Direct process image could not be verified")
+                                })?;
+                                ensure!(
+                                    actual.is_absolute(),
+                                    "Direct process image is not absolute"
+                                );
+                                if let Some(resolved) = &direct_path {
+                                    ensure!(
+                                        exact_image_path(actual, resolved),
+                                        "Launched image differs from selected executable"
+                                    );
+                                }
+                                if direct_terminal {
+                                    ensure!(
+                                        basename(&actual.to_string_lossy())
+                                            == "windowsterminal.exe",
+                                        "Direct Terminal process image could not be verified"
+                                    );
+                                }
+                                actual.to_string_lossy().into_owned()
+                            }
+                        };
+                        correlate(&before, &process, &expected, *elevated, c).and_then(|window| {
                             ensure!(
                                 recipe
                                     .as_ref()
@@ -838,7 +1007,7 @@ impl Windows {
                             );
                             Ok(window)
                         })
-                    }
+                    })(),
                     (None, None) => Err(anyhow!("Application launched without observable process")),
                 };
                 let w = match result {
@@ -858,7 +1027,7 @@ impl Windows {
                         return Ok(window_placement_partial(&w));
                     }
                 }
-                if win::focus(&w.id, false, c).is_err() {
+                if !matches!(win::focus(&w.id, false, c), Ok(win::FocusEffect::Activated)) {
                     interrupted(c)?;
                     let mut out = Outcome::new(
                         Status::Partial,
@@ -1181,33 +1350,11 @@ impl Windows {
                                 (false, false)
                             }
                         }
-                        UndoEntry::Browser(entry) => {
-                            let result = (|| -> Result<bridge::BrowserLayoutChange> {
-                                interrupted(c)?;
-                                let endpoint = bridge::layout_endpoint(&entry.tab, c)?;
-                                bridge::layout_set(
-                                    &endpoint,
-                                    &entry.tab,
-                                    bridge::BrowserLayoutMutation {
-                                        displays: &displays,
-                                        target: &entry.original.display,
-                                        expected: entry.applied,
-                                        cell: None,
-                                        restore: Some(&entry.original),
-                                    },
-                                    c,
-                                )
-                            })();
-                            if let Ok(actual) = result {
-                                let progress = actual.bounds != entry.applied;
-                                entry.applied = actual.bounds;
-                                (actual.matched, progress)
-                            } else {
-                                (false, false)
-                            }
-                        }
+                        UndoEntry::Browser(entry) => entry.restore(&displays, c),
                     };
-                    if complete {
+                    let topology_verified = win::displays()
+                        .is_ok_and(|current| same_display_topology(&displays, &current));
+                    if complete && topology_verified {
                         restored += 1;
                     } else {
                         if progress {
@@ -1218,16 +1365,24 @@ impl Windows {
                 }
                 remaining.reverse();
                 let count = remaining.len();
+                let unknown = remaining.iter().filter(|entry|
+                    matches!(entry, UndoEntry::Browser(entry) if entry.applied.is_none())).count();
                 batch.entries = remaining;
                 if count == 0 {
                     self.undo = None;
                 }
-                Ok(Outcome::new(
-                    c.check()
-                        .err()
-                        .unwrap_or(layout_status(restored + changed, count)),
-                    format!("{restored} restored; {count} remaining"),
-                ))
+                let mut outcome = Outcome::new(
+                    c.check().err().unwrap_or(if unknown > 0 {
+                        Status::Partial
+                    } else {
+                        layout_status(restored + changed, count)
+                    }),
+                    format!("{restored} restored; {count} remaining; {unknown} unverified"),
+                );
+                if unknown > 0 {
+                    outcome = outcome.with_diagnostic(DiagnosticCode::LayoutOutcomeUnknown);
+                }
+                Ok(outcome)
             }
             Action::Workflow { .. } => bail!("Workflow must run through action engine"),
         }
@@ -1395,16 +1550,32 @@ mod cursor_placement_tests {
 mod mixed_workflow_tests {
     use super::*;
     #[test]
-    fn terminal_alias_reuses_verified_host_at_requested_elevation() {
+    fn direct_image_requires_exact_path_and_elevation() {
         let w = Window {
-            executable: "WindowsTerminal.exe".into(),
+            executable: r"C:\terminal\WindowsTerminal.exe".into(),
             elevated: Some(false),
             ..Default::default()
         };
-        assert!(matches(&w, "wt", false));
-        assert!(matches(&w, "wt.exe", false));
-        assert!(!matches(&w, "wt", true));
-        assert!(!matches(&w, "C:/other/wt.exe", false));
+        assert!(matches_resolved(
+            &w,
+            Path::new(r"C:\terminal\WindowsTerminal.exe"),
+            false
+        ));
+        assert!(!matches_resolved(
+            &w,
+            Path::new("WindowsTerminal.exe"),
+            false
+        ));
+        assert!(!matches_resolved(
+            &w,
+            Path::new(r"C:\terminal\WindowsTerminal.exe"),
+            true
+        ));
+        assert!(!matches_resolved(
+            &w,
+            Path::new(r"C:\other\WindowsTerminal.exe"),
+            false
+        ));
     }
     #[test]
     fn direct_launch_ignores_existing_and_unrelated_process_windows() {
@@ -1415,7 +1586,7 @@ mod mixed_workflow_tests {
                 started: 30,
                 generation: 1,
             },
-            executable: "WindowsTerminal.exe".into(),
+            executable: r"C:\terminal\WindowsTerminal.exe".into(),
             elevated: Some(false),
             ..Default::default()
         };
@@ -1431,7 +1602,7 @@ mod mixed_workflow_tests {
             std::slice::from_ref(&old),
             vec![old.clone(), unrelated, stale, dead, w.clone()],
             (20, 30),
-            "wt.exe",
+            r"C:\terminal\WindowsTerminal.exe",
             false,
             |id| id.handle != 12,
         )
@@ -1440,10 +1611,15 @@ mod mixed_workflow_tests {
         assert_eq!(result.id, w.id);
         let mut second = w.clone();
         second.id.handle = 13;
-        assert!(
-            unique_launched_window(&[], vec![w, second], (20, 30), "wt.exe", false, |_| true,)
-                .is_err()
-        );
+        assert!(unique_launched_window(
+            &[],
+            vec![w, second],
+            (20, 30),
+            r"C:\terminal\WindowsTerminal.exe",
+            false,
+            |_| true,
+        )
+        .is_err());
     }
     #[test]
     fn layout_topology_rejects_changed_geometry_and_duplicate_displays() {
@@ -1565,7 +1741,7 @@ mod browser_partial_undo_tests {
         };
         let entry = BrowserUndo::from_change(tab.clone(), original.clone(), &change).unwrap();
         assert_eq!(entry.original.bounds, bounds);
-        assert_eq!(entry.applied, change.bounds);
+        assert_eq!(entry.applied, Some(change.bounds));
         assert!(!change.matched);
         let unchanged = bridge::BrowserLayoutChange { bounds, ..change };
         assert!(BrowserUndo::from_change(tab, original, &unchanged).is_none());
@@ -1916,5 +2092,108 @@ mod recovered_audit_regressions {
             .redacted()
             .message
             .contains("completion could not be verified"));
+    }
+}
+
+#[cfg(test)]
+mod post_mutation_topology_regressions {
+    use super::*;
+    #[test]
+    fn identical_coordinates_do_not_prove_same_display_identity() {
+        let before = Display {
+            id: "display-a".into(),
+            ..Default::default()
+        };
+        let after = Display {
+            id: "display-b".into(),
+            ..before.clone()
+        };
+        assert!(!same_display_topology(&[before], &[after]));
+    }
+}
+
+#[cfg(test)]
+mod executable_identity_regressions {
+    use super::*;
+    #[test]
+    fn reuse_requires_exact_absolute_image_and_elevation() {
+        let w = Window {
+            executable: r"C:\install-a\example.exe".into(),
+            elevated: Some(false),
+            ..Default::default()
+        };
+        assert!(matches_resolved(
+            &w,
+            Path::new(r"c:\install-a\EXAMPLE.exe"),
+            false
+        ));
+        assert!(!matches_resolved(
+            &w,
+            Path::new(r"C:\install-b\example.exe"),
+            false
+        ));
+        assert!(!matches_resolved(&w, Path::new("example.exe"), false));
+        assert!(!matches_resolved(
+            &w,
+            Path::new(r"C:\install-a\example.exe"),
+            true
+        ));
+    }
+}
+
+#[cfg(test)]
+mod unknown_browser_undo_regressions {
+    use super::*;
+    #[test]
+    fn unknown_mutation_never_authorizes_arbitrary_observed_geometry() {
+        let original = bridge::BrowserLayoutSnapshot {
+            tab: TabId {
+                profile: "test".into(),
+                session: "session".into(),
+                tab: 1,
+                window: 2,
+                url: "https://example.com/".into(),
+                window_bounds: None,
+                focused: false,
+                created_window: false,
+            },
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                w: 800,
+                h: 600,
+            },
+            display: "monitor".into(),
+            work: Rect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080,
+            },
+        };
+        let expected = Rect {
+            x: 200,
+            ..original.bounds
+        };
+        let other = bridge::BrowserLayoutSnapshot {
+            bounds: Rect {
+                x: 400,
+                ..original.bounds
+            },
+            ..original.clone()
+        };
+        let mut unknown = BrowserUndo::unknown(original.tab.clone(), original.clone(), None);
+        assert!(!unknown.reconcile(&other));
+        assert!(unknown.applied.is_none());
+        let mut known =
+            BrowserUndo::unknown(original.tab.clone(), original.clone(), Some(expected));
+        assert!(!known.reconcile(&other));
+        assert!(known.applied.is_none());
+        assert!(!known.reconcile(&bridge::BrowserLayoutSnapshot {
+            bounds: expected,
+            ..original.clone()
+        }));
+        assert_eq!(known.applied, Some(expected));
+        assert!(unknown.reconcile(&original));
     }
 }

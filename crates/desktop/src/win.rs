@@ -603,6 +603,15 @@ fn complete_displays(completed: bool, list: Vec<Display>) -> Result<Vec<Display>
     );
     Ok(list)
 }
+type DisplaySnapshot = std::sync::Arc<Vec<Display>>;
+static DISPLAY_SNAPSHOT: OnceLock<std::sync::RwLock<Option<DisplaySnapshot>>> = OnceLock::new();
+fn display_snapshot() -> Option<std::sync::Arc<Vec<Display>>> {
+    DISPLAY_SNAPSHOT
+        .get_or_init(Default::default)
+        .try_read()
+        .ok()?
+        .clone()
+}
 pub fn displays() -> Result<Vec<Display>> {
     struct Scan {
         paths: PhysicalPaths,
@@ -630,7 +639,11 @@ pub fn displays() -> Result<Vec<Display>> {
         before == physical_paths().ok(),
         "Active display paths changed during enumeration"
     );
-    complete_displays(completed != 0, scan.displays)
+    let complete = complete_displays(completed != 0, scan.displays)?;
+    if let Ok(mut cached) = DISPLAY_SNAPSHOT.get_or_init(Default::default).write() {
+        *cached = Some(std::sync::Arc::new(complete.clone()));
+    }
+    Ok(complete)
 }
 fn display_of_with(hwnd: Hwnd, paths: &PhysicalPaths) -> Option<Display> {
     if hwnd == 0 {
@@ -997,6 +1010,19 @@ fn show_checked(
 pub enum FocusEffect {
     Activated,
     Minimized,
+    RestoredWithoutActivation,
+}
+
+fn focus_denied_effect(
+    restored: bool,
+    still_live: bool,
+    still_restored: bool,
+) -> Result<FocusEffect> {
+    if restored && still_live && still_restored {
+        Ok(FocusEffect::RestoredWithoutActivation)
+    } else {
+        bail!("Windows refused foreground activation")
+    }
 }
 pub fn focus(
     id: &WindowId,
@@ -1019,7 +1045,8 @@ pub fn focus(
             }
             bail!("Window did not minimize")
         }
-        if IsIconic(h) != 0 {
+        let was_iconic = IsIconic(h) != 0;
+        if was_iconic {
             show_checked(id, 9, c)?;
             for _ in 0..15 {
                 native_check(c)?;
@@ -1035,10 +1062,10 @@ pub fn focus(
         if GetForegroundWindow() == h {
             return Ok(FocusEffect::Activated);
         }
-        ensure!(
-            SetForegroundWindow(h) != 0,
-            "Windows refused foreground activation"
-        );
+        if SetForegroundWindow(h) == 0 {
+            native_check(c)?;
+            return focus_denied_effect(was_iconic, valid(id), IsIconic(h) == 0);
+        }
         for _ in 0..15 {
             native_check(c)?;
             if GetForegroundWindow() == h && valid(id) {
@@ -1046,7 +1073,8 @@ pub fn focus(
             }
             std::thread::sleep(Duration::from_millis(15));
         }
-        bail!("Windows refused foreground activation")
+        native_check(c)?;
+        focus_denied_effect(was_iconic, valid(id), IsIconic(h) == 0)
     }
 }
 pub fn placement_matches(actual: Rect, expected: Rect, resize: bool) -> bool {
@@ -1562,8 +1590,15 @@ pub fn system_dark() -> bool {
     };
     rc == 0 && value == 0
 }
-pub fn identify_displays() -> Result<()> {
-    let displays = displays()?;
+fn identify_plan<'a>(expected: &'a [Display], current: &[Display]) -> Result<&'a [Display]> {
+    ensure!(
+        crate::backend::same_display_topology(expected, current),
+        "Display topology changed before identification"
+    );
+    Ok(expected)
+}
+pub fn identify_displays(expected: &[Display]) -> Result<()> {
+    let displays = identify_plan(expected, &displays()?)?;
     let mut overlays = Vec::new();
     let font = unsafe {
         CreateFontW(
@@ -1612,7 +1647,18 @@ pub fn identify_displays() -> Result<()> {
         }
     }
     let end = std::time::Instant::now() + Duration::from_secs(2);
+    let mut topology_valid = true;
+    let mut next_check = std::time::Instant::now();
     while std::time::Instant::now() < end {
+        if std::time::Instant::now() >= next_check {
+            if !self::displays()
+                .is_ok_and(|current| crate::backend::same_display_topology(displays, &current))
+            {
+                topology_valid = false;
+                break;
+            }
+            next_check = std::time::Instant::now() + Duration::from_millis(150);
+        }
         let mut msg = Msg::default();
         unsafe {
             while PeekMessageW(&mut msg, 0, 0, 0, 1) != 0 {
@@ -1633,6 +1679,10 @@ pub fn identify_displays() -> Result<()> {
             DeleteObject(font);
         }
     }
+    ensure!(
+        topology_valid && crate::backend::same_display_topology(displays, &self::displays()?),
+        "Display topology changed during identification"
+    );
     ensure!(count == displays.len(), "Some display overlays failed");
     Ok(())
 }
@@ -1836,6 +1886,42 @@ pub fn resolve_executable(exe: &str) -> Result<std::path::PathBuf> {
     }
     Ok(path)
 }
+#[link(name = "kernel32")]
+extern "system" {
+    fn SearchPathW(
+        path: *const u16,
+        file: *const u16,
+        extension: *const u16,
+        capacity: u32,
+        buffer: *mut u16,
+        file_part: *mut *mut u16,
+    ) -> u32;
+}
+pub fn resolve_application_image(exe: &str) -> Result<Option<std::path::PathBuf>> {
+    let path = resolve_executable(exe)?;
+    if path.is_absolute() || path.components().count() > 1 {
+        let path = std::path::absolute(path)?;
+        return Ok(path.is_file().then_some(path));
+    }
+    let file = wide(path.as_os_str());
+    let extension = wide(".exe");
+    let mut buffer = vec![0u16; 32768];
+    let len = unsafe {
+        SearchPathW(
+            std::ptr::null(),
+            file.as_ptr(),
+            extension.as_ptr(),
+            buffer.len() as u32,
+            buffer.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    } as usize;
+    if len == 0 || len >= buffer.len() {
+        return Ok(None);
+    }
+    let resolved = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len]));
+    Ok((resolved.is_absolute() && resolved.is_file()).then_some(resolved))
+}
 pub fn snapshot_external(source: &str) -> InvocationContext {
     let mut ctx = snapshot(source);
     if ctx
@@ -1920,9 +2006,42 @@ pub fn seed_foreground() {
     foreground_event(0, 3, unsafe { GetForegroundWindow() }, 0, 0, 0, 0);
 }
 
+fn captured_display(monitor: Handle, topology: &[Display]) -> Option<Display> {
+    if monitor == 0 {
+        return None;
+    }
+    let mut info: MonitorInfo = unsafe { std::mem::zeroed() };
+    info.size = std::mem::size_of::<MonitorInfo>() as u32;
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return None;
+    }
+    let label = string(&info.device);
+    let mut matched = topology.iter().filter(|d| {
+        d.label == label
+            && d.area == Rect::from(info.monitor)
+            && d.work == Rect::from(info.work)
+            && d.primary == (info.flags & 1 != 0)
+            && !d.id.starts_with("session:")
+    });
+    let chosen = matched.next()?;
+    matched.next().is_none().then(|| chosen.clone())
+}
+fn confirmed_capture(
+    captured: Option<Display>,
+    topology: Option<&[Display]>,
+    current: &[Display],
+) -> Option<Display> {
+    let captured = captured?;
+    let topology = topology?;
+    (crate::backend::same_display_topology(topology, current)
+        && current.iter().filter(|d| *d == &captured).count() == 1)
+        .then_some(captured)
+}
 pub struct UiInvocation {
     cursor: [i32; 2],
-    cursor_monitor: Handle,
+    topology: Option<std::sync::Arc<Vec<Display>>>,
+    cursor_display: Option<Display>,
+    foreground_display: Option<Display>,
     foreground: Option<WindowId>,
     timestamp_ms: u64,
     source: String,
@@ -1955,11 +2074,22 @@ pub fn capture_invocation(source: &str) -> UiInvocation {
                 pid == unsafe { GetCurrentProcessId() } || id.handle == hwnd as u64 && id.pid == pid
             })
     };
+    let topology = display_snapshot();
+    let cursor_monitor = cursor_monitor_with(point, cursor_available, |point| unsafe {
+        MonitorFromPoint(point, 2)
+    });
+    let cursor_display = topology
+        .as_ref()
+        .and_then(|d| captured_display(cursor_monitor, d));
+    let foreground_display = topology.as_ref().and_then(|d| {
+        let id = foreground.as_ref()?;
+        captured_display(unsafe { MonitorFromWindow(id.handle as Hwnd, 0) }, d)
+    });
     UiInvocation {
         cursor: [point.x, point.y],
-        cursor_monitor: cursor_monitor_with(point, cursor_available, |point| unsafe {
-            MonitorFromPoint(point, 2)
-        }),
+        topology,
+        cursor_display,
+        foreground_display,
         foreground,
         timestamp_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1980,15 +2110,16 @@ fn resolve_ui_invocation_with(
         return None;
     }
     let foreground = seed.foreground.take().filter(valid);
-    let paths = physical_paths().unwrap_or_default();
-    let foreground_display = foreground
-        .as_ref()
-        .and_then(|id| display_of_with(id.handle as Hwnd, &paths));
-    let cursor_display = if seed.cursor_monitor == 0 {
-        None
+    // Resolve only against the captured display; never query the foreground
+    // window's current monitor after queueing. Refresh the cache for the next invocation.
+    let current = displays().unwrap_or_default();
+    let topology = seed.topology.as_ref().map(|d| d.as_slice());
+    let foreground_display = if foreground.is_some() {
+        confirmed_capture(seed.foreground_display.clone(), topology, &current)
     } else {
-        monitor_info(seed.cursor_monitor, &paths)
+        None
     };
+    let cursor_display = confirmed_capture(seed.cursor_display.clone(), topology, &current);
     if expired(&seed) {
         return None;
     }
@@ -2391,7 +2522,9 @@ mod generation_bound_tests {
     fn invocation_seed(captured: std::time::Instant) -> UiInvocation {
         UiInvocation {
             cursor: [12, 34],
-            cursor_monitor: 0,
+            topology: None,
+            cursor_display: None,
+            foreground_display: None,
             foreground: None,
             timestamp_ms: 42,
             source: "ui".into(),
@@ -2565,5 +2698,70 @@ mod monitor_identity_regression {
         paths.insert("SECOND".into(), vec!["MONITOR".into()]);
         assert_eq!(unique_physical_id(&paths, "SOURCE"), None);
         assert_eq!(unique_physical_id(&PhysicalPaths::new(), "SOURCE"), None);
+    }
+}
+
+#[cfg(test)]
+mod focus_denial_regressions {
+    use super::*;
+    #[test]
+    fn only_observed_live_restoration_is_partial() {
+        assert_eq!(
+            focus_denied_effect(true, true, true).unwrap(),
+            FocusEffect::RestoredWithoutActivation
+        );
+        for (restored, live, state) in [
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            assert!(focus_denied_effect(restored, live, state).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod captured_display_regressions {
+    use super::*;
+    #[test]
+    fn captured_monitor_is_retained_and_changed_topology_is_rejected() {
+        let a = Display {
+            id: "a".into(),
+            ..Default::default()
+        };
+        let b = Display {
+            id: "b".into(),
+            ..Default::default()
+        };
+        let before = vec![a.clone(), b.clone()];
+        assert_eq!(
+            confirmed_capture(Some(a.clone()), Some(&before), &[b.clone(), a.clone()]),
+            Some(a.clone())
+        );
+        assert!(confirmed_capture(Some(a.clone()), Some(&before), &[b]).is_none());
+        assert!(confirmed_capture(Some(a), None, &before).is_none());
+    }
+}
+
+#[cfg(test)]
+mod identify_plan_regressions {
+    use super::*;
+    #[test]
+    fn identify_uses_ui_order_and_rejects_changed_membership() {
+        let a = Display {
+            id: "a".into(),
+            ..Default::default()
+        };
+        let b = Display {
+            id: "b".into(),
+            ..Default::default()
+        };
+        let expected = vec![a.clone(), b.clone()];
+        assert_eq!(
+            identify_plan(&expected, &[b.clone(), a.clone()]).unwrap(),
+            expected.as_slice()
+        );
+        assert!(identify_plan(&expected, &[a]).is_err());
+        assert!(identify_plan(std::slice::from_ref(&b), &expected).is_err());
     }
 }

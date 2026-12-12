@@ -623,19 +623,40 @@ pub struct BrowserLayoutMutation<'a> {
     pub cell: Option<desk_impulse_core::geometry::Rect>,
     pub restore: Option<&'a BrowserLayoutSnapshot>,
 }
+pub enum BrowserLayoutResult {
+    Observed(BrowserLayoutChange),
+    Rejected,
+    Unknown(Option<desk_impulse_core::geometry::Rect>),
+}
 pub fn layout_set(
     endpoint: &Endpoint,
     tab: &TabId,
     mutation: BrowserLayoutMutation<'_>,
     c: &Control<'_>,
-) -> Result<BrowserLayoutChange> {
-    let mut result: BrowserLayoutChange = serde_json::from_value(layout_request(
-        endpoint,
-        tab,
-        "layout_set_v2",
-        serde_json::to_value(&mutation)?,
-        c,
-    )?)?;
+) -> Result<BrowserLayoutResult> {
+    let mut payload = serde_json::to_value(&mutation)?;
+    payload["tracked"] = json!(true);
+    let response = layout_request(endpoint, tab, "layout_set_v2", payload, c)?;
+    match response["phase"].as_str() {
+        Some("rejected") => return Ok(BrowserLayoutResult::Rejected),
+        Some("unknown") => {
+            let observed: TabId = serde_json::from_value(response["tab"].clone())?;
+            ensure!(
+                layout_identity_matches(&observed, tab),
+                "Browser layout identity changed"
+            );
+            let desired: Option<desk_impulse_core::geometry::Rect> =
+                serde_json::from_value(response["desired"].clone())?;
+            ensure!(
+                desired.is_none_or(|r| r.valid()),
+                "Invalid planned browser geometry"
+            );
+            return Ok(BrowserLayoutResult::Unknown(desired));
+        }
+        None | Some("observed") => {}
+        _ => bail!("Unknown layout response phase"),
+    }
+    let mut result: BrowserLayoutChange = serde_json::from_value(response)?;
     ensure!(
         layout_identity_matches(&result.tab, tab) && result.bounds.valid(),
         "Invalid browser layout result"
@@ -646,7 +667,7 @@ pub fn layout_set(
     {
         result.matched = false;
     }
-    Ok(result)
+    Ok(BrowserLayoutResult::Observed(result))
 }
 fn request_deadline(body: &Value, now: u64) -> Result<Duration> {
     let expires = body["expires_at_ms"]
@@ -738,7 +759,12 @@ fn manifest_origin(data: &[u8]) -> Result<String> {
     Ok(id.to_owned())
 }
 fn installed_id() -> Result<String> {
-    let file = fs::File::open(user_dir()?.join("native-host.json"))?;
+    let manifest = user_dir()?.join("native-host.json");
+    ensure!(
+        crate::win::registry_read_string(NATIVE_KEY, "")?.as_deref() == Some(manifest.as_os_str()),
+        "Native host registration is absent or not reconciled"
+    );
+    let file = fs::File::open(manifest)?;
     let meta = file.metadata()?;
     ensure!(
         meta.is_file() && meta.len() <= 16 * 1024,
@@ -755,6 +781,64 @@ fn remove_if_present(path: &std::path::Path) -> Result<()> {
         Err(e) => Err(e.into()),
     }
 }
+fn read_native_manifest(path: &std::path::Path) -> Result<Option<Vec<u8>>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() <= 16 * 1024,
+        "Invalid native manifest snapshot"
+    );
+    let mut bytes = Vec::new();
+    file.take(16 * 1024 + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= 16 * 1024,
+        "Native manifest snapshot too large"
+    );
+    Ok(Some(bytes))
+}
+fn stage_native_manifest(dir: &std::path::Path, bytes: &[u8]) -> Result<PathBuf> {
+    let tmp = dir.join(format!("native-host-{}.tmp", token()?));
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp)?;
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(error) = result {
+        remove_if_present(&tmp)?;
+        return Err(error.into());
+    }
+    Ok(tmp)
+}
+#[derive(Debug)]
+pub struct RegistrationIssue(&'static str);
+impl std::fmt::Display for RegistrationIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for RegistrationIssue {}
+fn registration_commit(
+    replace: impl FnOnce() -> Result<()>,
+    publish: impl FnOnce() -> Result<()>,
+    rollback: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    replace()?;
+    if let Err(error) = publish() {
+        if let Err(repair) = rollback() {
+            return Err(anyhow::Error::new(RegistrationIssue("Native host registration rollback incomplete; retry unregister or repair registration")).context(format!("{error}; {repair}")));
+        }
+        return Err(anyhow::Error::new(RegistrationIssue(
+            "Native host registration failed; previous state restored",
+        ))
+        .context(error));
+    }
+    Ok(())
+}
 pub fn register(id: &str) -> Result<()> {
     ensure!(
         valid_extension(id),
@@ -767,29 +851,116 @@ pub fn register(id: &str) -> Result<()> {
         &json!({"name":"space.deskimpulse.bridge","description":"DeskImpulse local browser bridge","path":exe,"type":"stdio","allowed_origins":[format!("chrome-extension://{id}/")]}),
     )?;
     manifest_origin(&bytes)?;
-    let tmp = p.join(format!("native-host-{}.tmp", token()?));
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&tmp)?;
-    let result = (|| -> Result<()> {
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        // Revoke the legacy authority before replacing the sole manifest authority.
-        remove_if_present(&p.join("extension-id.txt"))?;
-        crate::win::registry_set(NATIVE_KEY, None, manifest.as_os_str())?;
-        crate::win::atomic_replace(&tmp, &manifest)
-    })();
+    let previous = read_native_manifest(&manifest)?;
+    let previous_registry = crate::win::registry_read_string(NATIVE_KEY, "")?;
+    let tmp = stage_native_manifest(&p, &bytes)?;
+    let backup = match previous
+        .as_ref()
+        .map(|data| stage_native_manifest(&p, data))
+        .transpose()
+    {
+        Ok(backup) => backup,
+        Err(error) => {
+            remove_if_present(&tmp)?;
+            return Err(error);
+        }
+    };
+    let result = registration_commit(
+        || {
+            // Revoke legacy authority; failed registration must never restore it.
+            remove_if_present(&p.join("extension-id.txt"))?;
+            crate::win::atomic_replace(&tmp, &manifest)
+        },
+        || {
+            ensure!(
+                read_native_manifest(&manifest)?.as_deref() == Some(bytes.as_slice()),
+                "Native manifest publication not verified"
+            );
+            crate::win::registry_set(NATIVE_KEY, None, manifest.as_os_str())?;
+            ensure!(
+                crate::win::registry_read_string(NATIVE_KEY, "")?.as_deref()
+                    == Some(manifest.as_os_str()),
+                "Native registration not verified"
+            );
+            Ok(())
+        },
+        || {
+            let registry = (|| -> Result<()> {
+                match previous_registry.as_deref() {
+                    Some(value) => crate::win::registry_set(NATIVE_KEY, None, value)?,
+                    None => crate::win::registry_delete_value(NATIVE_KEY, "")?,
+                }
+                ensure!(
+                    crate::win::registry_read_string(NATIVE_KEY, "")? == previous_registry,
+                    "Previous registry value not restored"
+                );
+                Ok(())
+            })();
+            let restore = (|| -> Result<()> {
+                if let (Some(backup), Some(previous_bytes)) = (&backup, &previous) {
+                    // Preserve the staged backup until the restore is verified.
+                    let copy = stage_native_manifest(&p, previous_bytes)?;
+                    let replaced = crate::win::atomic_replace(&copy, &manifest);
+                    let cleanup = remove_if_present(&copy);
+                    replaced.and(cleanup)?;
+                    ensure!(
+                        read_native_manifest(&manifest)? == previous,
+                        "Previous manifest not restored"
+                    );
+                    ensure!(backup.is_file(), "Native rollback evidence missing");
+                } else {
+                    remove_if_present(&manifest)?;
+                    ensure!(
+                        read_native_manifest(&manifest)?.is_none(),
+                        "Manifest revocation not verified"
+                    );
+                }
+                Ok(())
+            })();
+            if registry.is_err() || restore.is_err() {
+                // Incomplete rollback must not leave the newly authorized origin active.
+                let revoke = remove_if_present(&manifest);
+                let revoke_registry = crate::win::registry_delete_value(NATIVE_KEY, "");
+                bail!("Registration repair required (registry: {:?}; manifest: {:?}; revoke: {:?}; registry revoke: {:?})",
+                    registry.err(), restore.err(), revoke.err(), revoke_registry.err());
+            }
+            Ok(())
+        },
+    );
     let cleanup = remove_if_present(&tmp);
+    // Keep recovery evidence if publication/rollback could not be verified.
+    if result.is_ok()
+        || (read_native_manifest(&manifest).ok().as_ref() == Some(&previous)
+            && crate::win::registry_read_string(NATIVE_KEY, "")
+                .ok()
+                .as_ref()
+                == Some(&previous_registry))
+    {
+        if let Some(backup) = backup {
+            remove_if_present(&backup)?;
+        }
+    }
     result.and(cleanup)
 }
 pub fn unregister() -> Result<()> {
     let p = user_dir()?;
-    // Remove authorization first; existing hosts check it again before dispatching requests.
-    remove_if_present(&p.join("extension-id.txt"))?;
-    remove_if_present(&p.join("native-host.json"))?;
-    crate::win::registry_delete_key(NATIVE_KEY)
+    // Revocation first; never restore authority after a failed registry cleanup.
+    let legacy = remove_if_present(&p.join("extension-id.txt"));
+    let manifest = p.join("native-host.json");
+    let file = remove_if_present(&manifest);
+    let registry = crate::win::registry_delete_key(NATIVE_KEY);
+    if legacy.is_err()
+        || file.is_err()
+        || registry.is_err()
+        || !read_native_manifest(&manifest).is_ok_and(|value| value.is_none())
+        || !crate::win::registry_read_string(NATIVE_KEY, "").is_ok_and(|value| value.is_none())
+    {
+        return Err(RegistrationIssue(
+            "Native host removal incomplete; retry unregister to reconcile manifest and registry",
+        )
+        .into());
+    }
+    Ok(())
 }
 pub fn native_host(origin: &str) -> Result<()> {
     ensure!(
@@ -1570,5 +1741,42 @@ mod ack_tests {
             .is_err()
         );
         assert!(finish_response(json!({"result":42}), || panic!("malformed response")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod registration_transaction_regressions {
+    use super::*;
+    use std::cell::RefCell;
+    #[test]
+    fn stage_failure_never_changes_registry_and_registry_failure_rolls_back() {
+        let log = RefCell::new(Vec::new());
+        assert!(registration_commit(
+            || {
+                log.borrow_mut().push("replace");
+                bail!("sharing violation")
+            },
+            || panic!("must not publish"),
+            || panic!("must not rollback unchanged state"),
+        )
+        .is_err());
+        assert_eq!(*log.borrow(), vec!["replace"]);
+        log.borrow_mut().clear();
+        assert!(registration_commit(
+            || {
+                log.borrow_mut().push("replace");
+                Ok(())
+            },
+            || {
+                log.borrow_mut().push("publish");
+                bail!("registry failure")
+            },
+            || {
+                log.borrow_mut().push("rollback");
+                Ok(())
+            },
+        )
+        .is_err());
+        assert_eq!(*log.borrow(), vec!["replace", "publish", "rollback"]);
     }
 }
