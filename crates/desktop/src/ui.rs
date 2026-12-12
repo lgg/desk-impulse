@@ -1960,9 +1960,17 @@ impl eframe::App for Desktop {
     }
 }
 
-fn verified_rebind(draft: &Settings, base: &Settings, displays: &[Display], old: &str, new: &str) -> anyhow::Result<Settings> {
-    anyhow::ensure!(draft == base && eligible_rebind(draft, displays, old, new),
-        "Display topology or draft changed; refresh and select again");
+fn verified_rebind(
+    draft: &Settings,
+    base: &Settings,
+    displays: &[Display],
+    old: &str,
+    new: &str,
+) -> anyhow::Result<Settings> {
+    anyhow::ensure!(
+        draft == base && eligible_rebind(draft, displays, old, new),
+        "Display topology or draft changed; refresh and select again"
+    );
     let mut candidate = draft.clone();
     candidate.rebind_display(old, new)?;
     candidate.validate()?;
@@ -2101,10 +2109,16 @@ mod rebind_verification_tests {
     fn rebind_requires_fresh_eligible_inventory_and_unchanged_draft() {
         let mut s = Settings::default();
         s.display_names.insert("old".into(), "Desk".into());
-        let target = Display { id: "new".into(), ..Default::default() };
+        let target = Display {
+            id: "new".into(),
+            ..Default::default()
+        };
         assert!(verified_rebind(&s, &s, &[], "old", "new").is_err());
         let actual = verified_rebind(&s, &s, std::slice::from_ref(&target), "old", "new").unwrap();
-        assert_eq!(actual.display_names.get("new").map(String::as_str), Some("Desk"));
+        assert_eq!(
+            actual.display_names.get("new").map(String::as_str),
+            Some("Desk")
+        );
         let mut changed = s.clone();
         changed.display_names.insert("other".into(), "Other".into());
         assert!(verified_rebind(&changed, &s, &[target], "old", "new").is_err());

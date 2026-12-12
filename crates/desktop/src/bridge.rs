@@ -273,8 +273,11 @@ fn finish_response(reply: Value, acknowledge: impl FnOnce() -> Result<()>) -> Re
     if let Err(error) = acknowledge() {
         eprintln!("DeskImpulse response acknowledgement failed: {}", error);
     }
-    ensure!(reply["ok"].as_bool() == Some(true), "Browser rejected action: {}",
-        reply["error"].as_str().unwrap_or("unknown error"));
+    ensure!(
+        reply["ok"].as_bool() == Some(true),
+        "Browser rejected action: {}",
+        reply["error"].as_str().unwrap_or("unknown error")
+    );
     Ok(reply["result"].clone())
 }
 
@@ -557,13 +560,36 @@ fn layout_request(
 }
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum BrowserWindowState { Normal, Minimized, Maximized, Fullscreen, #[serde(rename = "locked-fullscreen")] LockedFullscreen }
+pub enum BrowserWindowState {
+    Normal,
+    Minimized,
+    Maximized,
+    Fullscreen,
+    #[serde(rename = "locked-fullscreen")]
+    LockedFullscreen,
+}
 
-pub fn layout_state(endpoint: &Endpoint, tab: &TabId, c: &Control<'_>) -> Result<BrowserWindowState> {
+pub fn layout_state(
+    endpoint: &Endpoint,
+    tab: &TabId,
+    c: &Control<'_>,
+) -> Result<BrowserWindowState> {
     #[derive(Deserialize)]
-    struct Observed { tab: TabId, state: BrowserWindowState }
-    let observed: Observed = serde_json::from_value(layout_request(endpoint, tab, "layout_state_v1", Value::Null, c)?)?;
-    ensure!(layout_identity_matches(&observed.tab, tab), "Browser layout identity changed");
+    struct Observed {
+        tab: TabId,
+        state: BrowserWindowState,
+    }
+    let observed: Observed = serde_json::from_value(layout_request(
+        endpoint,
+        tab,
+        "layout_state_v1",
+        Value::Null,
+        c,
+    )?)?;
+    ensure!(
+        layout_identity_matches(&observed.tab, tab),
+        "Browser layout identity changed"
+    );
     Ok(observed.state)
 }
 
@@ -1533,8 +1559,16 @@ mod ack_tests {
     use super::*;
     #[test]
     fn authenticated_result_survives_failed_ack() {
-        assert_eq!(finish_response(json!({"ok":true,"result":42}), || anyhow::bail!("closed")).unwrap(), json!(42));
-        assert!(finish_response(json!({"ok":false,"error":"rejected"}), || anyhow::bail!("closed")).is_err());
+        assert_eq!(
+            finish_response(json!({"ok":true,"result":42}), || anyhow::bail!("closed")).unwrap(),
+            json!(42)
+        );
+        assert!(
+            finish_response(json!({"ok":false,"error":"rejected"}), || anyhow::bail!(
+                "closed"
+            ))
+            .is_err()
+        );
         assert!(finish_response(json!({"result":42}), || panic!("malformed response")).is_err());
     }
 }

@@ -423,7 +423,9 @@ fn replace_hotkeys(
 #[derive(Debug)]
 struct SettingsValidation(String);
 impl std::fmt::Display for SettingsValidation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 impl std::error::Error for SettingsValidation {}
 
@@ -431,7 +433,9 @@ fn safe_control_error(error: &anyhow::Error, fallback: &str) -> String {
     if let Some(validation) = error.downcast_ref::<SettingsValidation>() {
         return validation.to_string();
     }
-    error.downcast_ref::<HotkeyFailure>().map_or_else(|| fallback.to_owned(), ToString::to_string)
+    error
+        .downcast_ref::<HotkeyFailure>()
+        .map_or_else(|| fallback.to_owned(), ToString::to_string)
 }
 fn message_is_newer(message: u32, cutoff: u64, now: u64) -> bool {
     let age = u64::from((now as u32).wrapping_sub(message));
@@ -635,22 +639,37 @@ fn choose_config_with_local(portable: &Path, local: PathBuf) -> Result<PathBuf> 
 }
 fn lock_settings(path: &Path) -> Result<fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
-    let parent = path.parent().ok_or_else(|| anyhow!("Settings parent missing"))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("Settings parent missing"))?;
     fs::create_dir_all(parent)?;
     let parent = fs::canonicalize(parent)?;
-    let path = parent.join(path.file_name().ok_or_else(|| anyhow!("Settings filename missing"))?);
+    let path = parent.join(
+        path.file_name()
+            .ok_or_else(|| anyhow!("Settings filename missing"))?,
+    );
     use std::os::windows::fs::MetadataExt;
-    let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
-        .share_mode(0).custom_flags(0x0020_0000).open(path.with_extension("json.lock"))
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .custom_flags(0x0020_0000)
+        .open(path.with_extension("json.lock"))
         .map_err(|error| anyhow!("Settings are locked or unavailable: {error}"))?;
     let metadata = lock.metadata()?;
-    ensure!(metadata.is_file() && metadata.file_attributes() & 0x400 == 0,
-        "Settings lock must be a regular non-reparse file");
+    ensure!(
+        metadata.is_file() && metadata.file_attributes() & 0x400 == 0,
+        "Settings lock must be a regular non-reparse file"
+    );
     for candidate in [&path, &config::backup_path(&path)] {
         match fs::symlink_metadata(candidate) {
-            Ok(meta) => ensure!(meta.is_file() && meta.file_attributes() & 0x400 == 0,
-                "Settings and backup must be regular non-reparse files"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Ok(meta) => ensure!(
+                meta.is_file() && meta.file_attributes() & 0x400 == 0,
+                "Settings and backup must be regular non-reparse files"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
     }
@@ -766,7 +785,9 @@ fn apply(
     paused: bool,
     path: &Path,
 ) -> Result<()> {
-    candidate.validate().map_err(|error| SettingsValidation(error.to_string()))?;
+    candidate
+        .validate()
+        .map_err(|error| SettingsValidation(error.to_string()))?;
     let previous = settings
         .read()
         .map_err(|_| anyhow!("Settings lock unavailable"))?
@@ -951,56 +972,54 @@ fn inventory_worker(
             }
             _ => "Inventory request failed",
         };
-        let result: Result<Event> = (|| {
-            match job {
-                Job::Scan => {
-                    let displays = win::displays()?;
-                    let windows = win::windows()?;
-                    anyhow::ensure!(
-                        crate::backend::same_display_topology(&displays, &win::displays()?),
-                        "Display topology changed during window inventory"
-                    );
-                    let executables: std::collections::BTreeSet<_> = windows
-                        .iter()
-                        .map(|w| w.executable.as_str())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    let executables: std::collections::BTreeSet<_> =
-                        executables.into_iter().take(256).collect();
-                    icon_cache.retain(|exe, _| executables.contains(exe.as_str()));
-                    for exe in executables {
-                        if shutdown.load(Ordering::Acquire) {
-                            break;
-                        }
-                        icon_cache
-                            .entry(exe.to_owned())
-                            .or_insert_with(|| win::window_icon(exe));
+        let result: Result<Event> = (|| match job {
+            Job::Scan => {
+                let displays = win::displays()?;
+                let windows = win::windows()?;
+                anyhow::ensure!(
+                    crate::backend::same_display_topology(&displays, &win::displays()?),
+                    "Display topology changed during window inventory"
+                );
+                let executables: std::collections::BTreeSet<_> = windows
+                    .iter()
+                    .map(|w| w.executable.as_str())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let executables: std::collections::BTreeSet<_> =
+                    executables.into_iter().take(256).collect();
+                icon_cache.retain(|exe, _| executables.contains(exe.as_str()));
+                for exe in executables {
+                    if shutdown.load(Ordering::Acquire) {
+                        break;
                     }
-                    let icons = icon_cache
-                        .iter()
-                        .filter_map(|(exe, icon)| icon.as_ref().map(|i| (exe.clone(), i.clone())))
-                        .collect();
-                    anyhow::ensure!(
-                        crate::backend::same_display_topology(&displays, &win::displays()?),
-                        "Display topology changed before inventory publication"
-                    );
-                    Ok(Event::Inventory(windows, displays, icons))
+                    icon_cache
+                        .entry(exe.to_owned())
+                        .or_insert_with(|| win::window_icon(exe));
                 }
-                Job::Identify => {
-                    win::identify_displays()?;
-                    Ok(Event::Status("Displays identified".into()))
-                }
-                Job::Tabs => {
-                    let c = Control {
-                        cancelled: &shutdown,
-                        deadline: Instant::now() + Duration::from_secs(15),
-                    };
-                    let tabs = bridge::tabs(&c)?;
-                    Ok(Event::Tabs(tabs))
-                }
-
-                _ => bail!("Unexpected inventory request"),
+                let icons = icon_cache
+                    .iter()
+                    .filter_map(|(exe, icon)| icon.as_ref().map(|i| (exe.clone(), i.clone())))
+                    .collect();
+                anyhow::ensure!(
+                    crate::backend::same_display_topology(&displays, &win::displays()?),
+                    "Display topology changed before inventory publication"
+                );
+                Ok(Event::Inventory(windows, displays, icons))
             }
+            Job::Identify => {
+                win::identify_displays()?;
+                Ok(Event::Status("Displays identified".into()))
+            }
+            Job::Tabs => {
+                let c = Control {
+                    cancelled: &shutdown,
+                    deadline: Instant::now() + Duration::from_secs(15),
+                };
+                let tabs = bridge::tabs(&c)?;
+                Ok(Event::Tabs(tabs))
+            }
+
+            _ => bail!("Unexpected inventory request"),
         })();
         pending.fetch_and(!bit, Ordering::AcqRel);
         let event = result.unwrap_or_else(|_| inventory_failure(bit, failure));
@@ -1463,10 +1482,12 @@ pub fn main() -> Result<()> {
     win::dpi_init();
     // HKCU Run and the user's settings are shared across interactive sessions.
     // Allow one writer per Windows account, regardless of session/logon LUID.
-    let name = format!("Global\\DeskImpulse-v2-{}", crate::security::user_sid_string()?);
-    let mutex = win::Owned(unsafe {
-        win::CreateMutexW(std::ptr::null(), 0, win::wide(name).as_ptr())
-    });
+    let name = format!(
+        "Global\\DeskImpulse-v2-{}",
+        crate::security::user_sid_string()?
+    );
+    let mutex =
+        win::Owned(unsafe { win::CreateMutexW(std::ptr::null(), 0, win::wide(name).as_ptr()) });
     let error = unsafe { win::GetLastError() };
     ensure!(mutex.0 != 0, "Single-instance mutex unavailable");
     if error == 183 {
@@ -2266,7 +2287,8 @@ mod settings_lock_tests {
     use super::*;
     #[test]
     fn portable_settings_lock_is_exclusive_until_owner_drops() {
-        let dir = std::env::temp_dir().join(format!("desk-impulse-lock-{}", bridge::token().unwrap()));
+        let dir =
+            std::env::temp_dir().join(format!("desk-impulse-lock-{}", bridge::token().unwrap()));
         let path = dir.join("settings.json");
         let first = lock_settings(&path).unwrap();
         assert!(lock_settings(&path).is_err());
@@ -2281,8 +2303,14 @@ mod inventory_failure_tests {
     use super::*;
     #[test]
     fn failed_refresh_is_a_typed_invalidation_not_generic_status() {
-        assert!(matches!(inventory_failure(1, "failed"), Event::InventoryFailed(_)));
-        assert!(matches!(inventory_failure(4, "failed"), Event::TabsFailed(_)));
+        assert!(matches!(
+            inventory_failure(1, "failed"),
+            Event::InventoryFailed(_)
+        ));
+        assert!(matches!(
+            inventory_failure(4, "failed"),
+            Event::TabsFailed(_)
+        ));
         assert!(matches!(inventory_failure(2, "failed"), Event::Status(_)));
     }
 }

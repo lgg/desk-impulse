@@ -450,7 +450,9 @@ fn prepare_workflow_outputs<T>(
     let mut result = Vec::new();
     let mut seen = Vec::new();
     for id in &selection.outputs {
-        if result.len() >= selection.count { break; }
+        if result.len() >= selection.count {
+            break;
+        }
         let targets = match outputs.get(id) {
             Some(Output::Window(w)) => vec![LayoutWindow::Native(w.clone())],
             Some(Output::Browser { tab, .. }) => vec![LayoutWindow::Browser(tab.clone())],
@@ -459,7 +461,9 @@ fn prepare_workflow_outputs<T>(
             _ => bail!("Required workflow window output missing"),
         };
         for target in targets {
-            if result.len() >= selection.count { break; }
+            if result.len() >= selection.count {
+                break;
+            }
             let duplicate = seen.iter().any(|existing| match (existing, &target) {
                 (LayoutWindow::Native(a), LayoutWindow::Native(b)) => a == b,
                 (LayoutWindow::Browser(a), LayoutWindow::Browser(b)) => {
@@ -469,14 +473,19 @@ fn prepare_workflow_outputs<T>(
             });
             if !duplicate {
                 seen.push(target.clone());
-                if let Some(value) = prepare(target)? { result.push(value); }
+                if let Some(value) = prepare(target)? {
+                    result.push(value);
+                }
             }
         }
     }
     Ok(result)
 }
 
-fn browser_layout_eligible(state: bridge::BrowserWindowState, include_minimized: bool) -> Result<bool> {
+fn browser_layout_eligible(
+    state: bridge::BrowserWindowState,
+    include_minimized: bool,
+) -> Result<bool> {
     match state {
         bridge::BrowserWindowState::Normal => Ok(true),
         bridge::BrowserWindowState::Minimized if !include_minimized => Ok(false),
@@ -741,9 +750,16 @@ impl Windows {
                 // Custom argument lists are preserved, but reuse still needs
                 // the same exact package identity as a default launch.
                 let recipe = crate::terminal_recipe::Recipe::resolve(executable, &[]);
-                ensure!(!crate::terminal::default_recipe(executable, &[]) || recipe.is_some(),
-                    "Windows Terminal alias or registered package could not be verified");
-                ensure!(recipe.as_ref().is_none_or(|recipe| recipe.alias_unchanged()), "Terminal alias changed before inventory");
+                ensure!(
+                    !crate::terminal::default_recipe(executable, &[]) || recipe.is_some(),
+                    "Windows Terminal alias or registered package could not be verified"
+                );
+                ensure!(
+                    recipe
+                        .as_ref()
+                        .is_none_or(|recipe| recipe.alias_unchanged()),
+                    "Terminal alias changed before inventory"
+                );
                 let before = win::windows()?;
                 if *mode != LaunchMode::AlwaysNew {
                     let mru = win::recent_from(&before);
@@ -754,7 +770,12 @@ impl Windows {
                         None => matches(w, executable, *elevated),
                     });
                     if let Some(w) = found {
-                        ensure!(recipe.as_ref().is_none_or(|recipe| recipe.alias_unchanged()), "Terminal alias changed before reuse");
+                        ensure!(
+                            recipe
+                                .as_ref()
+                                .is_none_or(|recipe| recipe.alias_unchanged()),
+                            "Terminal alias changed before reuse"
+                        );
                         let effect = win::focus(&w.id, *mode == LaunchMode::Toggle, c)?;
                         if let Some(p) = existing_placement(placement.as_ref(), effect) {
                             if move_near(w, p, ctx, c).is_err() {
@@ -787,7 +808,12 @@ impl Windows {
                 let launch_executable = recipe
                     .as_ref()
                     .map_or(executable.as_str(), |recipe| recipe.executable.as_str());
-                ensure!(recipe.as_ref().is_none_or(|recipe| recipe.alias_unchanged()), "Terminal alias changed before launch");
+                ensure!(
+                    recipe
+                        .as_ref()
+                        .is_none_or(|recipe| recipe.alias_unchanged()),
+                    "Terminal alias changed before launch"
+                );
                 let process = launch(launch_executable, launch_args, cwd, *elevated)?;
                 let result = match (probe, process) {
                     (Some(probe), _process) => probe.wait(*elevated, c).and_then(|window| {
@@ -800,13 +826,19 @@ impl Windows {
                         Ok(window)
                     }),
                     (None, Some(process)) => {
-                        let expected = recipe.as_ref().map_or(executable.as_str(), |recipe| recipe.host_image());
+                        let expected = recipe
+                            .as_ref()
+                            .map_or(executable.as_str(), |recipe| recipe.host_image());
                         correlate(&before, &process, expected, *elevated, c).and_then(|window| {
-                            ensure!(recipe.as_ref().is_none_or(|recipe| recipe.matches_host(&window.executable)),
-                                "Terminal direct launch returned a different package");
+                            ensure!(
+                                recipe
+                                    .as_ref()
+                                    .is_none_or(|recipe| recipe.matches_host(&window.executable)),
+                                "Terminal direct launch returned a different package"
+                            );
                             Ok(window)
                         })
-                    },
+                    }
                     (None, None) => Err(anyhow!("Application launched without observable process")),
                 };
                 let w = match result {
@@ -1483,7 +1515,12 @@ mod mixed_workflow_tests {
             vec![LayoutWindow::Native(native), LayoutWindow::Browser(tab)]
         );
         selection.outputs.push("missing".into());
-        assert_eq!(prepare_workflow_outputs(&selection, &outputs, |target| Ok(Some(target))).unwrap().len(), 2);
+        assert_eq!(
+            prepare_workflow_outputs(&selection, &outputs, |target| Ok(Some(target)))
+                .unwrap()
+                .len(),
+            2
+        );
         selection.count = 3;
         assert!(prepare_workflow_outputs(&selection, &outputs, |target| Ok(Some(target))).is_err());
     }
@@ -1760,19 +1797,33 @@ mod recovered_audit_regressions {
     use super::*;
     #[test]
     fn bounded_preparation_skips_filtered_items_without_touching_excess() {
-        let outputs = BTreeMap::from([
-            ("a".into(), Output::Windows((1..=4).map(|handle| WindowId { handle, ..Default::default() }).collect())),
-        ]);
+        let outputs = BTreeMap::from([(
+            "a".into(),
+            Output::Windows(
+                (1..=4)
+                    .map(|handle| WindowId {
+                        handle,
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+        )]);
         let selection = WindowSelection {
-            rule: Selection::WorkflowOutputs, count: 2, executable_filter: String::new(),
-            include_minimized: false, outputs: vec!["a".into(), "missing".into()],
+            rule: Selection::WorkflowOutputs,
+            count: 2,
+            executable_filter: String::new(),
+            include_minimized: false,
+            outputs: vec!["a".into(), "missing".into()],
         };
         let mut calls = Vec::new();
         let result = prepare_workflow_outputs(&selection, &outputs, |target| {
-            let LayoutWindow::Native(id) = target else { panic!("native expected") };
+            let LayoutWindow::Native(id) = target else {
+                panic!("native expected")
+            };
             calls.push(id.handle);
             Ok((id.handle % 2 == 0).then_some(id.handle))
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(result, vec![2, 4]);
         assert_eq!(calls, vec![1, 2, 3, 4]);
     }
