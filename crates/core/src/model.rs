@@ -1387,7 +1387,7 @@ mod audit_policy_tests {
     use super::*;
 
     #[test]
-    fn grid_capacity_and_pinned_policy_are_validated() {
+    fn grid_capacity_is_validated() {
         let mut settings = Settings::default();
         settings.actions.push(ActionSpec {
             id: "grid".into(),
@@ -1411,5 +1411,44 @@ mod audit_policy_tests {
             selection.count = 4;
         }
         assert!(settings.validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod pinned_policy_regression {
+    use super::*;
+
+    #[test]
+    fn creation_modes_cannot_use_a_pinned_tab() {
+        let mut settings = Settings::default();
+        settings.actions.push(ActionSpec {
+            id: "tab".into(),
+            name: "Tab".into(),
+            action: Action::Browser {
+                url: "https://example.com/".into(),
+                profile: Some("Default".into()),
+                mode: BrowserMode::FocusOnly,
+                fallback: BrowserMode::NewTab,
+                system: false,
+                selected: Some(TabId {
+                    profile: "Default".into(),
+                    session: "session".into(),
+                    window: 1,
+                    tab: 2,
+                    url: "https://example.com/".into(),
+                    window_bounds: None,
+                    focused: false,
+                    created_window: false,
+                }),
+                placement: None,
+            },
+        });
+        assert!(settings.validate().is_ok());
+        for creation in [BrowserMode::NewTab, BrowserMode::NewWindow, BrowserMode::ReplaceTab] {
+            if let Action::Browser { mode, .. } = &mut settings.actions[0].action {
+                *mode = creation;
+            }
+            assert!(settings.validate().is_err());
+        }
     }
 }

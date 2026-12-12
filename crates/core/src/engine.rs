@@ -750,3 +750,45 @@ mod public_effect_tests {
         assert!(!outcome.message.contains("private URL"));
     }
 }
+
+#[cfg(test)]
+mod provider_cancellation_regression {
+    use super::*;
+    use std::sync::Arc;
+
+    struct CancelsDuringValidation(Arc<AtomicBool>);
+
+    impl ActionProvider for CancelsDuringValidation {
+        fn descriptor(&self) -> ProviderDescriptor {
+            ProviderDescriptor {
+                namespace: "test.cancel".into(),
+                version: "1".into(),
+                protocol: PROTOCOL,
+                action_ids: vec!["cancel".into()],
+                capabilities: vec![],
+                permissions: vec![],
+                parameter_schema: serde_json::json!({}),
+            }
+        }
+        fn validate(&self, _: &str, _: &serde_json::Value) -> Result<()> {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        fn invoke(&mut self, _: &str, _: &serde_json::Value, _: &InvocationContext, _: &Control<'_>) -> Outcome {
+            panic!("cancelled provider must not be invoked")
+        }
+    }
+
+    #[test]
+    fn cancellation_during_validation_prevents_invocation() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut registry = ProviderRegistry::default();
+        registry.register(Box::new(CancelsDuringValidation(stop.clone()))).unwrap();
+        let control = Control {
+            cancelled: &stop,
+            deadline: Instant::now() + std::time::Duration::from_secs(30),
+        };
+        let outcome = registry.dispatch("test.cancel", "cancel", &serde_json::Value::Null, &InvocationContext::default(), &control);
+        assert_eq!(outcome.status, Status::Cancelled);
+    }
+}
