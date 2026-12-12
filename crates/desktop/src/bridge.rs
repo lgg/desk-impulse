@@ -377,6 +377,10 @@ fn action_from_endpoints(
             "Chrome profile identity is ambiguous"
         );
     }
+    ensure!(
+        selected.is_none() || matches!(mode, BrowserMode::FocusOnly | BrowserMode::FocusOrOpen),
+        "Pinned tab requires a focus policy"
+    );
     let mut selected_endpoint = None;
     if selected.is_some() || matches!(mode, BrowserMode::FocusOnly | BrowserMode::FocusOrOpen) {
         let scanned = inventory(es, selected.map(|s| s.profile.as_str()).or(profile), c)?;

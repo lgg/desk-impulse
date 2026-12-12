@@ -471,11 +471,41 @@ fn action_picker(ui: &mut Ui, id: &str, value: &mut String, s: &Settings) {
             }
         });
 }
+#[derive(Default)]
+struct NameSearch {
+    query: Option<String>,
+    indices: Vec<usize>,
+}
+impl NameSearch {
+    fn invalidate(&mut self) {
+        self.query = None;
+    }
+    fn matching<'a>(&mut self, query: &str, names: impl Iterator<Item = &'a str>) -> &[usize] {
+        if self.query.as_deref() != Some(query) {
+            let needle = query.to_lowercase();
+            self.indices = names.enumerate().filter_map(|(i, name)|
+                (needle.is_empty() || name.to_lowercase().contains(&needle)).then_some(i)
+            ).collect();
+            self.query = Some(query.to_owned());
+        }
+        &self.indices
+    }
+}
+fn preview_name(name: &str) -> String {
+    let mut chars = name.chars();
+    let mut result: String = chars.by_ref().take(100).collect();
+    if chars.next().is_some() { result.push('…'); }
+    result
+}
 fn args_editor(ui: &mut Ui, args: &mut Vec<String>) {
     ui.label(t("Arguments · one field per argument"));
     let mut remove = None;
-    for (i, arg) in args.iter_mut().enumerate() {
-        ui.horizontal(|ui| {
+    let row_height = ui.spacing().interact_size.y;
+    egui::ScrollArea::vertical().id_salt("argument_rows").max_height(240.0)
+        .show_rows(ui, row_height, args.len(), |ui, range| {
+    for i in range {
+        let arg = &mut args[i];
+        ui.push_id(i, |ui| { ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(arg)
                     .desired_width((ui.available_width() - 42.0).max(80.0)),
@@ -483,8 +513,9 @@ fn args_editor(ui: &mut Ui, args: &mut Vec<String>) {
             if ui.small_button("−").clicked() {
                 remove = Some(i);
             }
-        });
+        }); });
     }
+    });
     if let Some(i) = remove {
         args.remove(i);
     }
@@ -558,11 +589,23 @@ fn edit_action(
                     ("Task Manager", "taskmgr.exe", true),
                     ("Chrome", "chrome.exe", false),
                 ] {
-                    if ui.button(t(label)).clicked() {
-                        *executable = exe.into();
-                        *elevated = admin;
-                        *mode = LaunchMode::FocusOrLaunch;
-                    }
+                    ui.menu_button(t(label), |ui| {
+                        for (reset, description) in [
+                            (true, "Apply standard preset; reset arguments and directory"),
+                            (false, "Apply preset; keep custom arguments and directory"),
+                        ] {
+                            if ui.button(t(description)).clicked() {
+                                *executable = exe.into();
+                                *elevated = admin;
+                                *mode = LaunchMode::FocusOrLaunch;
+                                if reset {
+                                    args.clear();
+                                    cwd.clear();
+                                }
+                                ui.close_menu();
+                            }
+                        }
+                    });
                 }
             });
             text_field(ui, "Executable or full path", executable);
@@ -626,6 +669,9 @@ fn edit_action(
                         (BrowserMode::FocusOrOpen, "Focus exact URL or open"),
                     ],
                 );
+                if !matches!(mode, BrowserMode::FocusOnly | BrowserMode::FocusOrOpen) && selected.take().is_some() {
+                    ui.label(t("Pinned tab cleared for the selected creation policy"));
+                }
                 if *mode == BrowserMode::FocusOrOpen {
                     combo(
                         ui,
@@ -687,7 +733,7 @@ fn edit_action(
                     });
                 placement(ui, p, s, ds);
                 if p.is_some() {
-                    ui.label(RichText::new(t("Placement requires an unambiguous native window and may report a partial result.")).weak());
+                    ui.label(RichText::new(t("Placement requires an exact browser window and unique display mapping; verification may be partial.")).weak());
                 }
             }
         }
@@ -715,7 +761,11 @@ fn edit_action(
             }
             if selection.rule == Selection::WorkflowOutputs {
                 let mut remove = None;
-                for (i, id) in selection.outputs.iter_mut().enumerate() {
+                let row_height = ui.spacing().interact_size.y;
+                egui::ScrollArea::vertical().id_salt("output_rows").max_height(240.0)
+                    .show_rows(ui, row_height, selection.outputs.len(), |ui, range| {
+                for i in range {
+                    let id = &mut selection.outputs[i];
                     ui.push_id(i, |ui| {
                         action_picker(ui, "layout_output", id, s);
                         if ui.small_button(t("Remove")).clicked() {
@@ -723,6 +773,7 @@ fn edit_action(
                         }
                     });
                 }
+                });
                 if let Some(i) = remove {
                     selection.outputs.remove(i);
                 }
@@ -943,6 +994,9 @@ struct Desktop {
     draft: Settings,
     saved: Arc<Settings>,
     pending: Option<Arc<Settings>>,
+    import_confirm: Option<PathBuf>,
+    action_search: NameSearch,
+    snippet_search: NameSearch,
     page: usize,
     action: Option<String>,
     snippet: Option<String>,
@@ -1039,6 +1093,9 @@ impl Desktop {
         Ok(Self {
             saved: client.initial.clone(),
             pending: None,
+            import_confirm: None,
+            action_search: NameSearch::default(),
+            snippet_search: NameSearch::default(),
             draft,
             client,
             page: 0,
@@ -1229,6 +1286,8 @@ impl Desktop {
                 }
                 Event::SystemTheme(dark) => self.system_dark = dark,
                 Event::Applied(s) => {
+                    self.action_search.invalidate();
+                    self.snippet_search.invalidate();
                     if self.pending.as_deref() == Some(&self.draft) && self.draft != *s {
                         self.draft = (*s).clone();
                     }
@@ -1355,6 +1414,7 @@ impl Desktop {
             if ui.button(t("New action")).clicked() {
                 let id = fresh();
                 let action = new_action(self.new_kind, &self.draft);
+                self.action_search.invalidate();
                 self.draft.actions.push(ActionSpec {
                     id: id.clone(),
                     name: t(KINDS[self.new_kind]),
@@ -1376,13 +1436,7 @@ impl Desktop {
             ui.label(format!("{}: {}", t("Browser tabs"), t(message)));
         }
         text_field(ui, "Search actions", &mut self.filter);
-        let needle = self.filter.to_lowercase();
-        let filtered: Vec<_> = self
-            .draft
-            .actions
-            .iter()
-            .filter(|a| needle.is_empty() || a.name.to_lowercase().contains(&needle))
-            .collect();
+        let filtered = self.action_search.matching(&self.filter, self.draft.actions.iter().map(|a| a.name.as_str()));
         let mut first = std::collections::HashMap::new();
         for trigger in &self.draft.triggers {
             first
@@ -1396,7 +1450,8 @@ impl Desktop {
             .id_salt("action-list")
             .max_height(240.0)
             .show_rows(ui, row_height, filtered.len(), |ui, range| {
-                for a in &filtered[range] {
+                for &index in &filtered[range] {
+                    let a = &self.draft.actions[index];
                     let hot = match first.get(a.id.as_str()) {
                         Some(TriggerKind::Hotkey(h)) => h.label(),
                         _ => String::new(),
@@ -1404,7 +1459,7 @@ impl Desktop {
                     if ui
                         .selectable_label(
                             self.action.as_ref() == Some(&a.id),
-                            format!("{}  ·  {}  {}", a.name, t(KINDS[kind(&a.action)]), hot),
+                            format!("{}  ·  {}  {}", preview_name(&a.name), t(KINDS[kind(&a.action)]), hot),
                         )
                         .clicked()
                     {
@@ -1422,7 +1477,10 @@ impl Desktop {
         let mut duplicate = false;
         let mut delete = false;
         let mut run = false;
-        text_field(ui, "Action name", &mut self.draft.actions[index].name);
+        ui.label(t("Action name"));
+        if ui.add(egui::TextEdit::singleline(&mut self.draft.actions[index].name).desired_width(f32::INFINITY)).changed() {
+            self.action_search.invalidate();
+        }
         let mut edited = std::mem::replace(
             &mut self.draft.actions[index].action,
             Action::Workflow { steps: Vec::new() },
@@ -1461,11 +1519,13 @@ impl Desktop {
         for trigger in self.draft.triggers.iter_mut().filter(|x| x.action == id) {
             ui.push_id(&trigger.id, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut trigger.enabled, t("Enabled"));
                     if let TriggerKind::Hotkey(h) = &trigger.kind {
+                        ui.checkbox(&mut trigger.enabled, t("Enabled"));
                         if ui.button(h.label()).clicked() {
                             rec = Some(trigger.id.clone());
                         }
+                    } else {
+                        ui.label(t("Unsupported external trigger; not active"));
                     }
                     if ui.small_button(t("Remove")).clicked() {
                         remove = Some(trigger.id.clone());
@@ -1501,9 +1561,11 @@ impl Desktop {
             a.id = fresh();
             a.name = format!("{} · {}", a.name, t("Copy"));
             self.action = Some(a.id.clone());
-            self.draft.actions.push(a);
+            self.action_search.invalidate();
+                self.draft.actions.push(a);
         }
         if delete {
+            self.action_search.invalidate();
             match self.draft.remove_action(&id) {
                 Ok(()) => self.action = None,
                 Err(_) => {
@@ -1523,6 +1585,7 @@ impl Desktop {
         );
         if ui.button(t("New snippet")).clicked() {
             let id = fresh();
+            self.snippet_search.invalidate();
             self.draft.snippets.push(Snippet {
                 id: id.clone(),
                 name: t("New snippet"),
@@ -1532,13 +1595,7 @@ impl Desktop {
             self.snippet_page = 0;
         }
         text_field(ui, "Search snippets", &mut self.filter);
-        let needle = self.filter.to_lowercase();
-        let filtered: Vec<_> = self
-            .draft
-            .snippets
-            .iter()
-            .filter(|s| needle.is_empty() || s.name.to_lowercase().contains(&needle))
-            .collect();
+        let filtered = self.snippet_search.matching(&self.filter, self.draft.snippets.iter().map(|s| s.name.as_str()));
         let row_height = ui
             .text_style_height(&egui::TextStyle::Body)
             .max(ui.spacing().interact_size.y);
@@ -1546,9 +1603,10 @@ impl Desktop {
             .id_salt("snippet-list")
             .max_height(200.0)
             .show_rows(ui, row_height, filtered.len(), |ui, range| {
-                for s in &filtered[range] {
+                for &index in &filtered[range] {
+                    let s = &self.draft.snippets[index];
                     if ui
-                        .selectable_label(self.snippet.as_ref() == Some(&s.id), &s.name)
+                        .selectable_label(self.snippet.as_ref() == Some(&s.id), preview_name(&s.name))
                         .clicked()
                     {
                         self.snippet = Some(s.id.clone());
@@ -1563,7 +1621,10 @@ impl Desktop {
             return;
         };
         ui.separator();
-        text_field(ui, "Snippet name", &mut self.draft.snippets[i].name);
+        ui.label(t("Snippet name"));
+        if ui.add(egui::TextEdit::singleline(&mut self.draft.snippets[i].name).desired_width(f32::INFINITY)).changed() {
+            self.snippet_search.invalidate();
+        }
         if !snippet_editor(
             ui,
             &id,
@@ -1584,6 +1645,7 @@ impl Desktop {
             s.name = format!("{} · {}", s.name, t("Copy"));
             self.snippet = Some(s.id.clone());
             self.snippet_page = 0;
+            self.snippet_search.invalidate();
             self.draft.snippets.push(s);
         }
         if del {
@@ -1595,6 +1657,7 @@ impl Desktop {
             {
                 self.status = t("Remove actions referencing this snippet first");
             } else {
+                self.snippet_search.invalidate();
                 self.draft.snippets.remove(i);
                 self.snippet = None;
             }
@@ -1609,6 +1672,7 @@ impl Desktop {
             let action = existing.unwrap_or_else(|| {
                 let action = fresh();
                 let name = self.draft.snippets[i].name.clone();
+                self.action_search.invalidate();
                 self.draft.actions.push(ActionSpec {
                     id: action.clone(),
                     name,
@@ -1803,11 +1867,16 @@ impl Desktop {
         text_field(ui, "JSON file path", &mut self.path);
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(!self.client.read_only, egui::Button::new(t("Import")))
+                .add_enabled(!self.client.read_only && self.pending.is_none(), egui::Button::new(t("Import")))
                 .clicked()
                 && !self.path.trim().is_empty()
             {
-                self.submit(Job::Import(PathBuf::from(&self.path)));
+                let path = PathBuf::from(&self.path);
+                if self.dirty() {
+                    self.import_confirm = Some(path);
+                } else {
+                    self.submit(Job::Import(path));
+                }
             }
             if ui.button(t("Export")).clicked() && !self.path.trim().is_empty() {
                 self.submit(Job::Export(PathBuf::from(&self.path)));
@@ -2040,6 +2109,27 @@ impl eframe::App for Desktop {
                 });
         });
         self.recorder(ctx);
+        if self.import_confirm.is_some() {
+            let mut decision = None;
+            egui::Window::new(t("Confirm import"))
+                .collapsible(false).resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(t("Import replaces unsaved changes. Cancel to save them first."));
+                    if ui.add_enabled(self.pending.is_none(), egui::Button::new(t("Discard draft and import"))).clicked() {
+                        decision = Some(true);
+                    }
+                    if ui.button(t("Cancel")).clicked() {
+                        decision = Some(false);
+                    }
+                });
+            if let Some(confirm) = decision {
+                let path = self.import_confirm.take();
+                if let Some(path) = path.filter(|_| confirm) {
+                    self.submit(Job::Import(path));
+                }
+            }
+        }
         if self.quit_prompt {
             egui::Window::new(t("Confirm exit"))
                 .collapsible(false)
@@ -2281,5 +2371,20 @@ mod inventory_generation_tests {
         assert!(!inventory_reply_matches(None, None));
         assert!(InventoryState::Failed.hint().is_some());
         assert!(InventoryState::Ready.hint().is_none());
+    }
+}
+
+#[cfg(test)]
+mod search_cache_tests {
+    use super::*;
+    #[test]
+    fn search_rebuilds_only_on_query_or_name_revision() {
+        let mut cache = NameSearch::default();
+        let names = ["First", "Действие", "third"];
+        assert_eq!(cache.matching("ДЕЙ", names.iter().copied()), &[1]);
+        assert_eq!(cache.matching("ДЕЙ", std::iter::from_fn(|| panic!("must not scan"))), &[1]);
+        cache.invalidate();
+        assert_eq!(cache.matching("ДЕЙ", ["new"].into_iter()), &[]);
+        assert_eq!(preview_name(&"🦀".repeat(1000)).chars().count(), 101);
     }
 }

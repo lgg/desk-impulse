@@ -167,7 +167,6 @@
   "Pause": "Pause",
   "Durable exact match": "Durable exact match",
   "Match executable, exact title and elevation; ambiguity is rejected.": "Match executable, exact title and elevation; ambiguity is rejected.",
-  "Placement requires an unambiguous native window and may report a partial result.": "Placement requires an unambiguous native window and may report a partial result.",
   "Add output": "Add output",
   "Remove this action from dependent workflows and layouts first": "Remove this action from dependent workflows and layouts first",
   "Remove actions referencing this snippet first": "Remove actions referencing this snippet first",
@@ -193,5 +192,13 @@
   "Refresh inventory to select current items": "Refresh inventory to select current items",
   "Refreshing inventory…": "Refreshing inventory…",
   "Inventory unavailable; refresh before selecting items": "Inventory unavailable; refresh before selecting items",
-  "Browser tabs": "Browser tabs"
+  "Browser tabs": "Browser tabs",
+  "Apply standard preset; reset arguments and directory": "Apply standard preset; reset arguments and directory",
+  "Apply preset; keep custom arguments and directory": "Apply preset; keep custom arguments and directory",
+  "Pinned tab cleared for the selected creation policy": "Pinned tab cleared for the selected creation policy",
+  "Placement requires an exact browser window and unique display mapping; verification may be partial.": "Placement requires an exact browser window and unique display mapping; verification may be partial.",
+  "Unsupported external trigger; not active": "Unsupported external trigger; not active",
+  "Confirm import": "Confirm import",
+  "Import replaces unsaved changes. Cancel to save them first.": "Import replaces unsaved changes. Cancel to save them first.",
+  "Discard draft and import": "Discard draft and import"
 }
