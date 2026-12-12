@@ -5,27 +5,26 @@ on:
 permissions:
   contents: read
 jobs:
-  dispatch-publication:
+  verify-latest-downloads:
     if: github.event_name == 'push' && github.ref == 'refs/heads/release/v0.1.14-publish'
     runs-on: windows-2022
     timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: write
     steps:
-      - name: Dispatch the existing master publication only
+      - name: Verify both public latest download URLs and SHA256
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          $sha = '975cdf6d87e661c1d99dd78618a0c01a1d009e29'
-          $master = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/heads/master" --jq '.object.sha'
-          if ($LASTEXITCODE -ne 0 -or "$master".Trim() -ne $sha) { throw 'Master moved; refusing publication' }
-          $run = gh run view 48983573906 --repo $env:GITHUB_REPOSITORY --json headSha,conclusion,status | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $run.headSha -ne $sha -or $run.conclusion -ne 'success' -or $run.status -ne 'completed') { throw 'Final master CI does not match the release revision' }
-          $runs = gh run list --repo $env:GITHUB_REPOSITORY --workflow windows.yml --event workflow_dispatch --commit $sha --limit 30 --json databaseId,status,conclusion | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect prior dispatches' }
-          if (@($runs | Where-Object { $_.status -ne 'completed' -or $_.conclusion -eq 'success' }).Count -gt 0) { throw 'A dispatch already exists; inspect it before retrying' }
-          gh workflow run windows.yml --repo $env:GITHUB_REPOSITORY --ref master -f publish=true
-          if ($LASTEXITCODE -ne 0) { throw 'Publication dispatch failed' }
-          Write-Output 'Dispatched master publication only; no build requested.'
+          $base = 'https://github.com/lgg/desk-impulse/releases/latest/download/'
+          $archive = 'DeskImpulse-windows-x64-portable.zip'
+          $files = @($archive, "$archive.sha256")
+          $digests = @('13f98f986a751981d74df5d18db936f4185a875bfbdb491f0d56980abac8487f', '9ab9071eb93779ebfaa660c5c20e8f0d370b2498f9eefeb63ef4e0d3fe1fc8e8')
+          for ($i = 0; $i -lt $files.Count; $i++) {
+            $name = $files[$i]
+            $http = curl.exe --fail --silent --show-error --location --retry 3 --max-time 60 --output $name --write-out '%{http_code}' "$base$name"
+            if ($LASTEXITCODE -ne 0 -or "$http".Trim() -ne '200') { throw "Latest download failed for $name (HTTP $http)" }
+            $actual = (Get-FileHash $name -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $digests[$i]) { throw "Published file digest mismatch for $name" }
+            Write-Output "HTTP 200 and SHA256 verified: $base$name"
+          }
+          $expected = ((Get-Content "$archive.sha256" -Raw).Trim() -split '\s+')[0]
+          if ($expected -ne $digests[0]) { throw 'Checksum companion does not match the ZIP' }
+          Write-Output 'Both latest download URLs and the ZIP checksum verified; no build performed.'
