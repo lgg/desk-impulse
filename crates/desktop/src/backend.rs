@@ -741,16 +741,18 @@ impl Windows {
                 let recipe = crate::terminal_recipe::Recipe::resolve(executable, args);
                 ensure!(!crate::terminal::default_recipe(executable, args) || recipe.is_some(),
                     "Windows Terminal alias or registered package could not be verified");
+                ensure!(recipe.as_ref().is_none_or(|recipe| recipe.alias_unchanged()), "Terminal alias changed before inventory");
                 let before = win::windows()?;
                 if *mode != LaunchMode::AlwaysNew {
                     let mru = win::recent_from(&before);
                     let found = mru.iter().chain(before.iter()).find(|w| match &recipe {
                         Some(recipe) => {
-                            w.elevated == Some(*elevated) && recipe.alias_unchanged() && recipe.matches_host(&w.executable)
+                            w.elevated == Some(*elevated) && recipe.matches_host(&w.executable)
                         }
                         None => matches(w, executable, *elevated),
                     });
                     if let Some(w) = found {
+                        ensure!(recipe.as_ref().is_none_or(|recipe| recipe.alias_unchanged()), "Terminal alias changed before reuse");
                         let effect = win::focus(&w.id, *mode == LaunchMode::Toggle, c)?;
                         if let Some(p) = existing_placement(placement.as_ref(), effect) {
                             if move_near(w, p, ctx, c).is_err() {

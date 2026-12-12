@@ -970,7 +970,7 @@ struct Desktop {
     quit_prompt: bool,
     startup_verified: Option<bool>,
     shown: bool,
-    inventory_requested: bool,
+    pending_rebind: Option<(String, String, Settings)>,
     _tray: TrayIcon,
     open: MenuItem,
     pause: MenuItem,
@@ -1057,7 +1057,7 @@ impl Desktop {
             quit_prompt: false,
             startup_verified: None,
             shown,
-            inventory_requested: shown,
+            pending_rebind: None,
             _tray: tray,
             open,
             pause,
@@ -1067,7 +1067,31 @@ impl Desktop {
             brand,
         })
     }
+    fn invalidate_windows(&mut self) {
+        self.windows.clear();
+        self.displays.clear();
+        self.icons.clear();
+        self.rebind.clear();
+        self.pending_rebind = None;
+    }
+
+    fn request_rebind(&mut self, old: String, new: String) {
+        let base = self.draft.clone();
+        self.invalidate_windows();
+        if self.client.submit(Job::Scan) {
+            self.pending_rebind = Some((old, new, base));
+            self.status = t("Verifying current display topology");
+        } else {
+            self.status = t("Action queue is full");
+        }
+    }
+
     fn submit(&mut self, job: Job) {
+        match &job {
+            Job::Scan => self.invalidate_windows(),
+            Job::Tabs => self.tabs.clear(),
+            _ => {}
+        }
         if let Job::Apply(settings) = &job {
             if let Err(error) = settings.validate() {
                 self.status = error.to_string();
@@ -1208,6 +1232,23 @@ impl Desktop {
                         });
                     }
                     self.status = t("Inventory refreshed");
+                    if let Some((old, new, base)) = self.pending_rebind.take() {
+                        match verified_rebind(&self.draft, &base, &self.displays, &old, &new) {
+                            Ok(candidate) => {
+                                self.draft = candidate;
+                                self.status = t("Display rebound; save changes to apply");
+                            }
+                            Err(error) => self.status = error.to_string(),
+                        }
+                    }
+                }
+                Event::InventoryFailed(message) => {
+                    self.invalidate_windows();
+                    self.status = t(&message);
+                }
+                Event::TabsFailed(message) => {
+                    self.tabs.clear();
+                    self.status = t(&message);
                 }
                 Event::Tabs(tabs) => {
                     self.tabs = tabs;
@@ -1595,17 +1636,7 @@ impl Desktop {
                     .clicked()
                 {
                     let new = value.clone();
-                    let mut candidate = self.draft.clone();
-                    match candidate
-                        .rebind_display(&id, &new)
-                        .and_then(|_| candidate.validate())
-                    {
-                        Ok(()) => {
-                            self.draft = candidate;
-                            self.status = t("Display rebound; save changes to apply");
-                        }
-                        Err(err) => self.status = err.to_string(),
-                    }
+                    self.request_rebind(id.clone(), new);
                 }
             });
         }
@@ -1812,9 +1843,7 @@ impl eframe::App for Desktop {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
             if visible {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                if !self.inventory_requested {
-                    self.inventory_requested = self.client.submit(Job::Scan);
-                }
+                self.submit(Job::Scan);
             }
             self.shown = visible;
         }
@@ -1935,6 +1964,15 @@ impl eframe::App for Desktop {
                 });
         }
     }
+}
+
+fn verified_rebind(draft: &Settings, base: &Settings, displays: &[Display], old: &str, new: &str) -> anyhow::Result<Settings> {
+    anyhow::ensure!(draft == base && eligible_rebind(draft, displays, old, new),
+        "Display topology or draft changed; refresh and select again");
+    let mut candidate = draft.clone();
+    candidate.rebind_display(old, new)?;
+    candidate.validate()?;
+    Ok(candidate)
 }
 
 fn eligible_rebind(settings: &Settings, displays: &[Display], old: &str, new: &str) -> bool {
@@ -2059,5 +2097,22 @@ mod rebind_selection_tests {
         ));
         s.display_names.insert("new".into(), "Already named".into());
         assert!(!eligible_rebind(&s, &[target], "old", "new"));
+    }
+}
+
+#[cfg(test)]
+mod rebind_verification_tests {
+    use super::*;
+    #[test]
+    fn rebind_requires_fresh_eligible_inventory_and_unchanged_draft() {
+        let mut s = Settings::default();
+        s.display_names.insert("old".into(), "Desk".into());
+        let target = Display { id: "new".into(), ..Default::default() };
+        assert!(verified_rebind(&s, &s, &[], "old", "new").is_err());
+        let actual = verified_rebind(&s, &s, std::slice::from_ref(&target), "old", "new").unwrap();
+        assert_eq!(actual.display_names.get("new").map(String::as_str), Some("Desk"));
+        let mut changed = s.clone();
+        changed.display_names.insert("other".into(), "Other".into());
+        assert!(verified_rebind(&changed, &s, &[target], "old", "new").is_err());
     }
 }

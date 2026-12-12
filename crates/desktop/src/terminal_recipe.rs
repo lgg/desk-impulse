@@ -161,6 +161,13 @@ impl Recipe {
         }
         let path = Path::new(executable);
         let explicit = path.is_absolute();
+        let bare_wt = !explicit && matches!(executable.to_ascii_lowercase().as_str(), "wt" | "wt.exe");
+        // Resolve the actual enabled alias rather than a different App Paths
+        // registration when the user explicitly requests the wt alias.
+        if bare_wt {
+            let (alias, image, family) = standard_alias()?;
+            return Some(Self { executable: alias.to_str()?.to_owned(), host: Host::Alias { image, family } });
+        }
         let resolved = if explicit {
             path.to_path_buf()
         } else if crate::terminal::default_recipe(executable, args) {
@@ -178,11 +185,7 @@ impl Recipe {
             });
         }
         let (alias, image, family) = standard_alias()?;
-        if (resolved.is_absolute() && same_path(&resolved, &alias))
-            || (!explicit
-                && !resolved.is_absolute()
-                && crate::terminal::default_recipe(executable, args))
-        {
+        if resolved.is_absolute() && same_path(&resolved, &alias) {
             return Some(Self {
                 executable: alias.to_str()?.to_owned(),
                 host: Host::Alias { image, family },

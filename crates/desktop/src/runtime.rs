@@ -45,6 +45,8 @@ pub enum Event {
         std::collections::BTreeMap<String, Vec<u8>>,
     ),
     Tabs(Vec<TabId>),
+    InventoryFailed(String),
+    TabsFailed(String),
     Paused(bool),
     StartupVerified(bool),
 }
@@ -625,8 +627,10 @@ fn choose_config_with_local(portable: &Path, local: PathBuf) -> Result<PathBuf> 
 }
 fn lock_settings(path: &Path) -> Result<fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
-    let path = path_identity(path)?;
-    if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+    let parent = path.parent().ok_or_else(|| anyhow!("Settings parent missing"))?;
+    fs::create_dir_all(parent)?;
+    let parent = fs::canonicalize(parent)?;
+    let path = parent.join(path.file_name().ok_or_else(|| anyhow!("Settings filename missing"))?);
     fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
         .share_mode(0).open(path.with_extension("json.lock"))
         .map_err(|error| anyhow!("Settings are locked or unavailable: {error}"))
@@ -898,6 +902,14 @@ fn inventory_bit(job: &Job) -> u8 {
         _ => 0,
     }
 }
+fn inventory_failure(bit: u8, message: &str) -> Event {
+    match bit {
+        1 => Event::InventoryFailed(message.into()),
+        4 => Event::TabsFailed(message.into()),
+        _ => Event::Status(message.into()),
+    }
+}
+
 fn inventory_worker(
     rx: Receiver<Job>,
     events: EventBus,
@@ -918,7 +930,7 @@ fn inventory_worker(
             }
             _ => "Inventory request failed",
         };
-        let result: Result<()> = (|| {
+        let result: Result<Event> = (|| {
             match job {
                 Job::Scan => {
                     let displays = win::displays()?;
@@ -951,11 +963,11 @@ fn inventory_worker(
                         crate::backend::same_display_topology(&displays, &win::displays()?),
                         "Display topology changed before inventory publication"
                     );
-                    let _ = events.send(Event::Inventory(windows, displays, icons));
+                    Ok(Event::Inventory(windows, displays, icons))
                 }
                 Job::Identify => {
                     win::identify_displays()?;
-                    let _ = events.send(Event::Status("Displays identified".into()));
+                    Ok(Event::Status("Displays identified".into()))
                 }
                 Job::Tabs => {
                     let c = Control {
@@ -963,17 +975,15 @@ fn inventory_worker(
                         deadline: Instant::now() + Duration::from_secs(15),
                     };
                     let tabs = bridge::tabs(&c)?;
-                    let _ = events.send(Event::Tabs(tabs));
+                    Ok(Event::Tabs(tabs))
                 }
 
                 _ => bail!("Unexpected inventory request"),
             }
-            Ok(())
         })();
         pending.fetch_and(!bit, Ordering::AcqRel);
-        if result.is_err() {
-            let _ = events.send(Event::Status(failure.into()));
-        }
+        let event = result.unwrap_or_else(|_| inventory_failure(bit, failure));
+        let _ = events.send(event);
     }
 }
 fn begin_action(cancel: &AtomicBool, shutdown: &AtomicBool) -> bool {
@@ -2242,5 +2252,16 @@ mod settings_lock_tests {
         drop(first);
         drop(lock_settings(&path).unwrap());
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod inventory_failure_tests {
+    use super::*;
+    #[test]
+    fn failed_refresh_is_a_typed_invalidation_not_generic_status() {
+        assert!(matches!(inventory_failure(1, "failed"), Event::InventoryFailed(_)));
+        assert!(matches!(inventory_failure(4, "failed"), Event::TabsFailed(_)));
+        assert!(matches!(inventory_failure(2, "failed"), Event::Status(_)));
     }
 }
