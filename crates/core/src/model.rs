@@ -1063,12 +1063,14 @@ mod deletion_dependency_tests {
             },
         ];
         for dependent in refs {
-            let mut s = Settings::default();
-            s.actions = vec![
-                action("source", Action::Undo),
-                action("other", Action::Undo),
-                action("dependent", dependent),
-            ];
+            let mut s = Settings {
+                actions: vec![
+                    action("source", Action::Undo),
+                    action("other", Action::Undo),
+                    action("dependent", dependent),
+                ],
+                ..Settings::default()
+            };
             let before = s.clone();
             assert!(s.remove_action("source").is_err());
             assert_eq!(s, before);

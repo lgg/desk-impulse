@@ -228,7 +228,7 @@ impl Pending {
         };
         Ok(Self {
             handle: Some(handle),
-            signal: signal,
+            signal,
             operation,
             active,
         })
