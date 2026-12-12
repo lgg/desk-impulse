@@ -245,6 +245,7 @@ mod native {
         socket.write_all(b"2")?;
         socket.read_exact(&mut ack)?;
         ensure!(ack == *b"3", "Terminal final proof was not accepted");
+        socket.write_all(b"4")?;
         Ok(())
     }
 }

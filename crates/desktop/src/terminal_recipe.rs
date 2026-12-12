@@ -33,9 +33,12 @@ extern "system" {
     ) -> i32;
 }
 fn same_path(a: &Path, b: &Path) -> bool {
-    let a = fs::canonicalize(a).or_else(|_| std::path::absolute(a));
-    let b = fs::canonicalize(b).or_else(|_| std::path::absolute(b));
-    match (a, b) {
+    let canonical = (fs::canonicalize(a), fs::canonicalize(b));
+    let pair = match canonical {
+        (Ok(a), Ok(b)) => (Ok(a), Ok(b)),
+        _ => (std::path::absolute(a), std::path::absolute(b)),
+    };
+    match pair {
         (Ok(a), Ok(b)) => a.as_os_str().to_string_lossy()
             .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()),
         _ => false,
@@ -128,8 +131,8 @@ impl Recipe {
             });
         }
         let alias = standard_alias()?;
-        if (explicit && same_path(&resolved, &alias))
-            || (!explicit && crate::terminal::default_recipe(executable, args))
+        if (resolved.is_absolute() && same_path(&resolved, &alias))
+            || (!explicit && !resolved.is_absolute() && crate::terminal::default_recipe(executable, args))
         {
             return Some(Self { executable: alias.to_str()?.to_owned(), host: Host::Alias });
         }

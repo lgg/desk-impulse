@@ -1,4 +1,4 @@
-//! Local transport checks based on the live Windows TCP owner and process token.
+//! Kernel-reported pipe identities and effective Windows token checks.
 use crate::win::{self, Handle, Owned};
 use anyhow::{anyhow, ensure, Result};
 use std::ffi::c_void;
@@ -12,7 +12,6 @@ const TOKEN_ELEVATION: u32 = 20;
 const TOKEN_INTEGRITY_LEVEL: u32 = 25;
 const TOKEN_IS_APP_CONTAINER: u32 = 29;
 const MEDIUM_INTEGRITY: u32 = 0x2000;
-const INSUFFICIENT_BUFFER: u32 = 122;
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -119,13 +118,43 @@ fn token_sid(token: Handle, class: u32) -> Result<Vec<u8>> {
     Ok(unsafe { std::slice::from_raw_parts(sid as *const u8, len) }.to_vec())
 }
 
-fn context(process: &Owned) -> Result<Context> {
+fn process_token(process: &Owned) -> Result<Owned> {
     let mut handle = 0;
     // SAFETY: process is an owned live handle and handle is writable.
     let ok = unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut handle) };
     ensure!(ok != 0 && handle != 0, "Process token unavailable");
-    let token = Owned(handle);
-    token_context(token.0)
+    Ok(Owned(handle))
+}
+
+fn context(process: &Owned) -> Result<Context> {
+    token_context(process_token(process)?.0)
+}
+
+fn linked_normal_context(token: Handle) -> Result<Context> {
+    let mut linked = 0;
+    let mut needed = 0;
+    let size = std::mem::size_of::<Handle>() as u32;
+    // SAFETY: TOKEN_LINKED_TOKEN consists of a single returned token handle.
+    let ok = unsafe {
+        GetTokenInformation(token, 19, (&mut linked as *mut Handle).cast(), size, &mut needed)
+    };
+    ensure!(ok != 0 && needed == size && linked != 0, "Linked UAC token unavailable");
+    token_context(Owned(linked).0)
+}
+
+fn probe_process_matches(own: &Context, process: &Owned, elevated: bool) -> Result<bool> {
+    let token = process_token(process)?;
+    let peer = token_context(token.0)?;
+    if !authorized_probe_context(own, &peer, elevated) {
+        return Ok(false);
+    }
+    // Explicit UAC may create a different high-integrity logon LUID.
+    // Prove it is linked to the exact normal desktop token, not another logon.
+    if elevated {
+        Ok(authorized_context(own, &linked_normal_context(token.0)?))
+    } else {
+        Ok(authorized_context(own, &peer))
+    }
 }
 
 fn authentication_id(token: Handle) -> Result<u64> {
@@ -165,13 +194,18 @@ pub fn require_normal_runtime() -> Result<()> {
     Ok(())
 }
 
-pub fn same_user_session(pid: u32, birth: u64) -> Result<bool> {
-    let own = open_process(std::process::id())?;
+pub fn terminal_host_context(pid: u32, birth: u64, elevated: bool) -> Result<bool> {
+    let own = context(&open_process(std::process::id())?)?;
     let peer = open_process(pid)?;
     Ok(win::process_birth(peer.0) == Some(birth)
         && process_live(&peer)
-        && same_account(&context(&own)?, &context(&peer)?)
+        && probe_process_matches(&own, &peer, elevated)?
         && process_live(&peer))
+}
+
+pub fn namespace() -> Result<String> {
+    let own = context(&open_process(std::process::id())?)?;
+    Ok(format!("s{}-l{:016x}", own.session, own.authentication))
 }
 
 fn authorized_probe_context(own: &Context, peer: &Context, elevated: bool) -> bool {
@@ -183,7 +217,7 @@ fn authorized_probe_context(own: &Context, peer: &Context, elevated: bool) -> bo
         && if elevated {
             peer.integrity == 0x3000
         } else {
-            normal_runtime(peer)
+            authorized_context(own, peer)
         }
 }
 
@@ -199,7 +233,7 @@ pub fn verify_terminal_peer(socket: &desk_impulse::pipe::Stream, elevated: bool)
     ensure!(
         std::fs::canonicalize(image)? == std::fs::canonicalize(expected)?
             && process_live(&peer)
-            && authorized_probe_context(&context(&own)?, &primary, elevated)
+            && probe_process_matches(&context(&own)?, &peer, elevated)?
             && authorized_context(&primary, &effective),
         "Terminal helper identity or privilege mismatch"
     );
@@ -325,6 +359,8 @@ mod tests {
         let mut peer = medium();
         assert!(authorized_probe_context(&own, &peer, false));
         assert!(!authorized_probe_context(&own, &peer, true));
+        peer.authentication += 1;
+        assert!(!authorized_probe_context(&own, &peer, false));
         peer.elevated = true;
         peer.integrity = 0x3000;
         assert!(authorized_probe_context(&own, &peer, true));
@@ -362,7 +398,34 @@ mod pipe_identity_tests {
         assert_eq!(byte, *b"x");
         assert!(verify_pipe_client(&server).is_ok());
         assert!(verify_pipe_client(&client).is_err());
-        assert!(same_user_session(pid, birth).unwrap());
-        assert!(!same_user_session(pid, birth.wrapping_add(1)).unwrap());
+        assert!(!terminal_host_context(pid, birth.wrapping_add(1), false).unwrap());
+        assert_eq!(namespace().unwrap(), namespace().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod pipe_lifecycle_tests {
+    use super::*;
+    use desk_impulse::pipe;
+    use std::{io::{Read, Write}, time::{Duration, Instant}};
+
+    #[test]
+    fn idle_accept_and_read_cancel_without_destroying_connection() {
+        let nonce = crate::bridge::token().unwrap();
+        let acl = local_pipe_acl().unwrap();
+        let mut listener = pipe::Listener::bind(&nonce, acl.clone()).unwrap();
+        assert!(pipe::Listener::bind(&nonce, acl).is_err());
+        assert!(listener.accept_for(Duration::from_millis(20)).unwrap().is_none());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut client = pipe::connect(&nonce, deadline).unwrap();
+        let mut server = listener.accept(deadline).unwrap();
+        server.set_read_timeout(Duration::from_millis(20));
+        let mut byte = [0];
+        assert_eq!(server.read(&mut byte).unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        client.write_all(b"x").unwrap();
+        server.set_read_timeout(Duration::from_secs(1));
+        server.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"x");
+        assert!(verify_pipe_client(&server).is_ok());
     }
 }

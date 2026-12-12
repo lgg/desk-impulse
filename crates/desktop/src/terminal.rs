@@ -96,7 +96,7 @@ impl Probe {
             |receipt, w| {
                 owner_matches(receipt)
                     && win::valid(&w.id)
-                    && crate::security::same_user_session(receipt.pid, receipt.started)
+                    && crate::security::terminal_host_context(receipt.pid, receipt.started, elevated)
                         .unwrap_or(false)
             },
             |w| win::valid(&w.id),
@@ -116,8 +116,8 @@ impl Probe {
         loop {
             c.check().map_err(|status| anyhow!("{status:?}"))?;
             ensure!(Instant::now() < deadline, "Terminal verification timed out");
-            let Some(mut socket) = self.listener.try_accept()? else {
-                std::thread::sleep(Duration::from_millis(20));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Some(mut socket) = self.listener.accept_for(remaining.min(Duration::from_millis(100)))? else {
                 continue;
             };
             let frame = bridge::read_socket_frame(
@@ -186,6 +186,13 @@ impl Probe {
             // byte it keeps the console proxy and UIA elements alive.
             socket.set_write_timeout(remaining.min(Duration::from_millis(100)));
             socket.write_all(b"3")?;
+            let mut release_ack = [0u8; 1];
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(!remaining.is_zero(), "Terminal final proof expired");
+            socket.set_read_timeout(remaining.min(Duration::from_millis(500)));
+            socket.read_exact(&mut release_ack)?;
+            ensure!(release_ack == *b"4" && live(&w), "Terminal helper release not confirmed");
+            c.check().map_err(|status| anyhow!("{status:?}"))?;
             return Ok(w);
         }
     }
@@ -346,6 +353,7 @@ mod tests {
             socket.write_all(b"2").unwrap();
             socket.read_exact(&mut ack).unwrap();
             assert_eq!(ack, *b"3");
+            socket.write_all(b"4").unwrap();
         });
         let stop = AtomicBool::new(false);
         let c = Control { cancelled: &stop, deadline: Instant::now() + Duration::from_secs(4) };

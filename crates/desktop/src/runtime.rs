@@ -1117,7 +1117,7 @@ fn wait_cli_outcome(
 }
 
 fn endpoint_path() -> Result<PathBuf> {
-    Ok(bridge::user_dir()?.join("instance.json"))
+    Ok(bridge::ipc_dir()?.join("instance.json"))
 }
 fn local_server(
     jobs: SyncSender<QueuedAction>,
@@ -1151,12 +1151,9 @@ fn local_server(
                 if shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                let mut socket = match listener.try_accept() {
+                let mut socket = match listener.accept_for(Duration::from_millis(100)) {
                     Ok(Some(socket)) => socket,
-                    Ok(None) => {
-                        std::thread::sleep(Duration::from_millis(25));
-                        continue;
-                    }
+                    Ok(None) => continue,
                     Err(_) => {
                         let _ = events.send(Event::Status("Local IPC listener stopped".into()));
                         break;

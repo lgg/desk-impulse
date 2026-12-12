@@ -14,6 +14,7 @@ use std::{
 use desk_impulse::pipe;
 #[cfg(test)]
 use std::net::TcpListener;
+#[cfg(test)]
 use std::net::TcpStream;
 const MAX: usize = 1024 * 1024;
 const PIPE_PROTOCOL: u8 = 2;
@@ -37,8 +38,13 @@ pub fn user_dir() -> Result<PathBuf> {
     fs::create_dir_all(&p)?;
     Ok(p)
 }
+pub fn ipc_dir() -> Result<PathBuf> {
+    let root = user_dir()?.join("ipc").join(crate::security::namespace()?);
+    fs::create_dir_all(&root)?;
+    Ok(root)
+}
 fn dir() -> Result<PathBuf> {
-    let d = user_dir()?.join("bridge");
+    let d = ipc_dir()?.join("bridge");
     fs::create_dir_all(&d)?;
     Ok(d)
 }
@@ -799,8 +805,7 @@ pub fn native_host(origin: &str) -> Result<()> {
             Err(mpsc::TryRecvError::Disconnected) => break,
             Ok(_) => bail!("Unsolicited browser response"),
         }
-        let Some(mut socket) = listener.try_accept()? else {
-            std::thread::sleep(Duration::from_millis(25));
+        let Some(mut socket) = listener.accept_for(Duration::from_millis(100))? else {
             continue;
         };
         match rx.try_recv() {
@@ -937,6 +942,7 @@ pub(crate) trait FrameStream: Read + Write {
     fn frame_read_timeout(&mut self, timeout: Duration) -> io::Result<()>;
     fn frame_write_timeout(&mut self, timeout: Duration) -> io::Result<()>;
 }
+#[cfg(test)]
 impl FrameStream for TcpStream {
     fn frame_read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
         self.set_read_timeout(Some(timeout))
