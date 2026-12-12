@@ -631,6 +631,7 @@ impl Windows {
                 verified.len()
             ),
         )
+        .with_layout(LayoutSummary { verified: verified.len(), changed, failed: fail, remaining: 0, unknown })
         .with_output(Output::Windows(verified));
         if unknown > 0 {
             outcome = outcome.with_diagnostic(DiagnosticCode::LayoutOutcomeUnknown);
@@ -825,7 +826,8 @@ impl Windows {
                 "{} verified; {changed} changed; {failed} failed; {unknown} unverified effects retained for Undo",
                 verified.len()
             ),
-        ).with_output(Output::Layout(verified));
+        ).with_layout(LayoutSummary { verified: verified.len(), changed, failed, remaining: 0, unknown })
+        .with_output(Output::Layout(verified));
         if unknown > 0 {
             outcome = outcome.with_diagnostic(DiagnosticCode::LayoutOutcomeUnknown);
         }
@@ -1395,7 +1397,7 @@ impl Windows {
                         layout_status(restored + changed, count)
                     }),
                     format!("{restored} restored; {count} remaining; {unknown} unverified"),
-                );
+                ).with_layout(LayoutSummary { verified: restored, changed, failed: 0, remaining: count, unknown });
                 if unknown > 0 {
                     outcome = outcome.with_diagnostic(DiagnosticCode::LayoutOutcomeUnknown);
                 }

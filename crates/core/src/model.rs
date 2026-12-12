@@ -379,6 +379,15 @@ impl DiagnosticCode {
         }
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutSummary {
+    pub verified: usize,
+    pub changed: usize,
+    pub failed: usize,
+    pub remaining: usize,
+    pub unknown: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Outcome {
     pub status: Status,
@@ -386,6 +395,10 @@ pub struct Outcome {
     pub output: Option<Output>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<DiagnosticCode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<DiagnosticCode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layouts: Vec<LayoutSummary>,
 }
 impl Outcome {
     pub fn new(status: Status, message: impl Into<String>) -> Self {
@@ -394,6 +407,8 @@ impl Outcome {
             message: message.into(),
             output: None,
             diagnostic: None,
+            details: Vec::new(),
+            layouts: Vec::new(),
         }
     }
     pub fn success(message: impl Into<String>) -> Self {
@@ -404,7 +419,7 @@ impl Outcome {
         self
     }
     pub fn redacted(&self) -> Self {
-        let message = match self.status {
+        let mut message: String = match self.status {
             Status::Cancelled => "Action cancelled; side effects may have occurred".into(),
             Status::Timeout => "Action timed out; side effects may have occurred".into(),
             Status::Unsupported => "Action unsupported".into(),
@@ -424,12 +439,37 @@ impl Outcome {
                 }
             },
         };
+        let mut details = self.details.clone();
+        if let Some(code) = self.diagnostic {
+            if !details.contains(&code) {
+                details.push(code);
+            }
+        }
+        for code in &details {
+            let text = code.public_message();
+            if !message.contains(text) {
+                message.push_str("; ");
+                message.push_str(text);
+            }
+        }
+        for layout in &self.layouts {
+            message.push_str(&format!(
+                "; {} verified/restored, {} changed, {} failed, {} remaining, {} unknown",
+                layout.verified, layout.changed, layout.failed, layout.remaining, layout.unknown
+            ));
+        }
         Self {
             status: self.status.clone(),
             message,
             output: None,
             diagnostic: self.diagnostic,
+            details,
+            layouts: self.layouts.clone(),
         }
+    }
+    pub fn with_layout(mut self, summary: LayoutSummary) -> Self {
+        self.layouts.push(summary);
+        self
     }
     pub fn with_output(mut self, output: Output) -> Self {
         self.output = Some(output);

@@ -6,7 +6,7 @@ use std::{
     ffi::c_void,
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::Path,
-    sync::{Condvar, Mutex, OnceLock},
+    sync::{atomic::{AtomicBool, Ordering}, Condvar, Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 pub type Handle = isize;

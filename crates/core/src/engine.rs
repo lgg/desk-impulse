@@ -91,7 +91,6 @@ fn checked_outcome(mut outcome: Outcome, control: &Control<'_>) -> Outcome {
         outcome.message =
             "Action exceeded its deadline or was cancelled; side effects may have occurred".into();
         outcome.output = None;
-        outcome.diagnostic = None;
     }
     outcome
 }
@@ -123,6 +122,9 @@ pub fn run(
             &control,
         );
     };
+    let mut details = Vec::new();
+    let mut layouts = Vec::new();
+    let mut result = (|| {
     let mut previous = false;
     let mut failed = false;
     let mut executed = 0;
@@ -188,6 +190,12 @@ pub fn run(
             platform.execute(&next.action, settings, ctx, &outputs, &step_control),
             &step_control,
         );
+        for code in outcome.diagnostic.iter().chain(&outcome.details) {
+            if !details.contains(code) {
+                details.push(*code);
+            }
+        }
+        layouts.extend(outcome.layouts.iter().cloned());
         executed += 1;
         previous = outcome.status == Status::Success;
         if matches!(outcome.status, Status::Success | Status::Partial) {
@@ -234,6 +242,10 @@ pub fn run(
         out.diagnostic = Some(DiagnosticCode::WorkflowSkipped);
     }
     checked_outcome(out, &control)
+    })();
+    result.details = details;
+    result.layouts = layouts;
+    result
 }
 #[cfg(test)]
 mod tests {
@@ -713,5 +725,28 @@ mod repeated_output_tests {
         assert_eq!(platform.0, 2);
         assert_eq!(out.status, Status::Partial);
         assert!(out.output.is_none());
+    }
+}
+
+#[cfg(test)]
+mod public_effect_tests {
+    use super::*;
+    #[test]
+    fn timeout_retains_typed_recovery_details_without_output() {
+        let cancelled = AtomicBool::new(true);
+        let control = Control { cancelled: &cancelled, deadline: Instant::now() };
+        let outcome = checked_outcome(
+            Outcome::new(Status::Partial, "private URL")
+                .with_diagnostic(DiagnosticCode::LayoutOutcomeUnknown)
+                .with_output(Output::ExitCode(42))
+                .with_layout(LayoutSummary { verified: 1, changed: 1, failed: 1, remaining: 1, unknown: 1 }),
+            &control,
+        ).redacted();
+        assert_eq!(outcome.status, Status::Cancelled);
+        assert!(outcome.output.is_none());
+        assert_eq!(outcome.diagnostic, Some(DiagnosticCode::LayoutOutcomeUnknown));
+        assert_eq!(outcome.layouts[0].unknown, 1);
+        assert!(outcome.message.contains("Undo evidence retained"));
+        assert!(!outcome.message.contains("private URL"));
     }
 }

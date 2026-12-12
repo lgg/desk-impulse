@@ -1406,7 +1406,7 @@ fn local_server(
                                         &closing,
                                         Instant::now() + Duration::from_secs(310),
                                     )?;
-                                    Ok(json!({"status":result.status,"message":result.message}))
+                                    Ok(json!({"status":result.status,"message":result.message,"diagnostic":result.diagnostic,"details":result.details,"layouts":result.layouts}))
                                 }
                                 _ => Err(anyhow!("Unsupported command")),
                             })();
