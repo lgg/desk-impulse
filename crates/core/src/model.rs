@@ -300,6 +300,7 @@ pub enum Output {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DiagnosticCode {
     LaunchUnverified,
+    TerminalElevationConflict,
     BrowserPlacementUnverified,
     BrowserFocusUnverified,
     WindowFailed,
@@ -321,6 +322,7 @@ impl DiagnosticCode {
     fn public_message(self) -> &'static str {
         match self {
             Self::LaunchUnverified => "Windows accepted launch; window identity could not be established",
+            Self::TerminalElevationConflict => "Terminal default profile requests elevation; select an elevated launch explicitly",
             Self::BrowserFocusUnverified => "Browser tab verified; focus could not be verified",
             Self::BrowserPlacementUnverified => {
                 "Browser action completed; placement could not be verified"

@@ -148,9 +148,9 @@ impl Recipe {
         }
     }
 
-    pub fn validate_privilege(&self, elevated: bool) -> Result<()> {
+    pub fn privilege_compatible(&self, elevated: bool) -> Result<bool> {
         if elevated {
-            return Ok(());
+            return Ok(true);
         }
         let root = local_appdata().ok_or_else(|| anyhow!("Terminal profile location unavailable"))?;
         let families: Vec<&str> = match &self.host {
@@ -162,11 +162,12 @@ impl Recipe {
         for family in families {
             let path = root.join("Packages").join(family).join(r"LocalState\settings.json");
             if let Some(settings) = read_settings(&path)? {
-                ensure!(!default_profile_elevates(&settings)?,
-                    "The Windows Terminal default profile requests elevation; select an elevated launch explicitly");
+                if default_profile_elevates(&settings)? {
+                    return Ok(false);
+                }
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 

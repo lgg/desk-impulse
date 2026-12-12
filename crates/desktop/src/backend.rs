@@ -760,7 +760,10 @@ impl Windows {
                 }
                 interrupted(c)?;
                 let probe = if let Some(recipe) = &recipe {
-                    recipe.validate_privilege(*elevated)?;
+                    if !recipe.privilege_compatible(*elevated)? {
+                        return Ok(Outcome::new(Status::Failed, "Terminal default profile requests elevation; select an elevated launch explicitly")
+                            .with_diagnostic(DiagnosticCode::TerminalElevationConflict));
+                    }
                     Some(crate::terminal::Probe::prepare(cwd)?)
                 } else {
                     None

@@ -188,7 +188,7 @@ fn cancel_and_drain(handle: Handle, operation: &mut Overlapped) -> io::Result<u3
 }
 struct Pending {
     handle: Option<Owned>,
-    _event: Owned,
+    signal: Owned,
     operation: Box<Overlapped>,
     active: bool,
 }
@@ -209,18 +209,18 @@ impl Pending {
                 _ => return Err(error),
             }
         };
-        Ok(Self { handle: Some(handle), _event: signal, operation, active })
+        Ok(Self { handle: Some(handle), signal: signal, operation, active })
     }
     fn ready(&mut self, timeout: Duration) -> io::Result<bool> {
         if !self.active {
             return Ok(true);
         }
-        let handle = self.handle.as_ref().expect("pending pipe owns handle").0;
+        let handle = self.handle.as_ref().ok_or_else(|| io::Error::other("Pending pipe missing"))?.0;
         // SAFETY: event remains owned while the connection operation is active.
-        match unsafe { WaitForSingleObject(self._event.0, wait_ms(timeout)) } {
+        match unsafe { WaitForSingleObject(self.signal.0, wait_ms(timeout)) } {
             WAIT_TIMEOUT => Ok(false),
             WAIT_OBJECT => {
-                let result = complete(handle, &mut self.operation, false);
+                let result = complete(handle, &mut self.operation, true);
                 self.active = false;
                 result.map(|_| true)
             }
@@ -355,13 +355,12 @@ pub fn connect(nonce: &str, deadline: Instant) -> Result<Stream> {
 fn perform_io(
     handle: Handle,
     timeout: Duration,
-    start: impl FnOnce(*mut Overlapped, *mut u32) -> i32,
+    start: impl FnOnce(*mut Overlapped) -> i32,
 ) -> io::Result<usize> {
     let signal = event()?;
     let mut operation = Overlapped::new(signal.0);
-    let mut count = 0u32;
-    if start(&mut operation, &mut count) != 0 {
-        return Ok(count as usize);
+    if start(&mut operation) != 0 {
+        return complete(handle, &mut operation, true).map(|count| count as usize);
     }
     let error = io::Error::last_os_error();
     if error.raw_os_error() != Some(IO_PENDING) {
@@ -370,7 +369,7 @@ fn perform_io(
     // SAFETY: the signal and operation remain valid until completion below.
     let wait = unsafe { WaitForSingleObject(signal.0, wait_ms(timeout)) };
     if wait == WAIT_OBJECT {
-        return complete(handle, &mut operation, false).map(|count| count as usize);
+        return complete(handle, &mut operation, true).map(|count| count as usize);
     }
     let wait_error = if wait == WAIT_TIMEOUT {
         io::Error::from(io::ErrorKind::TimedOut)
@@ -391,8 +390,8 @@ impl Read for Stream {
         let size = buffer.len().min(u32::MAX as usize) as u32;
         // SAFETY: perform_io drains the operation before returning, while the
         // caller's writable buffer and the owned handle are still valid.
-        match perform_io(self.handle.0, self.read_timeout, |operation, count| unsafe {
-            ReadFile(self.handle.0, buffer.as_mut_ptr().cast(), size, count, operation)
+        match perform_io(self.handle.0, self.read_timeout, |operation| unsafe {
+            ReadFile(self.handle.0, buffer.as_mut_ptr().cast(), size, std::ptr::null_mut(), operation)
         }) {
             Err(error) if matches!(error.raw_os_error(), Some(BROKEN_PIPE | NO_DATA | NOT_CONNECTED)) => Ok(0),
             result => result,
@@ -407,8 +406,8 @@ impl Write for Stream {
         let size = buffer.len().min(u32::MAX as usize) as u32;
         // SAFETY: perform_io drains the operation before returning, while the
         // caller's buffer and the owned handle are still valid.
-        perform_io(self.handle.0, self.write_timeout, |operation, count| unsafe {
-            WriteFile(self.handle.0, buffer.as_ptr().cast(), size, count, operation)
+        perform_io(self.handle.0, self.write_timeout, |operation| unsafe {
+            WriteFile(self.handle.0, buffer.as_ptr().cast(), size, std::ptr::null_mut(), operation)
         })
     }
     fn flush(&mut self) -> io::Result<()> {
