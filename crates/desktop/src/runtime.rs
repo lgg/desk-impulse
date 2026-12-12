@@ -454,6 +454,9 @@ impl std::fmt::Display for SettingsValidation {
 impl std::error::Error for SettingsValidation {}
 
 fn safe_control_error(error: &anyhow::Error, fallback: &str) -> String {
+    if let Some(conflict) = error.downcast_ref::<config::SettingsConflict>() {
+        return conflict.to_string();
+    }
     if let Some(validation) = error.downcast_ref::<SettingsValidation>() {
         return validation.to_string();
     }
@@ -790,6 +793,8 @@ fn startup_value(enable: bool) -> Result<Option<std::ffi::OsString>> {
     let mut value = std::ffi::OsString::from("\"");
     value.push(exe.as_os_str());
     value.push("\" --tray");
+    use std::os::windows::ffi::OsStrExt;
+    ensure!(value.encode_wide().count() <= 260, "Autostart command exceeds Windows Run length limit");
     Ok(Some(value))
 }
 fn read_startup() -> Result<Option<std::ffi::OsString>> {
@@ -841,7 +846,9 @@ fn apply(
     hot: &HotService,
     paused: bool,
     path: &Path,
+    disk: &mut config::DiskRevision,
 ) -> Result<()> {
+    disk.verify(path)?;
     candidate
         .validate()
         .map_err(|error| SettingsValidation(error.to_string()))?;
@@ -856,7 +863,7 @@ fn apply(
     }
     let startup_result = startup_value(candidate.autostart).and_then(|desired| {
         startup_transaction(desired, read_startup, write_startup, || {
-            config::save(path, &candidate, win::atomic_replace)
+            config::save_checked(path, &candidate, disk, win::atomic_replace)
         })
     });
     if let Err(e) = startup_result {
@@ -898,9 +905,9 @@ fn worker(
     hot: Arc<HotService>,
     path: PathBuf,
     paused_state: Arc<AtomicBool>,
-    lifecycle: (Arc<AtomicU64>, Arc<AtomicBool>, bool),
+    lifecycle: (Arc<AtomicU64>, Arc<AtomicBool>, bool, config::DiskRevision),
 ) {
-    let (revision, shutdown, read_only) = lifecycle;
+    let (revision, shutdown, read_only, mut disk) = lifecycle;
     let mut reported_paused = hotkeys_unavailable(&paused_state, &hot.blocked);
     while let Ok(job) = rx.recv() {
         if shutdown.load(Ordering::Acquire) {
@@ -940,12 +947,12 @@ fn worker(
         let result: Result<()> = (|| {
             match job {
                 Job::Apply(s) => {
-                    apply(s.clone(), &settings, &hot, paused, &path)?;
+                    apply(s.clone(), &settings, &hot, paused, &path, &mut disk)?;
                     let _ = events.send(Event::Applied(s));
                 }
                 Job::Import(p) => {
                     let s = Arc::new(config::read(&p)?);
-                    apply(s.clone(), &settings, &hot, paused, &path)?;
+                    apply(s.clone(), &settings, &hot, paused, &path, &mut disk)?;
                     let _ = events.send(Event::Applied(s));
                 }
                 Job::Export(p) => {
@@ -1576,7 +1583,9 @@ pub fn main() -> Result<()> {
     let path = config_path()?;
     let settings_lock = settings_access(&path, args.iter().any(|arg| arg == "--read-only"))?;
     let read_only = settings_lock.is_none();
+    let disk = config::DiskRevision::capture(&path)?;
     let (initial, recovered) = config::load(&path)?;
+    disk.verify(&path)?;
     let initial = Arc::new(initial);
     let settings = Arc::new(RwLock::new(initial.clone()));
     let (cancel, visible) = (
@@ -1678,7 +1687,7 @@ pub fn main() -> Result<()> {
                     hot,
                     worker_path,
                     control_paused,
-                    (control_revision, control_shutdown, read_only),
+                    (control_revision, control_shutdown, read_only, disk),
                 )
             })?,
     );
