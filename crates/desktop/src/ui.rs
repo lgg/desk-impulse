@@ -10,9 +10,10 @@ use desk_impulse_core::{
 use eframe::egui::{self, Color32, RichText, Ui, Vec2};
 use std::{
     path::PathBuf,
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::{AtomicBool, Ordering}, Arc},
     time::Duration,
 };
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem},
     Icon, TrayIcon, TrayIconBuilder,
@@ -45,13 +46,57 @@ fn primary_button(label: &str) -> egui::Button<'static> {
 }
 
 fn empty_state(ui: &mut Ui, title: &str, description: &str) {
-    ui.group(|ui| {
+    surface(ui, |ui| {
         ui.set_min_width((ui.available_width() - 12.0).max(0.0));
         ui.add_space(12.0);
         ui.strong(t(title));
         ui.label(t(description));
         ui.add_space(12.0);
     });
+}
+
+fn action_button(ui: &mut Ui, label: impl Into<egui::WidgetText>) -> egui::Response {
+    let response = ui.add(egui::Button::new(label));
+    button_feedback(ui, response)
+}
+
+fn button_feedback(ui: &Ui, response: egui::Response) -> egui::Response {
+    let emphasis = ui.ctx().animate_bool_with_time(
+        response.id,
+        response.enabled() && (response.hovered() || response.has_focus()),
+        0.14,
+    );
+    if emphasis > 0.0 && response.enabled() {
+        ui.painter().rect_stroke(
+            response.rect.shrink(0.5),
+            8.0,
+            egui::Stroke::new(
+                if response.is_pointer_button_down_on() { 2.0 } else { 1.0 },
+                ACCENT.gamma_multiply(emphasis),
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
+    response
+}
+
+fn enabled_button(ui: &mut Ui, enabled: bool, button: egui::Button<'_>) -> egui::Response {
+    let response = ui.add_enabled(enabled, button);
+    button_feedback(ui, response)
+}
+
+fn surface(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    let fill = ui.visuals().window_fill;
+    let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(12)
+        .inner_margin(egui::Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 2.0).max(0.0));
+            add_contents(ui);
+        });
 }
 
 fn inventory_button(ui: &mut Ui, label: &str, pending: bool) -> bool {
@@ -102,6 +147,8 @@ fn dashboard_style(dark: bool) -> egui::Style {
     v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT);
     v.widgets.hovered.fg_stroke = egui::Stroke::new(1.5, ink);
     v.widgets.active = v.widgets.hovered;
+    v.widgets.active.bg_fill = if dark { Color32::from_gray(68) } else { Color32::from_gray(208) };
+    v.widgets.active.weak_bg_fill = v.widgets.active.bg_fill;
     v.widgets.open = v.widgets.hovered;
     for widget in [
         &mut v.widgets.noninteractive,
@@ -113,6 +160,7 @@ fn dashboard_style(dark: bool) -> egui::Style {
         widget.corner_radius = egui::CornerRadius::same(8);
     }
     v.window_corner_radius = egui::CornerRadius::same(12);
+    v.window_stroke = egui::Stroke::new(1.0, border);
     v.menu_corner_radius = egui::CornerRadius::same(10);
     v.selection.bg_fill = if dark {
         Color32::from_rgb(43, 62, 100)
@@ -131,6 +179,7 @@ fn dashboard_style(dark: bool) -> egui::Style {
     style.spacing.button_padding = Vec2::new(13.0, 8.0);
     style.spacing.interact_size = Vec2::new(44.0, 34.0);
     style.spacing.text_edit_width = 280.0;
+    style.spacing.window_margin = egui::Margin::same(14);
     for (kind, size) in [
         (egui::TextStyle::Small, 12.0),
         (egui::TextStyle::Body, 15.0),
@@ -645,7 +694,7 @@ fn args_editor(ui: &mut Ui, args: &mut Vec<String>) {
                             ui.label(t(
                                 "Oversized argument retained; remove or replace it before running",
                             ));
-                            if ui.small_button(t("Clear")).clicked() {
+                            if action_button(ui, t("Clear")).clicked() {
                                 arg.clear();
                             }
                         } else {
@@ -654,7 +703,7 @@ fn args_editor(ui: &mut Ui, args: &mut Vec<String>) {
                                     .desired_width((ui.available_width() - 42.0).max(80.0)),
                             );
                         }
-                        if ui.small_button("−").clicked() {
+                        if action_button(ui, "−").clicked() {
                             remove = Some(i);
                         }
                     });
@@ -664,7 +713,7 @@ fn args_editor(ui: &mut Ui, args: &mut Vec<String>) {
     if let Some(i) = remove {
         args.remove(i);
     }
-    if ui.button(t("Add argument")).clicked() {
+    if action_button(ui, t("Add argument")).clicked() {
         args.push(String::new());
     }
 }
@@ -761,7 +810,7 @@ fn edit_action(
                             (true, "Apply standard preset; reset arguments and directory"),
                             (false, "Apply preset; keep custom arguments and directory"),
                         ] {
-                            if ui.button(t(description)).clicked() {
+                            if action_button(ui, t(description)).clicked() {
                                 apply_launch_preset(
                                     (exe, admin),
                                     reset,
@@ -947,7 +996,7 @@ fn edit_action(
                             ui.push_id(i, |ui| {
                                 ui.horizontal(|ui| {
                                     action_picker(ui, "layout_output", id, s);
-                                    if ui.small_button(t("Remove")).clicked() {
+                                    if action_button(ui, t("Remove")).clicked() {
                                         remove = Some(i);
                                     }
                                 });
@@ -957,7 +1006,7 @@ fn edit_action(
                 if let Some(i) = remove {
                     selection.outputs.remove(i);
                 }
-                if ui.button(t("Add output")).clicked() {
+                if action_button(ui, t("Add output")).clicked() {
                     selection.outputs.push(String::new());
                 }
             }
@@ -1090,13 +1139,13 @@ fn edit_action(
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
                             ui.strong(format!("{} {}", t("Step"), i + 1));
-                            if ui.small_button("↑").clicked() && i > 0 {
+                            if action_button(ui, "↑").clicked() && i > 0 {
                                 move_step = Some((i, i - 1));
                             }
-                            if ui.small_button("↓").clicked() && i + 1 < len {
+                            if action_button(ui, "↓").clicked() && i + 1 < len {
                                 move_step = Some((i, i + 1));
                             }
-                            if ui.small_button("−").clicked() {
+                            if action_button(ui, "−").clicked() {
                                 remove = Some(i);
                             }
                         });
@@ -1155,7 +1204,7 @@ fn edit_action(
             } else if let Some((a, b)) = move_step {
                 steps.swap(a, b);
             }
-            if ui.button(t("Add workflow step")).clicked() {
+            if action_button(ui, t("Add workflow step")).clicked() {
                 steps.push(Step {
                     action: String::new(),
                     condition: Condition::Always,
@@ -1223,6 +1272,7 @@ struct Desktop {
     theme: Option<bool>,
     system_dark: bool,
     quit: bool,
+    quit_requested: Arc<AtomicBool>,
     quit_pending: bool,
     quit_prompt: bool,
     startup_verified: Option<bool>,
@@ -1234,35 +1284,30 @@ struct Desktop {
     inventory_state: InventoryState,
     tabs_state: InventoryState,
     _tray: TrayIcon,
-    open: MenuItem,
-    pause: MenuItem,
-    exit: MenuItem,
-    menu_events: std::sync::mpsc::Receiver<MenuEvent>,
-    tray_events: std::sync::mpsc::Receiver<tray_icon::TrayIconEvent>,
+    _menu_items: [MenuItem; 3],
     brand: egui::TextureHandle,
 }
 impl Desktop {
     fn new(
         client: Client,
         ctx: &egui::Context,
+        hwnd: win::Hwnd,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let wake = ctx.clone();
         let visible = client.visible.clone();
         client.events.set_waker(move || {
             if visible.load(Ordering::Acquire) {
-                win::wake_settings_window(false);
+                win::wake_settings_window(hwnd, false);
             }
             wake.request_repaint();
         });
-        let (menu_tx, menu_events) = std::sync::mpsc::sync_channel(16);
-
-        let (tray_tx, tray_events) = std::sync::mpsc::sync_channel(4);
+        let quit_requested = Arc::new(AtomicBool::new(false));
         let wake = ctx.clone();
+        let visible = client.visible.clone();
         tray_icon::TrayIconEvent::set_event_handler(Some(move |event| {
-            if matches!(&event, tray_icon::TrayIconEvent::DoubleClick { .. })
-                && tray_tx.try_send(event).is_ok()
-            {
-                win::wake_settings_window(true);
+            if matches!(&event, tray_icon::TrayIconEvent::DoubleClick { .. }) {
+                visible.store(true, Ordering::Release);
+                win::wake_settings_window(hwnd, true);
                 wake.request_repaint();
             }
         }));
@@ -1277,15 +1322,28 @@ impl Desktop {
         let exit = MenuItem::new(t("Quit"), true, None);
         menu.append_items(&[&open, &pause, &exit])?;
         let open_id = open.id().clone();
+        let pause_id = pause.id().clone();
         let exit_id = exit.id().clone();
         let wake = ctx.clone();
+        let visible = client.visible.clone();
+        let requested = quit_requested.clone();
+        let jobs = client.jobs.clone();
+        let events = client.events.clone();
+        let shutdown = client.shutdown.clone();
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-            let restore = event.id == open_id || event.id == exit_id;
-            if menu_tx.try_send(event).is_ok() {
-                if restore {
-                    win::wake_settings_window(true);
-                }
+            if shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            if event.id == open_id {
+                visible.store(true, Ordering::Release);
+                win::wake_settings_window(hwnd, true);
                 wake.request_repaint();
+            } else if event.id == exit_id {
+                requested.store(true, Ordering::Release);
+                win::wake_settings_window(hwnd, true);
+                wake.request_repaint();
+            } else if event.id == pause_id && jobs.try_send(Job::TogglePause).is_err() {
+                let _ = events.send(Event::Status(t("Action queue is full")));
             }
         }));
         let icon = Icon::from_rgba(ICON.to_vec(), 128, 128)?;
@@ -1339,6 +1397,7 @@ impl Desktop {
             theme: None,
             system_dark: client_system_dark,
             quit: false,
+            quit_requested,
             quit_pending: false,
             quit_prompt: false,
             startup_verified: None,
@@ -1350,11 +1409,7 @@ impl Desktop {
             inventory_state,
             tabs_state: InventoryState::Unloaded,
             _tray: tray,
-            open,
-            pause,
-            exit,
-            menu_events,
-            tray_events,
+            _menu_items: [open, pause, exit],
             brand,
         })
     }
@@ -1459,6 +1514,7 @@ impl Desktop {
             return;
         }
         self.theme = Some(dark);
+        ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
         ctx.set_style(dashboard_style(dark));
     }
     fn events(&mut self, ctx: &egui::Context) {
@@ -1637,7 +1693,7 @@ impl Desktop {
                 "Create your first action",
                 "Launch an app, focus a window, open a website or arrange your desktop with one shortcut.",
             );
-            if ui.button(t("Explore action types")).clicked() {
+            if action_button(ui, t("Explore action types")).clicked() {
                 self.navigate(GUIDE_PAGE);
             }
             return;
@@ -1713,8 +1769,8 @@ impl Desktop {
             Action::Workflow { steps: Vec::new() },
         );
         ui.horizontal_wrapped(|ui| {
-            duplicate = ui.button(t("Duplicate")).clicked();
-            delete = ui.button(t("Delete")).clicked();
+            duplicate = action_button(ui, t("Duplicate")).clicked();
+            delete = action_button(ui, t("Delete")).clicked();
             run = ui
                 .add_enabled(
                     self.saved
@@ -1749,13 +1805,13 @@ impl Desktop {
                 ui.horizontal_wrapped(|ui| {
                     if let TriggerKind::Hotkey(h) = &trigger.kind {
                         ui.checkbox(&mut trigger.enabled, t("Enabled"));
-                        if ui.button(h.label()).clicked() {
+                        if action_button(ui, h.label()).clicked() {
                             rec = Some(trigger.id.clone());
                         }
                     } else {
                         ui.label(t("Unsupported external trigger; not active"));
                     }
-                    if ui.small_button(t("Remove")).clicked() {
+                    if action_button(ui, t("Remove")).clicked() {
                         remove = Some(trigger.id.clone());
                     }
                 });
@@ -1764,7 +1820,7 @@ impl Desktop {
         if let Some(x) = remove {
             self.draft.triggers.retain(|t| t.id != x);
         }
-        if ui.button(t("Record shortcut")).clicked() {
+        if action_button(ui, t("Record shortcut")).clicked() {
             let trigger_id = fresh();
             self.draft.triggers.push(TriggerSpec {
                 id: trigger_id.clone(),
@@ -1884,9 +1940,9 @@ impl Desktop {
         }
         let (mut dup, mut del, mut bind) = (false, false, false);
         ui.horizontal_wrapped(|ui| {
-            dup = ui.button(t("Duplicate")).clicked();
-            del = ui.button(t("Delete")).clicked();
-            bind = ui.button(t("Bind shortcut")).clicked();
+            dup = action_button(ui, t("Duplicate")).clicked();
+            del = action_button(ui, t("Delete")).clicked();
+            bind = action_button(ui, t("Bind shortcut")).clicked();
         });
         if dup {
             let mut s = self.draft.snippets[i].clone();
@@ -2157,10 +2213,10 @@ impl Desktop {
             }
         });
         ui.separator();
-        if ui.button(t("About DeskImpulse")).clicked() {
+        if action_button(ui, t("About DeskImpulse")).clicked() {
             self.navigate(ABOUT_PAGE);
         }
-        if ui.button(t("Quit DeskImpulse")).clicked() {
+        if action_button(ui, t("Quit DeskImpulse")).clicked() {
             self.request_quit(ui.ctx());
         }
     }
@@ -2174,7 +2230,7 @@ impl Desktop {
             if ui.add_enabled(!self.history.is_empty(), egui::Button::new(t("Clear results"))).clicked() {
                 self.history.clear();
             }
-            if ui.button(t("Cancel active action")).clicked() {
+            if action_button(ui, t("Cancel active action")).clicked() {
                 self.client.cancel.store(true, Ordering::Release);
                 self.status = t("Cancellation requested");
             }
@@ -2186,7 +2242,29 @@ impl Desktop {
             ui.group(|ui| { ui.label(row); });
         }
     }
+    fn cancel_recording(&mut self) {
+        if self.record_new {
+            if let Some(id) = &self.recording {
+                self.draft.triggers.retain(|trigger| &trigger.id != id);
+            }
+        }
+        self.recording = None;
+        self.record_new = false;
+        win::RECORDING.store(false, Ordering::Release);
+    }
+
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.cancel_recording();
+        self.client.visible.store(false, Ordering::Release);
+        self.shown = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
     fn request_quit(&mut self, ctx: &egui::Context) {
+        self.cancel_recording();
+        if self.quit || self.quit_pending {
+            return;
+        }
         if needs_quit_confirmation(self.dirty(), self.pending.is_some()) {
             self.quit_prompt = true;
             self.client.visible.store(true, Ordering::Release);
@@ -2219,11 +2297,11 @@ impl Desktop {
             (4, "05  Verify your shortcuts", "Save changes, run an action and inspect the confirmed outcome.", "Open diagnostics"),
         ];
         for (page, heading, body, button) in steps {
-            ui.group(|ui| {
+            surface(ui, |ui| {
                 ui.set_min_width((ui.available_width() - 12.0).max(0.0));
                 ui.heading(t(heading));
                 ui.label(t(body));
-                if ui.button(t(button)).clicked() {
+                if action_button(ui, t(button)).clicked() {
                     self.navigate(page);
                 }
             });
@@ -2243,10 +2321,10 @@ impl Desktop {
             "Restore the last supported layout or display transfer.",
         ];
         for (i, label) in KINDS.iter().enumerate() {
-            ui.group(|ui| {
+            surface(ui, |ui| {
                 ui.strong(t(label));
                 ui.label(t(descriptions[i]));
-                if ui.button(t("Configure this type")).clicked() {
+                if action_button(ui, t("Configure this type")).clicked() {
                     self.new_kind = i;
                     self.navigate(0);
                 }
@@ -2256,7 +2334,7 @@ impl Desktop {
 
     fn about(&mut self, ui: &mut Ui) {
         section(ui, "About", "Your workspace. One action away.");
-        ui.group(|ui| {
+        surface(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.image((self.brand.id(), Vec2::splat(72.0)));
                 ui.vertical(|ui| {
@@ -2299,7 +2377,7 @@ impl Desktop {
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.label(t("Press a modifier and a key. Escape cancels."));
-                if ui.button(t("Cancel")).clicked() {
+                if action_button(ui, t("Cancel")).clicked() {
                     done = true;
                 }
                 if done {
@@ -2352,31 +2430,14 @@ impl eframe::App for Desktop {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        while let Ok(e) = self.menu_events.try_recv() {
-            if e.id == self.open.id().clone() {
-                self.client.visible.store(true, Ordering::Release);
-            } else if e.id == self.pause.id().clone() {
-                self.submit(Job::Pause(!self.paused));
-            } else if e.id == self.exit.id().clone() {
-                self.request_quit(ctx);
-            }
-        }
-        while let Ok(e) = self.tray_events.try_recv() {
-            if matches!(e, tray_icon::TrayIconEvent::DoubleClick { .. }) {
-                self.client.visible.store(true, Ordering::Release);
-            }
+        if self.quit_requested.swap(false, Ordering::AcqRel) {
+            self.request_quit(ctx);
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.client.visible.store(false, Ordering::Release);
-            if self.record_new {
-                if let Some(id) = &self.recording {
-                    self.draft.triggers.retain(|t| &t.id != id);
-                }
+            if !self.quit_prompt && !self.quit_pending {
+                self.hide_to_tray(ctx);
             }
-            self.recording = None;
-            self.record_new = false;
-            win::RECORDING.store(false, Ordering::Release);
         }
         let visible = self.client.visible.load(Ordering::Acquire);
         if self.shown != visible {
@@ -2391,6 +2452,12 @@ impl eframe::App for Desktop {
             return;
         }
         self.theme(ctx);
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
+            && self.dirty() && self.pending.is_none() && self.recording.is_none()
+            && !self.client.read_only && !self.quit_prompt && self.import_confirm.is_none()
+        {
+            self.submit(Job::Apply(Arc::new(self.draft.clone())));
+        }
         let dirty = self.dirty();
         let wide = ctx.input(|i| i.screen_rect().width()) > 820.0;
         egui::TopBottomPanel::top("titlebar").show(ctx, |ui| {
@@ -2405,15 +2472,14 @@ impl eframe::App for Desktop {
                 } else if drag.drag_started() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
-                if ui.button("−").on_hover_text(t("Minimize")).clicked() {
+                if action_button(ui, "−").on_hover_text(t("Minimize")).clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
-                if ui.button(if maximized { "❐" } else { "□" }).on_hover_text(t("Maximize or restore")).clicked() {
+                if action_button(ui, if maximized { "❐" } else { "□" }).on_hover_text(t("Maximize or restore")).clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                 }
-                if ui.button("×").on_hover_text(t("Hide to tray")).clicked() {
-                    self.client.visible.store(false, Ordering::Release);
-                    ctx.request_repaint();
+                if action_button(ui, "×").on_hover_text(t("Hide to tray")).clicked() {
+                    self.hide_to_tray(ctx);
                 }
             });
         });
@@ -2424,8 +2490,7 @@ impl eframe::App for Desktop {
                 if self.client.read_only {
                     ui.label(t("Read-only settings: persistent changes are disabled"));
                 }
-                if ui
-                    .button(t(if self.paused { "Resume" } else { "Pause" }))
+                if action_button(ui, t(if self.paused { "Resume" } else { "Pause" }))
                     .clicked()
                 {
                     self.submit(Job::Pause(!self.paused));
@@ -2510,6 +2575,9 @@ impl eframe::App for Desktop {
                     }
                 });
         });
+        if !self.quit_prompt && self.import_confirm.is_none() && self.recording.is_none() {
+            resize_edges(ctx);
+        }
         self.recorder(ctx);
         if let Some((_, confirmed_draft)) = &self.import_confirm {
             let unchanged = confirmed_draft.as_ref() == &self.draft;
@@ -2534,7 +2602,7 @@ impl eframe::App for Desktop {
                     {
                         decision = Some(true);
                     }
-                    if ui.button(t("Cancel")).clicked() {
+                    if action_button(ui, t("Cancel")).clicked() {
                         decision = Some(false);
                     }
                 });
@@ -2554,7 +2622,7 @@ impl eframe::App for Desktop {
                 .show(ctx, |ui| {
                     if self.pending.is_some() {
                         ui.label(t("Settings are being saved."));
-                        if ui.button(t("Wait and quit")).clicked() {
+                        if action_button(ui, t("Wait and quit")).clicked() {
                             self.quit_pending = true;
                             self.quit_prompt = false;
                         }
@@ -2573,13 +2641,13 @@ impl eframe::App for Desktop {
                                 self.quit_prompt = false;
                             }
                         }
-                        if ui.button(t("Discard and quit")).clicked() {
+                        if action_button(ui, t("Discard and quit")).clicked() {
                             self.quit = true;
                             self.client.stop();
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                     }
-                    if ui.button(t("Cancel")).clicked() {
+                    if action_button(ui, t("Cancel")).clicked() {
                         self.quit_pending = false;
                         self.quit_prompt = false;
                     }
@@ -2637,6 +2705,38 @@ fn eligible_rebind(settings: &Settings, displays: &[Display], old: &str, new: &s
         && displays.iter().filter(|d| d.id == new).count() == 1
 }
 
+fn resize_edges(ctx: &egui::Context) {
+    use egui::{CursorIcon, ResizeDirection as D};
+    if ctx.input(|input| input.viewport().maximized.unwrap_or(false)) {
+        return;
+    }
+    let rect = ctx.input(|input| input.screen_rect());
+    let edge = 5.0;
+    let corner = 12.0;
+    let zones = [
+        (D::North, CursorIcon::ResizeVertical, egui::Rect::from_min_max(rect.min + Vec2::new(corner, 0.0), egui::pos2(rect.max.x - corner, rect.min.y + edge))),
+        (D::South, CursorIcon::ResizeVertical, egui::Rect::from_min_max(egui::pos2(rect.min.x + corner, rect.max.y - edge), rect.max - Vec2::new(corner, 0.0))),
+        (D::West, CursorIcon::ResizeHorizontal, egui::Rect::from_min_max(rect.min + Vec2::new(0.0, corner), egui::pos2(rect.min.x + edge, rect.max.y - corner))),
+        (D::East, CursorIcon::ResizeHorizontal, egui::Rect::from_min_max(egui::pos2(rect.max.x - edge, rect.min.y + corner), rect.max - Vec2::new(0.0, corner))),
+        (D::NorthWest, CursorIcon::ResizeNwSe, egui::Rect::from_min_size(rect.min, Vec2::splat(corner))),
+        (D::NorthEast, CursorIcon::ResizeNeSw, egui::Rect::from_min_size(egui::pos2(rect.max.x - corner, rect.min.y), Vec2::splat(corner))),
+        (D::SouthWest, CursorIcon::ResizeNeSw, egui::Rect::from_min_size(egui::pos2(rect.min.x, rect.max.y - corner), Vec2::splat(corner))),
+        (D::SouthEast, CursorIcon::ResizeNwSe, egui::Rect::from_min_size(rect.max - Vec2::splat(corner), Vec2::splat(corner))),
+    ];
+    for (index, (direction, cursor, zone)) in zones.into_iter().enumerate() {
+        egui::Area::new(egui::Id::new(("resize-edge", index)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(zone.min)
+            .show(ctx, |ui| {
+                let (_, response) = ui.allocate_exact_size(zone.size(), egui::Sense::drag());
+                let response = response.on_hover_cursor(cursor);
+                if response.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+                }
+            });
+    }
+}
+
 fn needs_quit_confirmation(dirty: bool, pending: bool) -> bool {
     dirty || pending
 }
@@ -2660,7 +2760,12 @@ pub fn run(client: Client) -> anyhow::Result<()> {
     eframe::run_native(
         "DeskImpulse",
         options,
-        Box::new(move |cc| Ok(Box::new(Desktop::new(client, &cc.egui_ctx)?))),
+        Box::new(move |cc| {
+            let RawWindowHandle::Win32(handle) = cc.window_handle()?.as_raw() else {
+                return Err(anyhow::anyhow!("Expected a Win32 settings window").into());
+            };
+            Ok(Box::new(Desktop::new(client, &cc.egui_ctx, handle.hwnd.get())?))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
 }

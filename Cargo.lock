@@ -777,6 +777,7 @@ dependencies = [
  "anyhow",
  "desk-impulse-core",
  "eframe",
+ "raw-window-handle",
  "resvg",
  "serde",
  "serde_json",

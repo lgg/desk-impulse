@@ -27,6 +27,7 @@ pub enum Job {
     Identify(Vec<Display>),
     Tabs(u64),
     Pause(bool),
+    TogglePause,
     Import(PathBuf),
     Export(PathBuf),
     ExportDraft(PathBuf, Arc<Settings>),
@@ -105,7 +106,7 @@ impl EventBus {
             if s.closed {
                 return Err(());
             }
-            let empty = s.queue.is_empty();
+            let wake_required = s.queue.is_empty() || matches!(&event, Event::Show);
             let index = if let Some((family, generation)) = inventory_generation(&event) {
                 let pending = s
                     .queue
@@ -135,7 +136,7 @@ impl EventBus {
             };
             let removed = index.and_then(|i| s.queue.remove(i));
             s.queue.push_back(event);
-            (if empty { s.wake.clone() } else { None }, removed)
+            (if wake_required { s.wake.clone() } else { None }, removed)
         };
         drop(removed);
         if let Some(wake) = wake {
@@ -193,6 +194,13 @@ impl Client {
     pub fn stop(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.cancel.store(true, Ordering::Release);
+        let _ = self.jobs.try_send(Job::Shutdown);
+        let _ = self.inventory.try_send(Job::Shutdown);
+        let _ = self.actions.try_send(QueuedAction {
+            job: Job::Shutdown,
+            revision: 0,
+            deadline: Instant::now(),
+        });
     }
     pub fn submit(&self, job: Job) -> bool {
         if self.shutdown.load(Ordering::Acquire) || (self.read_only && writes_settings(&job)) {
@@ -947,7 +955,7 @@ fn worker(
             Job::Export(_) | Job::ExportDraft(..) => {
                 "Settings export failed; check validity, choose a new file and check permissions"
             }
-            Job::Pause(_) => "Shortcut state could not be changed; check conflicts or restart",
+            Job::Pause(_) | Job::TogglePause => "Shortcut state could not be changed; check conflicts or restart",
             Job::Register(_) => {
                 "Native host registration failed; check extension ID and permissions"
             }
@@ -955,7 +963,12 @@ fn worker(
             _ => "Control operation failed",
         };
         let paused = paused_state.load(Ordering::Acquire);
-        let _change = if settings_job || matches!(&job, Job::Pause(_)) {
+        let job = if matches!(&job, Job::TogglePause) {
+            Job::Pause(!hotkeys_unavailable(&paused_state, &hot.blocked))
+        } else {
+            job
+        };
+        let _change = if settings_job || matches!(&job, Job::Pause(_) | Job::TogglePause) {
             Some(SettingsChange::begin(&revision))
         } else {
             None
@@ -1016,6 +1029,7 @@ fn worker(
                     bridge::unregister()?;
                     let _ = events.send(Event::Status("Native host unregistered".into()));
                 }
+                Job::TogglePause => bail!("Toggle request was not normalized"),
                 Job::Shutdown => bail!("Shutdown request outside shutdown"),
                 Job::Run(..) | Job::RunUi(..) => bail!("Invocation routed to settings queue"),
             }
@@ -1957,6 +1971,17 @@ mod dispatch_tests {
 #[cfg(test)]
 mod mailbox_tests {
     use super::*;
+
+    #[test]
+    fn show_wakes_hidden_ui_even_when_other_events_are_queued() {
+        let bus = EventBus::default();
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = wakes.clone();
+        bus.set_waker(move || { count.fetch_add(1, Ordering::Relaxed); });
+        bus.send(Event::Status("pending".into())).unwrap();
+        bus.send(Event::Show).unwrap();
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    }
     #[test]
     fn event_storm_is_bounded_and_keeps_settings_completion() {
         let bus = EventBus::default();
