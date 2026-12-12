@@ -61,6 +61,7 @@ extern "system" {
         attributes: *mut SecurityAttributes,
     ) -> Handle;
     fn ConnectNamedPipe(pipe: Handle, overlapped: *mut Overlapped) -> i32;
+    fn DisconnectNamedPipe(pipe: Handle) -> i32;
     fn CreateFileW(
         name: *const u16,
         access: u32,
@@ -215,14 +216,23 @@ impl Pending {
         let mut operation = Box::new(Overlapped::new(signal.0));
         // SAFETY: the OVERLAPPED record is heap allocated and remains stable
         // until completion; the event and pipe are both owned by Pending.
-        let connected = unsafe { ConnectNamedPipe(handle.0, operation.as_mut()) };
-        let active = if connected != 0 {
-            false
-        } else {
+        let retry_until = Instant::now() + Duration::from_millis(100);
+        let active = loop {
+            let connected = unsafe { ConnectNamedPipe(handle.0, operation.as_mut()) };
+            if connected != 0 { break false; }
             let error = io::Error::last_os_error();
             match error.raw_os_error() {
-                Some(IO_PENDING) => true,
-                Some(PIPE_CONNECTED) => false,
+                Some(IO_PENDING) => break true,
+                Some(PIPE_CONNECTED) => break false,
+                Some(NO_DATA | BROKEN_PIPE | NOT_CONNECTED) => {
+                    let disconnected = unsafe { DisconnectNamedPipe(handle.0) };
+                    if disconnected == 0 {
+                        let error = io::Error::last_os_error();
+                        if !matches!(error.raw_os_error(), Some(NOT_CONNECTED | NO_DATA | BROKEN_PIPE)) { return Err(error); }
+                    }
+                    if Instant::now() >= retry_until { return Err(io::Error::from_raw_os_error(NO_DATA)); }
+                    operation = Box::new(Overlapped::new(signal.0));
+                }
                 _ => return Err(error),
             }
         };
@@ -291,13 +301,21 @@ impl Listener {
                     Some(BROKEN_PIPE | NO_DATA | NOT_CONNECTED)
                 ) =>
             {
-                self.pending = Pending::new(create_instance(&self.name, &self.sddl, false)?)?;
+                match Pending::new(create_instance(&self.name, &self.sddl, false)?) {
+                    Ok(next) => self.pending = next,
+                    Err(error) if matches!(error.raw_os_error(), Some(NO_DATA | BROKEN_PIPE | NOT_CONNECTED)) => {},
+                    Err(error) => return Err(error.into()),
+                }
                 return Ok(None);
             }
             Err(error) => return Err(error.into()),
         }
         // Keep an instance alive while opening the next one: no unowned name gap.
-        let next = Pending::new(create_instance(&self.name, &self.sddl, false)?)?;
+        let next = match Pending::new(create_instance(&self.name, &self.sddl, false)?) {
+            Ok(next) => next,
+            Err(error) if matches!(error.raw_os_error(), Some(NO_DATA | BROKEN_PIPE | NOT_CONNECTED)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
         let mut accepted = std::mem::replace(&mut self.pending, next);
         let handle = accepted
             .handle

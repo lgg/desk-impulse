@@ -262,14 +262,19 @@ fn send_inner(
         reply["token"].as_str() == Some(e.token.as_str()),
         "Invalid bridge authentication"
     );
-    write_socket_frame(&mut socket, &json!({"ack": e.token}), deadline, control)?;
-    ensure!(
-        reply["ok"].as_bool() == Some(true),
-        "Browser rejected action: {}",
-        reply["error"].as_str().unwrap_or("unknown error")
-    );
+    finish_response(reply, || write_socket_frame(&mut socket, &json!({"ack": e.token}), deadline, control))
+}
+fn finish_response(reply: Value, acknowledge: impl FnOnce() -> Result<()>) -> Result<Value> {
+    ensure!(reply["ok"].is_boolean(), "Invalid bridge response");
+    // The authenticated outcome is established before transport acknowledgement.
+    if let Err(error) = acknowledge() {
+        eprintln!("DeskImpulse response acknowledgement failed: {}", error);
+    }
+    ensure!(reply["ok"].as_bool() == Some(true), "Browser rejected action: {}",
+        reply["error"].as_str().unwrap_or("unknown error"));
     Ok(reply["result"].clone())
 }
+
 fn send_control(e: &Endpoint, mut body: Value, c: &Control<'_>) -> Result<Value> {
     c.check().map_err(|s| anyhow!("{s:?}"))?;
     let remaining = c
@@ -1502,5 +1507,16 @@ mod serialization_bound_tests {
         let mut output = Vec::new();
         assert!(native_write(&mut output, &value).is_err());
         assert!(output.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod ack_tests {
+    use super::*;
+    #[test]
+    fn authenticated_result_survives_failed_ack() {
+        assert_eq!(finish_response(json!({"ok":true,"result":42}), || anyhow::bail!("closed")).unwrap(), json!(42));
+        assert!(finish_response(json!({"ok":false,"error":"rejected"}), || anyhow::bail!("closed")).is_err());
+        assert!(finish_response(json!({"result":42}), || panic!("malformed response")).is_err());
     }
 }

@@ -268,7 +268,7 @@ pub fn verify_terminal_peer(socket: &desk_impulse::pipe::Stream, elevated: bool)
     Ok(())
 }
 
-pub fn local_pipe_acl() -> Result<String> {
+pub fn user_sid_string() -> Result<String> {
     let own = context(&open_process(std::process::id())?)?;
     let sid = &own.user;
     let authority = sid[2..8]
@@ -278,9 +278,11 @@ pub fn local_pipe_acl() -> Result<String> {
     for part in sid[8..].chunks_exact(4) {
         text.push_str(&format!("-{}", u32::from_le_bytes(part.try_into()?)));
     }
-    // Only the current account has access. The OS also rejects remote clients;
-    // effective token, logon session and integrity are checked after reading.
-    Ok(format!("D:P(A;;GA;;;{text})"))
+    Ok(text)
+}
+
+pub fn local_pipe_acl() -> Result<String> {
+    Ok(format!("D:P(A;;GA;;;{})", user_sid_string()?))
 }
 
 fn effective_pipe_context(pipe: &desk_impulse::pipe::Stream) -> Result<Context> {
@@ -474,5 +476,28 @@ mod pipe_lifecycle_tests {
         server.read_exact(&mut byte).unwrap();
         assert_eq!(byte, *b"x");
         assert!(verify_pipe_client(&server).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod churn_tests {
+    use super::*;
+    use desk_impulse::pipe::{Listener, connect};
+    use std::{io::{Read, Write}, time::{Duration, Instant}};
+    #[test]
+    fn repeated_disconnected_clients_do_not_stop_listener() {
+        let nonce = crate::bridge::token().unwrap();
+        let mut listener = Listener::bind(&nonce, local_pipe_acl().unwrap()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for _ in 0..32 {
+            drop(connect(&nonce, deadline).unwrap());
+            drop(listener.accept_for(Duration::from_millis(100)).unwrap());
+        }
+        let mut client = connect(&nonce, deadline).unwrap();
+        let mut server = listener.accept(deadline).unwrap();
+        client.write_all(b"x").unwrap();
+        let mut byte = [0];
+        server.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"x");
     }
 }

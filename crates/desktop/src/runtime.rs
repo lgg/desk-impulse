@@ -623,6 +623,15 @@ fn choose_config_with_local(portable: &Path, local: PathBuf) -> Result<PathBuf> 
     }
     choose_config(portable, || Ok(local))
 }
+fn lock_settings(path: &Path) -> Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let path = path_identity(path)?;
+    if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+    fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .share_mode(0).open(path.with_extension("json.lock"))
+        .map_err(|error| anyhow!("Settings are locked or unavailable: {error}"))
+}
+
 fn path_identity(path: &Path) -> Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
     let mut current = absolute.as_path();
@@ -1309,6 +1318,7 @@ fn join_worker(handle: JoinHandle<()>, deadline: Instant) -> Result<()> {
 
 struct RuntimeTasks {
     _mutex: win::Owned,
+    _settings_lock: fs::File,
     shutdown: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     events: EventBus,
@@ -1420,20 +1430,20 @@ pub fn main() -> Result<()> {
         return Ok(());
     }
     win::dpi_init();
+    // HKCU Run and the user's settings are shared across interactive sessions.
+    // Allow one writer per Windows account, regardless of session/logon LUID.
+    let name = format!("Global\\DeskImpulse-v2-{}", crate::security::user_sid_string()?);
     let mutex = win::Owned(unsafe {
-        win::CreateMutexW(
-            std::ptr::null(),
-            0,
-            win::wide("Local\\DeskImpulse-v1").as_ptr(),
-        )
+        win::CreateMutexW(std::ptr::null(), 0, win::wide(name).as_ptr())
     });
     let error = unsafe { win::GetLastError() };
     ensure!(mutex.0 != 0, "Single-instance mutex unavailable");
     if error == 183 {
-        remote(json!({"op":"show"}))?;
+        remote(json!({"op":"show"})).map_err(|_| anyhow!("DeskImpulse already owns this account's settings in another logon/session, or is starting"))?;
         return Ok(());
     }
     let path = config_path()?;
+    let settings_lock = lock_settings(&path)?;
     let (initial, recovered) = config::load(&path)?;
     let initial = Arc::new(initial);
     let settings = Arc::new(RwLock::new(initial.clone()));
@@ -1451,6 +1461,7 @@ pub fn main() -> Result<()> {
     let event_rx = event_tx.clone();
     let mut tasks = RuntimeTasks {
         _mutex: mutex,
+        _settings_lock: settings_lock,
         shutdown: shutdown.clone(),
         cancel: cancel.clone(),
         events: event_tx.clone(),
@@ -2216,5 +2227,20 @@ mod lifecycle_regression {
         ));
         assert!(stop.load(Ordering::Acquire));
         assert!(matches!(rx.recv().unwrap(), Job::Scan));
+    }
+}
+
+#[cfg(test)]
+mod settings_lock_tests {
+    use super::*;
+    #[test]
+    fn portable_settings_lock_is_exclusive_until_owner_drops() {
+        let dir = std::env::temp_dir().join(format!("desk-impulse-lock-{}", bridge::token().unwrap()));
+        let path = dir.join("settings.json");
+        let first = lock_settings(&path).unwrap();
+        assert!(lock_settings(&path).is_err());
+        drop(first);
+        drop(lock_settings(&path).unwrap());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

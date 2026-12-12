@@ -738,12 +738,14 @@ impl Windows {
                 placement,
             } => {
                 let recipe = crate::terminal_recipe::Recipe::resolve(executable, args);
+                ensure!(!crate::terminal::default_recipe(executable, args) || recipe.is_some(),
+                    "Windows Terminal alias or registered package could not be verified");
                 let before = win::windows()?;
                 if *mode != LaunchMode::AlwaysNew {
                     let mru = win::recent_from(&before);
                     let found = mru.iter().chain(before.iter()).find(|w| match &recipe {
                         Some(recipe) => {
-                            w.elevated == Some(*elevated) && recipe.matches_host(&w.executable)
+                            w.elevated == Some(*elevated) && recipe.alias_unchanged() && recipe.matches_host(&w.executable)
                         }
                         None => matches(w, executable, *elevated),
                     });
@@ -780,6 +782,7 @@ impl Windows {
                 let launch_executable = recipe
                     .as_ref()
                     .map_or(executable.as_str(), |recipe| recipe.executable.as_str());
+                ensure!(recipe.as_ref().is_none_or(|recipe| recipe.alias_unchanged()), "Terminal alias changed before launch");
                 let process = launch(launch_executable, launch_args, cwd, *elevated)?;
                 let result = match (probe, process) {
                     (Some(probe), _process) => probe.wait(*elevated, c).and_then(|window| {
