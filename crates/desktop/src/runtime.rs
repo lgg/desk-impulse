@@ -1272,6 +1272,22 @@ fn wait_cli_outcome(
 fn endpoint_path() -> Result<PathBuf> {
     Ok(bridge::ipc_dir()?.join("instance.json"))
 }
+fn action_inventory(s: &Settings) -> Value {
+    json!(s.actions.iter().map(|a| json!({"id":a.id,"name":a.name})).collect::<Vec<_>>())
+}
+
+const INVENTORY_CHUNK: usize = 128 * 1024;
+fn inventory_page(s: &Settings, offset: usize, revision: u64) -> Result<Value> {
+    let data = serde_json::to_string(&action_inventory(s))?;
+    ensure!(data.len() as u64 <= config::MAX_CONFIG, "Action inventory exceeds configuration limit");
+    ensure!(offset < data.len() && data.is_char_boundary(offset), "Invalid inventory offset");
+    let mut end = offset.saturating_add(INVENTORY_CHUNK).min(data.len());
+    while !data.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok(json!({"revision":revision,"offset":offset,"next":end,"done":end==data.len(),"chunk":&data[offset..end]}))
+}
+
 fn local_server(
     jobs: SyncSender<QueuedAction>,
     revision: Arc<AtomicU64>,
@@ -1366,11 +1382,17 @@ fn local_server(
                                         .read()
                                         .map_err(|_| anyhow!("Settings unavailable"))?
                                         .clone();
-                                    Ok(json!(s
-                                        .actions
-                                        .iter()
-                                        .map(|a| json!({"id":a.id,"name":a.name}))
-                                        .collect::<Vec<_>>()))
+                                    Ok(action_inventory(&s))
+                                }
+                                Some("list_page") => {
+                                    let current = revision.load(Ordering::Acquire);
+                                    ensure!(current & 1 == 0, "Settings transaction in progress");
+                                    let offset = body["offset"].as_u64().and_then(|v| usize::try_from(v).ok()).ok_or_else(|| anyhow!("Inventory offset required"))?;
+                                    ensure!((offset == 0 && body["revision"].is_null()) || body["revision"].as_u64() == Some(current), "Settings changed during inventory");
+                                    let s = settings.read().map_err(|_| anyhow!("Settings unavailable"))?.clone();
+                                    let page = inventory_page(&s, offset, current)?;
+                                    ensure!(revision_valid(revision.load(Ordering::Acquire), current), "Settings changed during inventory");
+                                    Ok(page)
                                 }
                                 Some("run") => {
                                     if runs.fetch_add(1, Ordering::AcqRel) >= 4 {
@@ -1415,6 +1437,11 @@ fn local_server(
                                 Err(e) => {
                                     json!({"token":endpoint.token,"ok":false,"error":e.to_string()})
                                 }
+                            };
+                            let reply = if serde_json::to_vec(&reply).is_ok_and(|bytes| bytes.len() < bridge::MAX) {
+                                reply
+                            } else {
+                                json!({"token":endpoint.token,"ok":false,"error":"Response exceeds IPC limit; use a matching client with paged inventory support"})
                             };
                             let _ = bridge::reply_and_ack(&mut socket, &reply, &endpoint.token);
                         });
@@ -1525,7 +1552,33 @@ fn remote(body: Value) -> Result<Value> {
     } else {
         Duration::from_secs(3)
     };
-    bridge::send(&e, body, timeout)
+    if body["op"] != "list" {
+        return bridge::send(&e, body, timeout);
+    }
+    let mut offset = 0usize;
+    let mut revision = None;
+    let mut data = String::new();
+    loop {
+        let page = match bridge::send(&e, json!({"op":"list_page","offset":offset,"revision":revision}), timeout) {
+            Ok(page) => page,
+            // Legacy servers support only the original read-only list operation.
+            Err(_) if offset == 0 => return bridge::send(&e, body, timeout),
+            Err(error) => return Err(error),
+        };
+        let current = page["revision"].as_u64().ok_or_else(|| anyhow!("Invalid inventory revision"))?;
+        ensure!(current & 1 == 0 && revision.is_none_or(|old| old == current), "Inventory revision changed");
+        ensure!(page["offset"].as_u64() == Some(offset as u64), "Inventory offset changed");
+        let chunk = page["chunk"].as_str().ok_or_else(|| anyhow!("Invalid inventory chunk"))?;
+        ensure!(!chunk.is_empty() && chunk.len() <= INVENTORY_CHUNK && data.len().saturating_add(chunk.len()) as u64 <= config::MAX_CONFIG, "Inventory chunk exceeds limits");
+        offset += chunk.len();
+        ensure!(page["next"].as_u64() == Some(offset as u64), "Invalid inventory continuation");
+        data.push_str(chunk);
+        match page["done"].as_bool() {
+            Some(true) => return Ok(serde_json::from_str(&data)?),
+            Some(false) => revision = Some(current),
+            None => bail!("Invalid inventory completion flag"),
+        }
+    }
 }
 pub fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -2464,5 +2517,26 @@ mod inventory_coalescing_regressions {
         ));
         assert!(matches!(bus.try_recv().unwrap(), Event::TabsFailed(3, _)));
         assert!(bus.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod inventory_page_tests {
+    use super::*;
+    #[test]
+    fn large_unicode_inventory_is_lossless_and_every_page_fits() {
+        let mut settings = Settings::default();
+        settings.actions.push(ActionSpec { id: "large".into(), name: "🦀\\\"".repeat(300000), action: Action::Undo });
+        let mut offset = 0usize;
+        let mut rebuilt = String::new();
+        loop {
+            let page = inventory_page(&settings, offset, 2).unwrap();
+            let reply = json!({"token":"0".repeat(64),"ok":true,"result":page});
+            assert!(serde_json::to_vec(&reply).unwrap().len() < bridge::MAX);
+            rebuilt.push_str(page["chunk"].as_str().unwrap());
+            offset = page["next"].as_u64().unwrap() as usize;
+            if page["done"] == true { break; }
+        }
+        assert_eq!(serde_json::from_str::<Value>(&rebuilt).unwrap(), action_inventory(&settings));
     }
 }

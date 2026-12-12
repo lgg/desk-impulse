@@ -254,7 +254,7 @@ fn process(pid: u32) -> Option<(u64, String, Option<bool>)> {
             return None;
         }
         let exe = process_image(p.0)
-            .map(|path| path.to_string_lossy().into_owned())
+             .and_then(|path| path.to_str().map(str::to_owned))
             .unwrap_or_default();
         let mut tok = 0;
         let elevated = if OpenProcessToken(p.0, 8, &mut tok) != 0 {
@@ -1863,6 +1863,48 @@ pub fn window_icon(executable: &str) -> Option<Vec<u8>> {
         DeleteDC(dc);
         DestroyIcon(icon);
         result
+    }
+}
+
+#[repr(C)]
+struct FileIdentityInfo {
+    attributes: u32,
+    created: FileTime,
+    accessed: FileTime,
+    written: FileTime,
+    volume: u32,
+    size_high: u32,
+    size_low: u32,
+    links: u32,
+    index_high: u32,
+    index_low: u32,
+}
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetFileInformationByHandle(file: Handle, info: *mut FileIdentityInfo) -> Bool;
+}
+fn file_identity(path: &Path) -> Option<(u32, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: this live file handle and writable repr(C) buffer remain valid
+    // for the synchronous query.
+    let mut info: FileIdentityInfo = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as Handle, &mut info) } == 0 {
+        return None;
+    }
+    let index = (u64::from(info.index_high) << 32) | u64::from(info.index_low);
+    (index != 0).then_some((info.volume, index))
+}
+pub fn same_file_path(a: &Path, b: &Path) -> bool {
+    if !a.is_absolute() || !b.is_absolute() || a.to_str().is_none() || b.to_str().is_none() {
+        return false;
+    }
+    if a.as_os_str() == b.as_os_str() {
+        return true;
+    }
+    match (file_identity(a), file_identity(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
     }
 }
 

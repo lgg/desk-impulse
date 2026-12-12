@@ -249,7 +249,7 @@ fn target(
 }
 fn durable_matches(w: &Window, executable: &str, title: &str, elevated: Option<bool>) -> bool {
     !executable.is_empty()
-        && w.executable.eq_ignore_ascii_case(executable)
+        && win::same_file_path(Path::new(&w.executable), Path::new(executable))
         && w.title == title
         && w.elevated == elevated
 }
@@ -298,20 +298,7 @@ fn basename(s: &str) -> String {
         .to_lowercase()
 }
 fn exact_image_path(a: &Path, b: &Path) -> bool {
-    if !a.is_absolute() || !b.is_absolute() {
-        return false;
-    }
-    if a.to_string_lossy()
-        .eq_ignore_ascii_case(&b.to_string_lossy())
-    {
-        return true;
-    }
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&b.to_string_lossy()),
-        _ => false,
-    }
+    win::same_file_path(a, b)
 }
 fn matches_resolved(w: &Window, path: &Path, elevated: bool) -> bool {
     w.elevated == Some(elevated) && exact_image_path(Path::new(&w.executable), path)
@@ -960,9 +947,9 @@ impl Windows {
                 let launch_args = probe
                     .as_ref()
                     .map_or(args.as_slice(), |probe| probe.args.as_slice());
-                let resolved_launch = direct_path.as_ref().map(|path| path.to_string_lossy());
+                let resolved_launch = direct_path.as_ref().map(|path| path.to_str().ok_or_else(|| anyhow!("Resolved executable path is not representable"))).transpose()?;
                 let launch_executable = recipe.as_ref().map_or_else(
-                    || resolved_launch.as_deref().unwrap_or(executable.as_str()),
+                    || resolved_launch.unwrap_or(executable.as_str()),
                     |recipe| recipe.executable.as_str(),
                 );
                 ensure!(
@@ -1007,7 +994,7 @@ impl Windows {
                                         "Direct Terminal process image could not be verified"
                                     );
                                 }
-                                actual.to_string_lossy().into_owned()
+                                actual.to_str().ok_or_else(|| anyhow!("Process path is not representable"))?.to_owned()
                             }
                         };
                         correlate(&before, &process, &expected, *elevated, c).and_then(|window| {
@@ -2143,6 +2130,11 @@ mod executable_identity_regressions {
             ..Default::default()
         };
         assert!(matches_resolved(
+            &w,
+            Path::new(r"C:\install-a\example.exe"),
+            false
+        ));
+        assert!(!matches_resolved(
             &w,
             Path::new(r"c:\install-a\EXAMPLE.exe"),
             false
