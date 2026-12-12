@@ -1,4 +1,11 @@
-# v0.1.14 — candidate (unpublished)
+# v0.1.15 — redesign candidate
+
+- Retain native Rust/egui; add shared light/dark styling, larger controls and clear empty states.
+- Add Getting started, guided feature setup and About, custom window chrome and pending feedback for inventory/settings.
+- Restore hidden/minimized settings window on explicit tray Open or Quit so the event loop can process the request and preserve unsaved changes.
+- Interactive Windows acceptance remains required.
+
+# v0.1.14 — published
 
 - Use version-independent portable ZIP and SHA256 filenames for permanent GitHub latest-download links; verify the latest release identity after publication.
 

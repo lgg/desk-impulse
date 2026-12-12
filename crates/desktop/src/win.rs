@@ -84,6 +84,7 @@ struct ShellInfo {
 }
 #[link(name = "user32")]
 extern "system" {
+    fn FindWindowW(class: *const u16, title: *const u16) -> Hwnd;
     fn EnumWindows(cb: extern "system" fn(Hwnd, isize) -> Bool, data: isize) -> Bool;
     fn GetWindowTextLengthW(hwnd: Hwnd) -> i32;
     fn GetClassNameW(hwnd: Hwnd, name: *mut u16, count: i32) -> i32;
@@ -200,6 +201,24 @@ fn string(s: &[u16]) -> String {
 fn last() -> anyhow::Error {
     std::io::Error::last_os_error().into()
 }
+pub fn wake_settings_window(restore: bool) {
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), wide("DeskImpulse").as_ptr());
+        let mut pid = 0;
+        if hwnd == 0
+            || GetWindowThreadProcessId(hwnd, &mut pid) == 0
+            || pid != GetCurrentProcessId()
+        {
+            return;
+        }
+        if restore && IsIconic(hwnd) != 0 {
+            ShowWindowAsync(hwnd, 9);
+        } else if IsWindowVisible(hwnd) == 0 {
+            ShowWindowAsync(hwnd, 4);
+        }
+    }
+}
+
 pub fn alert(title: &str, message: &str) {
     unsafe {
         MessageBoxW(0, wide(message).as_ptr(), wide(title).as_ptr(), 0x10);

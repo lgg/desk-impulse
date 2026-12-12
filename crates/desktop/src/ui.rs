@@ -17,7 +17,130 @@ use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem},
     Icon, TrayIcon, TrayIconBuilder,
 };
-const ACCENT: Color32 = Color32::from_rgb(217, 119, 66);
+const ACCENT: Color32 = Color32::from_rgb(100, 145, 245);
+const GUIDE_PAGE: usize = 5;
+const ABOUT_PAGE: usize = 6;
+const NAVIGATION: [(usize, &str); 7] = [
+    (GUIDE_PAGE, "Getting started"),
+    (0, "Actions"),
+    (1, "Snippets"),
+    (2, "Displays"),
+    (3, "Settings"),
+    (4, "Diagnostics"),
+    (ABOUT_PAGE, "About"),
+];
+
+fn initial_page(settings: &Settings) -> usize {
+    if settings.actions.is_empty() && settings.snippets.is_empty() {
+        GUIDE_PAGE
+    } else {
+        0
+    }
+}
+
+fn primary_button(label: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(t(label)).color(Color32::WHITE).strong())
+        .fill(Color32::from_rgb(43, 82, 170))
+        .min_size(Vec2::new(0.0, 34.0))
+}
+
+fn empty_state(ui: &mut Ui, title: &str, description: &str) {
+    ui.group(|ui| {
+        ui.set_min_width((ui.available_width() - 12.0).max(0.0));
+        ui.add_space(12.0);
+        ui.strong(t(title));
+        ui.label(t(description));
+        ui.add_space(12.0);
+    });
+}
+
+fn inventory_button(ui: &mut Ui, label: &str, pending: bool) -> bool {
+    ui.horizontal(|ui| {
+        if pending {
+            ui.spinner();
+        }
+        ui.add_enabled(
+            !pending,
+            egui::Button::new(t(if pending { "Refreshing…" } else { label })),
+        )
+        .clicked()
+    })
+    .inner
+}
+
+fn dashboard_style(dark: bool) -> egui::Style {
+    let mut style = egui::Style::default();
+    let mut v = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    let palette = if dark {
+        [24, 32, 42, 54, 72, 235]
+    } else {
+        [247, 255, 237, 225, 203, 30]
+    };
+    let [base, surface, control, hover, border, ink] = palette.map(Color32::from_gray);
+    v.panel_fill = base;
+    v.window_fill = surface;
+    v.extreme_bg_color = if dark {
+        Color32::from_gray(18)
+    } else {
+        Color32::WHITE
+    };
+    v.faint_bg_color = surface;
+    v.widgets.noninteractive.bg_fill = surface;
+    v.widgets.noninteractive.weak_bg_fill = surface;
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, border);
+    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, ink);
+    v.widgets.inactive.bg_fill = control;
+    v.widgets.inactive.weak_bg_fill = control;
+    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, border);
+    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, ink);
+    v.widgets.hovered.bg_fill = hover;
+    v.widgets.hovered.weak_bg_fill = hover;
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT);
+    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.5, ink);
+    v.widgets.active = v.widgets.hovered;
+    v.widgets.open = v.widgets.hovered;
+    for widget in [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        widget.corner_radius = egui::CornerRadius::same(8);
+    }
+    v.window_corner_radius = egui::CornerRadius::same(12);
+    v.menu_corner_radius = egui::CornerRadius::same(10);
+    v.selection.bg_fill = if dark {
+        Color32::from_rgb(43, 62, 100)
+    } else {
+        Color32::from_rgb(211, 226, 255)
+    };
+    v.selection.stroke = egui::Stroke::new(1.0, ink);
+    v.hyperlink_color = if dark {
+        Color32::from_rgb(155, 190, 255)
+    } else {
+        Color32::from_rgb(36, 76, 158)
+    };
+    style.visuals = v;
+    style.animation_time = 0.16;
+    style.spacing.item_spacing = Vec2::new(10.0, 10.0);
+    style.spacing.button_padding = Vec2::new(13.0, 8.0);
+    style.spacing.interact_size = Vec2::new(44.0, 34.0);
+    style.spacing.text_edit_width = 280.0;
+    for (kind, size) in [
+        (egui::TextStyle::Small, 12.0),
+        (egui::TextStyle::Body, 15.0),
+        (egui::TextStyle::Button, 14.0),
+        (egui::TextStyle::Heading, 22.0),
+    ] {
+        style.text_styles.insert(kind, egui::FontId::proportional(size));
+    }
+    style
+}
 const ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon.rgba"));
 fn fresh() -> String {
     crate::bridge::token().unwrap_or_else(|_| {
@@ -119,9 +242,9 @@ fn kind(a: &Action) -> usize {
     }
 }
 fn section(ui: &mut Ui, title: &str, body: &str) {
-    ui.heading(t(title));
-    ui.label(RichText::new(t(body)).weak());
-    ui.add_space(12.0);
+    ui.label(RichText::new(t(title)).size(26.0).strong());
+    ui.label(t(body));
+    ui.add_space(16.0);
 }
 fn text_field(ui: &mut Ui, label: &str, value: &mut String) {
     ui.label(t(label));
@@ -1124,20 +1247,22 @@ impl Desktop {
         ctx: &egui::Context,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let wake = ctx.clone();
-        client.events.set_waker(move || wake.request_repaint());
-        let (menu_tx, menu_events) = std::sync::mpsc::sync_channel(16);
-        let wake = ctx.clone();
-        MenuEvent::set_event_handler(Some(move |event| {
-            if menu_tx.try_send(event).is_ok() {
-                wake.request_repaint();
+        let visible = client.visible.clone();
+        client.events.set_waker(move || {
+            if visible.load(Ordering::Acquire) {
+                win::wake_settings_window(false);
             }
-        }));
+            wake.request_repaint();
+        });
+        let (menu_tx, menu_events) = std::sync::mpsc::sync_channel(16);
+
         let (tray_tx, tray_events) = std::sync::mpsc::sync_channel(4);
         let wake = ctx.clone();
         tray_icon::TrayIconEvent::set_event_handler(Some(move |event| {
             if matches!(&event, tray_icon::TrayIconEvent::DoubleClick { .. })
                 && tray_tx.try_send(event).is_ok()
             {
+                win::wake_settings_window(true);
                 wake.request_repaint();
             }
         }));
@@ -1151,6 +1276,18 @@ impl Desktop {
         let pause = MenuItem::new(t("Pause / resume shortcuts"), true, None);
         let exit = MenuItem::new(t("Quit"), true, None);
         menu.append_items(&[&open, &pause, &exit])?;
+        let open_id = open.id().clone();
+        let exit_id = exit.id().clone();
+        let wake = ctx.clone();
+        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            let restore = event.id == open_id || event.id == exit_id;
+            if menu_tx.try_send(event).is_ok() {
+                if restore {
+                    win::wake_settings_window(true);
+                }
+                wake.request_repaint();
+            }
+        }));
         let icon = Icon::from_rgba(ICON.to_vec(), 128, 128)?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
@@ -1170,6 +1307,7 @@ impl Desktop {
         } else {
             InventoryState::Unloaded
         };
+        let page = initial_page(&draft);
         Ok(Self {
             saved: client.initial.clone(),
             pending: None,
@@ -1178,7 +1316,7 @@ impl Desktop {
             snippet_search: NameSearch::default(),
             draft,
             client,
-            page: 0,
+            page,
             action: None,
             snippet: None,
             snippet_page: 0,
@@ -1321,40 +1459,7 @@ impl Desktop {
             return;
         }
         self.theme = Some(dark);
-        let mut v = if dark {
-            egui::Visuals::dark()
-        } else {
-            egui::Visuals::light()
-        };
-        v.panel_fill = if dark {
-            Color32::BLACK
-        } else {
-            Color32::from_rgb(249, 249, 247)
-        };
-        v.window_fill = v.panel_fill;
-        v.extreme_bg_color = if dark {
-            Color32::from_gray(12)
-        } else {
-            Color32::WHITE
-        };
-        v.faint_bg_color = if dark {
-            Color32::from_gray(22)
-        } else {
-            Color32::from_gray(236)
-        };
-        v.selection.bg_fill = ACCENT.gamma_multiply(if dark { 0.6 } else { 0.4 });
-        v.selection.stroke =
-            egui::Stroke::new(1.0_f32, if dark { Color32::WHITE } else { Color32::BLACK });
-        v.hyperlink_color = if dark {
-            Color32::from_rgb(255, 178, 114)
-        } else {
-            Color32::from_rgb(150, 66, 23)
-        };
-        ctx.set_visuals(v);
-        ctx.style_mut(|s| {
-            s.spacing.item_spacing = Vec2::new(10.0, 9.0);
-            s.spacing.button_padding = Vec2::new(11.0, 7.0);
-        });
+        ctx.set_style(dashboard_style(dark));
     }
     fn events(&mut self, ctx: &egui::Context) {
         for index in 0..32 {
@@ -1501,7 +1606,7 @@ impl Desktop {
                         ui.selectable_value(&mut self.new_kind, i, t(k));
                     }
                 });
-            if ui.button(t("New action")).clicked() {
+            if ui.add(primary_button("New action")).clicked() {
                 let id = fresh();
                 let action = new_action(self.new_kind, &self.draft);
                 self.action_search.invalidate();
@@ -1512,10 +1617,10 @@ impl Desktop {
                 });
                 self.action = Some(id);
             }
-            if ui.button(t("Refresh windows")).clicked() {
+            if inventory_button(ui, "Refresh windows", self.window_request.is_some()) {
                 self.refresh_windows();
             }
-            if ui.button(t("Refresh tabs")).clicked() {
+            if inventory_button(ui, "Refresh tabs", self.tabs_request.is_some()) {
                 self.refresh_tabs();
             }
         });
@@ -1524,6 +1629,18 @@ impl Desktop {
         }
         if let Some(message) = self.tabs_state.hint() {
             ui.label(format!("{}: {}", t("Browser tabs"), t(message)));
+        }
+        ui.label(t("Choose a type, create an action, configure it, record a shortcut, then save."));
+        if self.draft.actions.is_empty() {
+            empty_state(
+                ui,
+                "Create your first action",
+                "Launch an app, focus a window, open a website or arrange your desktop with one shortcut.",
+            );
+            if ui.button(t("Explore action types")).clicked() {
+                self.navigate(GUIDE_PAGE);
+            }
+            return;
         }
         text_field(ui, "Search actions", &mut self.filter);
         let filtered = self.action_search.matching(
@@ -1571,6 +1688,7 @@ impl Desktop {
                 }
             });
         let Some(id) = self.action.clone() else {
+            empty_state(ui, "Select an action", "Choose an item above to edit its behavior and shortcuts.");
             return;
         };
         let Some(index) = self.draft.actions.iter().position(|a| a.id == id) else {
@@ -1621,7 +1739,8 @@ impl Desktop {
         );
         self.draft.actions[index].action = edited;
         ui.separator();
-        ui.strong(t("Global shortcuts"));
+        ui.heading(t("Global shortcuts"));
+        ui.label(t("Record a shortcut, enable it, then save changes. Use Pause to temporarily disable all shortcuts."));
         let mut remove = None;
         let mut rec = None;
         let mut is_new = false;
@@ -1692,7 +1811,7 @@ impl Desktop {
             "Snippets",
             "Copy exact text, code or multiline content without opening a launcher.",
         );
-        if ui.button(t("New snippet")).clicked() {
+        if ui.add(primary_button("New snippet")).clicked() {
             let id = fresh();
             self.snippet_search.invalidate();
             self.draft.snippets.push(Snippet {
@@ -1702,6 +1821,14 @@ impl Desktop {
             });
             self.snippet = Some(id);
             self.snippet_page = 0;
+        }
+        if self.draft.snippets.is_empty() {
+            empty_state(
+                ui,
+                "Create your first snippet",
+                "Save frequently used text or code. Bind a shortcut to copy it without opening this window.",
+            );
+            return;
         }
         text_field(ui, "Search snippets", &mut self.filter);
         let filtered = self.snippet_search.matching(
@@ -1730,6 +1857,7 @@ impl Desktop {
                 }
             });
         let Some(id) = self.snippet.clone() else {
+            empty_state(ui, "Select a snippet", "Choose a snippet above to edit its name, exact text and shortcut.");
             return;
         };
         let Some(i) = self.draft.snippets.iter().position(|s| s.id == id) else {
@@ -1813,7 +1941,7 @@ impl Desktop {
             "Name physical displays and use their identity in shortcuts.",
         );
         ui.horizontal(|ui| {
-            if ui.button(t("Refresh displays")).clicked() {
+            if inventory_button(ui, "Refresh displays", self.window_request.is_some()) {
                 self.refresh_windows();
             }
             if ui
@@ -1830,6 +1958,10 @@ impl Desktop {
             ui.label(t(message));
             return;
         }
+        if self.displays.is_empty() {
+            empty_state(ui, "No displays detected", "Refresh displays to check the current monitor topology.");
+        }
+        ui.label(t("Use Identify displays to match these numbers to your physical monitors. Give each display a name and save."));
         if !self.displays.is_empty() {
             let l = self.displays.iter().map(|d| d.area.x).min().unwrap_or(0);
             let top = self.displays.iter().map(|d| d.area.y).min().unwrap_or(0);
@@ -1862,7 +1994,7 @@ impl Desktop {
                 )
                 .shrink(3.0);
                 ui.painter()
-                    .rect_filled(rr, 6.0, ACCENT.gamma_multiply(0.4));
+                    .rect_filled(rr, 10.0, ui.visuals().selection.bg_fill);
                 ui.painter().text(
                     rr.center(),
                     egui::Align2::CENTER_CENTER,
@@ -1953,14 +2085,22 @@ impl Desktop {
         ui.monospace(self.client.path.display().to_string());
         ui.separator();
         ui.heading(t("Chrome companion"));
-        ui.label(t(
-            "Load browser/chrome unpacked in Chrome, then enter its extension ID.",
-        ));
+        ui.label(t("Optional integration for exact tab matching and browser window controls."));
+        ui.label(t("1. Open chrome://extensions in Chrome and enable Developer mode."));
+        ui.label(t("2. Choose Load unpacked and select browser/chrome next to DeskImpulse.exe."));
+        ui.label(t("3. Copy the extension ID below, register the host, then reload the extension."));
+        ui.label(t("4. Refresh tabs to verify the connection. Unregister the host to disable the integration."));
+        if let Some(message) = self.tabs_state.hint() {
+            ui.label(t(message));
+        } else {
+            ui.label(format!("{}: {}", t("Browser tabs"), self.tabs.len()));
+        }
         text_field(ui, "Extension ID", &mut self.extension_id);
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
-                    !self.client.read_only,
+                    !self.client.read_only && self.extension_id.len() == 32
+                        && self.extension_id.bytes().all(|b| (b'a'..=b'p').contains(&b)),
                     egui::Button::new(t("Register native host")),
                 )
                 .clicked()
@@ -1976,7 +2116,7 @@ impl Desktop {
             {
                 self.submit(Job::Unregister);
             }
-            if ui.button(t("Refresh tabs")).clicked() {
+            if inventory_button(ui, "Refresh tabs", self.tabs_request.is_some()) {
                 self.refresh_tabs();
             }
         });
@@ -1989,7 +2129,7 @@ impl Desktop {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
-                    !self.client.read_only && self.pending.is_none(),
+                    !self.client.read_only && self.pending.is_none() && !self.path.trim().is_empty(),
                     egui::Button::new(t("Import")),
                 )
                 .clicked()
@@ -2002,11 +2142,11 @@ impl Desktop {
                     self.submit(Job::Import(path));
                 }
             }
-            if ui.button(t("Export")).clicked() && !self.path.trim().is_empty() {
+            if ui.add_enabled(!self.path.trim().is_empty(), egui::Button::new(t("Export"))).clicked() {
                 self.submit(Job::Export(PathBuf::from(&self.path)));
             }
             if ui
-                .add_enabled(self.dirty(), egui::Button::new(t("Export valid draft")))
+                .add_enabled(self.dirty() && !self.path.trim().is_empty(), egui::Button::new(t("Export valid draft")))
                 .clicked()
                 && !self.path.trim().is_empty()
             {
@@ -2017,8 +2157,12 @@ impl Desktop {
             }
         });
         ui.separator();
-        ui.label(format!("DeskImpulse {}", env!("CARGO_PKG_VERSION")));
-        ui.label(t("Windows 10 / 11 · x64 Portable"));
+        if ui.button(t("About DeskImpulse")).clicked() {
+            self.navigate(ABOUT_PAGE);
+        }
+        if ui.button(t("Quit DeskImpulse")).clicked() {
+            self.request_quit(ui.ctx());
+        }
     }
     fn diagnostics(&mut self, ui: &mut Ui) {
         section(
@@ -2027,17 +2171,110 @@ impl Desktop {
             "Recent action outcomes. No snippet contents, URL history or captured keystrokes.",
         );
         ui.horizontal_wrapped(|ui| {
-            if ui.button(t("Clear results")).clicked() {
+            if ui.add_enabled(!self.history.is_empty(), egui::Button::new(t("Clear results"))).clicked() {
                 self.history.clear();
             }
             if ui.button(t("Cancel active action")).clicked() {
                 self.client.cancel.store(true, Ordering::Release);
+                self.status = t("Cancellation requested");
             }
         });
+        if self.history.is_empty() {
+            empty_state(ui, "No action results yet", "Run a saved action to see its actual outcome here.");
+        }
         for row in &self.history {
-            ui.label(row);
+            ui.group(|ui| { ui.label(row); });
         }
     }
+    fn request_quit(&mut self, ctx: &egui::Context) {
+        if needs_quit_confirmation(self.dirty(), self.pending.is_some()) {
+            self.quit_prompt = true;
+            self.client.visible.store(true, Ordering::Release);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        } else {
+            self.quit = true;
+            self.client.stop();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        ctx.request_repaint();
+    }
+
+    fn navigate(&mut self, page: usize) {
+        if self.page != page {
+            self.page = page;
+            self.filter.clear();
+            self.picker_filter.clear();
+        }
+    }
+
+    fn guide(&mut self, ui: &mut Ui) {
+        section(ui, "Getting started", "Set up your desktop, one shortcut at a time.");
+        let steps = [
+            (0, "01  Create an action", "Select an action type, configure its behavior and record a global shortcut.", "Configure actions"),
+            (1, "02  Save reusable text", "Create snippets and bind shortcuts to copy the exact content.", "Configure snippets"),
+            (2, "03  Name your displays", "Identify your monitors and name them for precise window placement.", "Configure displays"),
+            (3, "04  Personalize DeskImpulse", "Choose a theme, configure startup and optionally connect Chrome.", "Open settings"),
+            (4, "05  Verify your shortcuts", "Save changes, run an action and inspect the confirmed outcome.", "Open diagnostics"),
+        ];
+        for (page, heading, body, button) in steps {
+            ui.group(|ui| {
+                ui.set_min_width((ui.available_width() - 12.0).max(0.0));
+                ui.heading(t(heading));
+                ui.label(t(body));
+                if ui.button(t(button)).clicked() {
+                    self.navigate(page);
+                }
+            });
+        }
+        ui.add_space(8.0);
+        ui.heading(t("Explore all action types"));
+        let descriptions = [
+            "Launch or focus an application. Configure arguments, elevation and placement.",
+            "Focus, position or toggle a specific window.",
+            "Open websites or find existing tabs. Exact tab controls need the Chrome companion.",
+            "Arrange recent or visible windows in columns, rows or a grid.",
+            "Move a window or a group of windows to another display.",
+            "Swap window groups between two named displays.",
+            "Copy a saved snippet to the clipboard.",
+            "Run an executable with explicit arguments and optional elevation.",
+            "Chain actions with conditions and controlled error handling.",
+            "Restore the last supported layout or display transfer.",
+        ];
+        for (i, label) in KINDS.iter().enumerate() {
+            ui.group(|ui| {
+                ui.strong(t(label));
+                ui.label(t(descriptions[i]));
+                if ui.button(t("Configure this type")).clicked() {
+                    self.new_kind = i;
+                    self.navigate(0);
+                }
+            });
+        }
+    }
+
+    fn about(&mut self, ui: &mut Ui) {
+        section(ui, "About", "Your workspace. One action away.");
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.image((self.brand.id(), Vec2::splat(72.0)));
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("DeskImpulse").size(30.0).strong());
+                    ui.label(format!("v{}", env!("CARGO_PKG_VERSION")));
+                    ui.label(t("Windows 10 / 11 · x64 Portable"));
+                });
+            });
+            ui.label(t("Local-first desktop automation. No account, telemetry or clipboard history."));
+            ui.hyperlink_to(t("Star on GitHub"), "https://github.com/lgg/desk-impulse");
+            ui.hyperlink_to(t("Release notes"), "https://github.com/lgg/desk-impulse/releases/latest");
+            ui.hyperlink_to(t("User guide"), "https://github.com/lgg/desk-impulse/blob/master/docs/USER-GUIDE.md");
+            ui.hyperlink_to(t("Report an issue"), "https://github.com/lgg/desk-impulse/issues");
+        });
+        ui.add_space(12.0);
+        ui.label(t("Rust · egui · native Windows integration"));
+    }
+
     fn recorder(&mut self, ctx: &egui::Context) {
         let Some(id) = self.recording.clone() else {
             return;
@@ -2121,14 +2358,7 @@ impl eframe::App for Desktop {
             } else if e.id == self.pause.id().clone() {
                 self.submit(Job::Pause(!self.paused));
             } else if e.id == self.exit.id().clone() {
-                if needs_quit_confirmation(self.dirty(), self.pending.is_some()) {
-                    self.quit_prompt = true;
-                    self.client.visible.store(true, Ordering::Release);
-                } else {
-                    self.quit = true;
-                    self.client.stop();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
+                self.request_quit(ctx);
             }
         }
         while let Ok(e) = self.tray_events.try_recv() {
@@ -2162,13 +2392,35 @@ impl eframe::App for Desktop {
         }
         self.theme(ctx);
         let dirty = self.dirty();
-        let wide = ctx.input(|i| i.screen_rect().width()) > 750.0;
-        let names = ["Actions", "Snippets", "Displays", "Settings", "Diagnostics"];
+        let wide = ctx.input(|i| i.screen_rect().width()) > 820.0;
+        egui::TopBottomPanel::top("titlebar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.image((self.brand.id(), Vec2::splat(24.0)));
+                ui.strong("DeskImpulse");
+                let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                let drag_width = (ui.available_width() - 160.0).max(0.0);
+                let (_, drag) = ui.allocate_exact_size(Vec2::new(drag_width, 32.0), egui::Sense::click_and_drag());
+                if drag.double_clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                } else if drag.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if ui.button("−").on_hover_text(t("Minimize")).clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+                if ui.button(if maximized { "❐" } else { "□" }).on_hover_text(t("Maximize or restore")).clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+                if ui.button("×").on_hover_text(t("Hide to tray")).clicked() {
+                    self.client.visible.store(false, Ordering::Release);
+                    ctx.request_repaint();
+                }
+            });
+        });
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.image((self.brand.id(), Vec2::splat(30.0)));
-                ui.heading(RichText::new("DeskImpulse").size(23.0).strong());
-                ui.label(RichText::new(env!("CARGO_PKG_VERSION")).weak());
+                ui.label(RichText::new(t(if self.paused { "Shortcuts paused" } else { "Shortcuts active" })).strong());
+                ui.separator();
                 if self.client.read_only {
                     ui.label(t("Read-only settings: persistent changes are disabled"));
                 }
@@ -2178,13 +2430,17 @@ impl eframe::App for Desktop {
                 {
                     self.submit(Job::Pause(!self.paused));
                 }
+                if self.pending.is_some() {
+                    ui.spinner();
+                    ui.label(t("Saving or importing…"));
+                }
                 if ui
                     .add_enabled(
                         dirty
                             && self.pending.is_none()
                             && self.recording.is_none()
                             && !self.client.read_only,
-                        egui::Button::new(t("Save changes")).fill(ACCENT.gamma_multiply(0.55)),
+                        primary_button("Save changes"),
                     )
                     .clicked()
                 {
@@ -2204,10 +2460,9 @@ impl eframe::App for Desktop {
             });
             if !wide {
                 ui.horizontal_wrapped(|ui| {
-                    for (i, name) in names.iter().enumerate() {
-                        if ui.selectable_label(self.page == i, t(name)).clicked() {
-                            self.page = i;
-                            self.filter.clear();
+                    for (page, name) in NAVIGATION {
+                        if ui.selectable_label(self.page == page, t(name)).clicked() {
+                            self.navigate(page);
                         }
                     }
                 });
@@ -2215,21 +2470,24 @@ impl eframe::App for Desktop {
         });
         if wide {
             egui::SidePanel::left("nav")
-                .default_width(175.0)
+                .default_width(196.0)
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.add_space(18.0);
-                    for (i, name) in names.iter().enumerate() {
-                        if ui.selectable_label(self.page == i, t(name)).clicked() {
-                            self.page = i;
-                            self.filter.clear();
+                    ui.label(RichText::new(t("Workspace")).small().strong());
+                    for (page, name) in NAVIGATION {
+                        if ui.add_sized([ui.available_width(), 38.0], egui::Button::new(t(name)).selected(self.page == page)).clicked() {
+                            self.navigate(page);
                         }
                     }
                 });
         }
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(&self.status).weak());
+                ui.label(&self.status);
+                if self.window_request.is_some() || self.tabs_request.is_some() {
+                    ui.spinner();
+                }
                 if dirty {
                     ui.label(RichText::new(t("Unsaved")).color(ACCENT));
                 }
@@ -2239,14 +2497,16 @@ impl eframe::App for Desktop {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.set_max_width(850.0);
-                    ui.add_space(14.0);
+                    ui.set_max_width(1120.0);
+                    ui.add_space(18.0);
                     match self.page {
                         0 => self.actions(ui),
                         1 => self.snippets(ui),
                         2 => self.displays(ui),
                         3 => self.settings(ui),
-                        _ => self.diagnostics(ui),
+                        4 => self.diagnostics(ui),
+                        GUIDE_PAGE => self.guide(ui),
+                        _ => self.about(ui),
                     }
                 });
         });
@@ -2390,8 +2650,9 @@ pub fn run(client: Client) -> anyhow::Result<()> {
     });
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1050.0, 750.0])
-            .with_min_inner_size([440.0, 400.0])
+            .with_inner_size([1100.0, 760.0])
+            .with_min_inner_size([600.0, 460.0])
+            .with_decorations(false)
             .with_visible(initial)
             .with_icon(icon),
         ..Default::default()
@@ -2407,6 +2668,27 @@ pub fn run(client: Client) -> anyhow::Result<()> {
 #[cfg(test)]
 mod ui_load_tests {
     use super::*;
+
+    #[test]
+    fn first_launch_and_navigation_are_consistent() {
+        assert_eq!(initial_page(&Settings::default()), GUIDE_PAGE);
+        let mut pages = NAVIGATION.map(|(page, _)| page);
+        pages.sort_unstable();
+        assert_eq!(pages, [0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn both_themes_use_readable_text_and_distinct_surfaces() {
+        for dark in [true, false] {
+            let style = dashboard_style(dark);
+            assert_ne!(style.visuals.panel_fill, style.visuals.extreme_bg_color);
+            assert_ne!(style.visuals.widgets.inactive.bg_fill, style.visuals.widgets.hovered.bg_fill);
+            assert!(style.spacing.interact_size.y >= 32.0);
+            let fg = i32::from(style.visuals.widgets.noninteractive.fg_stroke.color.r());
+            let bg = i32::from(style.visuals.panel_fill.r());
+            assert!((fg - bg).abs() >= 170);
+        }
+    }
     #[test]
     fn pages_cover_exact_unicode_bytes_without_splitting_characters() {
         let text = "a🦀\r\nПривет".repeat(10000);

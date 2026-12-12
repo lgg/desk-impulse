@@ -135,3 +135,11 @@ For the dependency gate, inspect both the complete scanner JSON and the target-r
 ## Stable download filenames (v0.1.14 onward)
 
 The ZIP and SHA256 assets are named `DeskImpulse-windows-x64-portable.zip` and `DeskImpulse-windows-x64-portable.zip.sha256` in packaging, artifact reuse and publication. Check the archive name in the SHA256 companion. After explicit publication, verify the release is stable, the latest API returns the same release ID/tag, both assets match their tested hashes, and the permanent [ZIP](https://github.com/lgg/desk-impulse/releases/latest/download/DeskImpulse-windows-x64-portable.zip) and [SHA256](https://github.com/lgg/desk-impulse/releases/latest/download/DeskImpulse-windows-x64-portable.zip.sha256) links download the matching pair. Existing releases retain historical names; direct latest downloads begin working with the first publication using the stable names.
+
+## v0.1.15 redesign acceptance (pending interactive verification)
+
+- Inspect all seven pages, all ten action editors, dialogs, popups and long text in light/dark/system themes at 100%, 150% and 200% scaling.
+- Confirm title bar drag, double-click maximize/restore, minimize, resize, close-to-tray and tray reopen.
+- Verify tray Quit from visible, hidden and minimized states; clean exit must remove the process and icon, dirty exit must prompt; Save and quit must await successful persistence, discard and cancel must behave distinctly.
+- Verify accepted/rejected async operations, refresh spinners, disabled states, shortcut recording, Chrome setup, import/export and all links.
+- Check keyboard navigation and readable contrast. Do not equate passing automated tests with visual acceptance.

@@ -105,7 +105,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $versions = @($meta.packages | ForEach-Object { $_.version } | Sort-Object -Unique)
           $companion = (Get-Content browser/chrome/manifest.json -Raw | ConvertFrom-Json).version
-          if ($versions.Count -ne 1 -or $versions[0] -ne "0.1.14" -or $companion -ne $versions[0]) { throw "Workspace, release and companion versions disagree" }
+          if ($versions.Count -ne 1 -or $versions[0] -ne "0.1.15" -or $companion -ne $versions[0]) { throw "Workspace, release and companion versions disagree" }
           $sources = Get-ChildItem crates -Recurse -Filter *.rs
           $violations = $sources | Select-String -Pattern '#\s*\[\s*(allow|expect|ignore)\b|\b(todo|unimplemented)!\s*\('
           if ($violations) { $violations | Write-Output; throw 'Source contains a suppressed lint, skipped test or unfinished implementation' }
@@ -141,14 +141,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $probe = Resolve-Path target/x86_64-pc-windows-msvc/release/desk-impulse-terminal-probe.exe
           $probeVersion = & $probe --version
-          if ($LASTEXITCODE -ne 0 -or "$probeVersion".Trim() -ne 'DeskImpulseTerminalProbe.exe 0.1.14') { throw 'Terminal helper version mismatch' }
+          if ($LASTEXITCODE -ne 0 -or "$probeVersion".Trim() -ne 'DeskImpulseTerminalProbe.exe 0.1.15') { throw 'Terminal helper version mismatch' }
           $exe = Resolve-Path target/x86_64-pc-windows-msvc/release/desk-impulse.exe
           $p = Start-Process -FilePath $exe -ArgumentList '--self-test' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Executable self-test failed: $($p.ExitCode)" }
           $failure = Start-Process -FilePath $exe -ArgumentList '--run' -Wait -PassThru
           if ($failure.ExitCode -ne 1) { throw "Invalid CLI invocation must exit 1, got $($failure.ExitCode)" }
           $version = Start-Process -FilePath $exe -ArgumentList "--version" -RedirectStandardOutput "$env:RUNNER_TEMP/deskimpulse-version.txt" -Wait -PassThru
-          if ($version.ExitCode -ne 0 -or (Get-Content "$env:RUNNER_TEMP/deskimpulse-version.txt" -Raw).Trim() -ne "DeskImpulse 0.1.14") { throw "Executable version mismatch" }
+          if ($version.ExitCode -ne 0 -or (Get-Content "$env:RUNNER_TEMP/deskimpulse-version.txt" -Raw).Trim() -ne "DeskImpulse 0.1.15") { throw "Executable version mismatch" }
       - name: Package portable release and dependency notices
         if: steps.reuse.outputs.matched != 'true'
         shell: pwsh
@@ -185,7 +185,7 @@ jobs:
             if (!(Test-Path "dist/verify/$doc")) { throw "Portable ZIP missing linked documentation: $doc" }
           }
           $probeVersion = & (Resolve-Path dist/verify/DeskImpulseTerminalProbe.exe) --version
-          if ($LASTEXITCODE -ne 0 -or "$probeVersion".Trim() -ne 'DeskImpulseTerminalProbe.exe 0.1.14') { throw 'Packaged Terminal helper version mismatch' }
+          if ($LASTEXITCODE -ne 0 -or "$probeVersion".Trim() -ne 'DeskImpulseTerminalProbe.exe 0.1.15') { throw 'Packaged Terminal helper version mismatch' }
           $test = Start-Process -FilePath (Resolve-Path dist/verify/DeskImpulse.exe) -ArgumentList '--self-test' -Wait -PassThru
           if ($test.ExitCode -ne 0) { throw 'Packaged executable self-test failed' }
       - uses: actions/upload-artifact@v4
@@ -251,5 +251,5 @@ jobs:
           $checksum = Get-Item "$($archive.FullName).sha256"
           $expected = ((Get-Content $checksum -Raw).Trim() -split '\s+')[0]
           if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Artifact checksum mismatch' }
-          node scripts/release-reconcile.cjs $sha 'v0.1.14' $archive.FullName $checksum.FullName
+          node scripts/release-reconcile.cjs $sha 'v0.1.15' $archive.FullName $checksum.FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
