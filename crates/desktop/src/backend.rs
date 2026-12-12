@@ -146,6 +146,7 @@ impl BrowserUndo {
             if self.reconcile(&snapshot) { return (true, false); }
         }
         let Some(expected) = self.applied else { return (false, false); };
+        if !win::displays().is_ok_and(|current| same_display_topology(displays, &current)) { return (false, false); }
         match bridge::layout_set(
             &endpoint, &self.tab,
             bridge::BrowserLayoutMutation {
@@ -264,20 +265,6 @@ fn basename(s: &str) -> String {
         .unwrap_or_default()
         .to_string_lossy()
         .to_lowercase()
-}
-fn matches(w: &Window, exe: &str, elevated: bool) -> bool {
-    let candidate = basename(&w.executable);
-    let wanted = basename(exe);
-    if Path::new(exe)
-        .parent()
-        .is_some_and(|p| !p.as_os_str().is_empty())
-    {
-        return w.elevated == Some(elevated) && w.executable.eq_ignore_ascii_case(exe);
-    }
-    w.elevated == Some(elevated)
-        && (candidate == wanted
-            || (!wanted.contains('.') && candidate == format!("{wanted}.exe"))
-            || (matches!(wanted.as_str(), "wt" | "wt.exe") && candidate == "windowsterminal.exe"))
 }
 fn exact_image_path(a: &Path, b: &Path) -> bool {
     if !a.is_absolute() || !b.is_absolute() {
@@ -449,7 +436,7 @@ fn unique_launched_window(
     let mut candidates = candidates.into_iter().filter(|w| {
         w.id.pid == pid
             && w.id.started == started
-            && matches(w, exe, elevated)
+            && matches_resolved(w, Path::new(exe), elevated)
             && !before.iter().any(|b| b.id == w.id)
             && live(&w.id)
     });
@@ -1490,16 +1477,12 @@ mod cursor_placement_tests {
 mod mixed_workflow_tests {
     use super::*;
     #[test]
-    fn terminal_alias_reuses_verified_host_at_requested_elevation() {
-        let w = Window {
-            executable: "WindowsTerminal.exe".into(),
-            elevated: Some(false),
-            ..Default::default()
-        };
-        assert!(matches(&w, "wt", false));
-        assert!(matches(&w, "wt.exe", false));
-        assert!(!matches(&w, "wt", true));
-        assert!(!matches(&w, "C:/other/wt.exe", false));
+    fn direct_image_requires_exact_path_and_elevation() {
+        let w = Window { executable: r"C:\terminal\WindowsTerminal.exe".into(), elevated: Some(false), ..Default::default() };
+        assert!(matches_resolved(&w, Path::new(r"C:\terminal\WindowsTerminal.exe"), false));
+        assert!(!matches_resolved(&w, Path::new("WindowsTerminal.exe"), false));
+        assert!(!matches_resolved(&w, Path::new(r"C:\terminal\WindowsTerminal.exe"), true));
+        assert!(!matches_resolved(&w, Path::new(r"C:\other\WindowsTerminal.exe"), false));
     }
     #[test]
     fn direct_launch_ignores_existing_and_unrelated_process_windows() {
@@ -1510,7 +1493,7 @@ mod mixed_workflow_tests {
                 started: 30,
                 generation: 1,
             },
-            executable: "WindowsTerminal.exe".into(),
+            executable: r"C:\terminal\WindowsTerminal.exe".into(),
             elevated: Some(false),
             ..Default::default()
         };
@@ -1526,7 +1509,7 @@ mod mixed_workflow_tests {
             std::slice::from_ref(&old),
             vec![old.clone(), unrelated, stale, dead, w.clone()],
             (20, 30),
-            "wt.exe",
+            r"C:\terminal\WindowsTerminal.exe",
             false,
             |id| id.handle != 12,
         )
@@ -1536,7 +1519,7 @@ mod mixed_workflow_tests {
         let mut second = w.clone();
         second.id.handle = 13;
         assert!(
-            unique_launched_window(&[], vec![w, second], (20, 30), "wt.exe", false, |_| true,)
+            unique_launched_window(&[], vec![w, second], (20, 30), r"C:\terminal\WindowsTerminal.exe", false, |_| true,)
                 .is_err()
         );
     }

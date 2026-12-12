@@ -603,7 +603,8 @@ fn complete_displays(completed: bool, list: Vec<Display>) -> Result<Vec<Display>
     );
     Ok(list)
 }
-static DISPLAY_SNAPSHOT: OnceLock<std::sync::RwLock<Option<std::sync::Arc<Vec<Display>>>>> = OnceLock::new();
+type DisplaySnapshot = std::sync::Arc<Vec<Display>>;
+static DISPLAY_SNAPSHOT: OnceLock<std::sync::RwLock<Option<DisplaySnapshot>>> = OnceLock::new();
 fn display_snapshot() -> Option<std::sync::Arc<Vec<Display>>> {
     DISPLAY_SNAPSHOT.get_or_init(Default::default).try_read().ok()?.clone()
 }
@@ -2692,6 +2693,6 @@ mod identify_plan_regressions {
         let expected = vec![a.clone(), b.clone()];
         assert_eq!(identify_plan(&expected, &[b.clone(),a.clone()]).unwrap(), expected.as_slice());
         assert!(identify_plan(&expected, &[a]).is_err());
-        assert!(identify_plan(&[b.clone()], &expected).is_err());
+        assert!(identify_plan(std::slice::from_ref(&b), &expected).is_err());
     }
 }
