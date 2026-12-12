@@ -4,7 +4,7 @@ use desk_impulse_core::{geometry::Rect, *};
 use std::{
     collections::HashMap,
     ffi::c_void,
-    os::windows::ffi::OsStrExt,
+    os::windows::ffi::{OsStrExt, OsStringExt},
     path::Path,
     sync::{Condvar, Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -54,15 +54,6 @@ struct MonitorInfo {
     work: R,
     flags: u32,
     device: [u16; 32],
-}
-#[repr(C)]
-struct DisplayDevice {
-    size: u32,
-    name: [u16; 32],
-    string: [u16; 128],
-    flags: u32,
-    id: [u16; 128],
-    key: [u16; 128],
 }
 #[repr(C)]
 #[derive(Default)]
@@ -115,12 +106,6 @@ extern "system" {
         clip: *const R,
         cb: extern "system" fn(Handle, Handle, *mut R, isize) -> Bool,
         data: isize,
-    ) -> Bool;
-    fn EnumDisplayDevicesW(
-        device: *const u16,
-        index: u32,
-        out: *mut DisplayDevice,
-        flags: u32,
     ) -> Bool;
     fn GetCursorPos(point: *mut Point) -> Bool;
     fn SetProcessDpiAwarenessContext(context: Handle) -> Bool;
@@ -230,6 +215,24 @@ impl Drop for Owned {
         }
     }
 }
+pub fn process_image(handle: Handle) -> Option<std::path::PathBuf> {
+    let mut buffer = vec![0u16; 1024];
+    loop {
+        let mut len = buffer.len() as u32;
+        // SAFETY: the owned process handle is supplied by the caller and the
+        // UTF-16 buffer is writable for the requested length.
+        if unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut len) } != 0 {
+            return Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(
+                buffer.get(..len as usize)?,
+            )));
+        }
+        if unsafe { GetLastError() } != 122 || buffer.len() >= 32768 {
+            return None;
+        }
+        buffer.resize((buffer.len() * 2).min(32768), 0);
+    }
+}
+
 fn process(pid: u32) -> Option<(u64, String, Option<bool>)> {
     unsafe {
         let p = Owned(OpenProcess(0x1000, 0, pid));
@@ -245,17 +248,9 @@ fn process(pid: u32) -> Option<(u64, String, Option<bool>)> {
         if GetProcessTimes(p.0, &mut c, &mut e, &mut k, &mut u) == 0 {
             return None;
         }
-        let mut buf = vec![0u16; 1024];
-        let exe = loop {
-            let mut len = buf.len() as u32;
-            if QueryFullProcessImageNameW(p.0, 0, buf.as_mut_ptr(), &mut len) != 0 {
-                break String::from_utf16_lossy(&buf[..len as usize]);
-            }
-            if GetLastError() != 122 || buf.len() >= 32768 {
-                break String::new();
-            }
-            buf.resize((buf.len() * 2).min(32768), 0);
-        };
+        let exe = process_image(p.0)
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let mut tok = 0;
         let elevated = if OpenProcessToken(p.0, 8, &mut tok) != 0 {
             let tok = Owned(tok);
@@ -474,7 +469,102 @@ pub fn valid(id: &WindowId) -> bool {
 fn checked_monitor_dpi(result: i32, x: u32, y: u32) -> Option<u32> {
     (result == 0 && x > 0 && x == y).then_some(x)
 }
-fn monitor_info(m: Handle) -> Option<Display> {
+type PhysicalPaths = std::collections::BTreeMap<String, Vec<String>>;
+
+fn unique_physical_id(paths: &PhysicalPaths, source: &str) -> Option<String> {
+    let ids = paths.get(&source.to_ascii_uppercase())?;
+    if ids.len() != 1 || ids[0].is_empty() {
+        return None;
+    }
+    let id = &ids[0];
+    (paths
+        .values()
+        .flatten()
+        .filter(|other| other.eq_ignore_ascii_case(id))
+        .count()
+        == 1)
+        .then(|| id.clone())
+}
+
+fn physical_paths() -> Result<PhysicalPaths> {
+    use windows_sys::Win32::Devices::Display::{
+        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+        DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+    };
+    for _ in 0..3 {
+        let (mut path_count, mut mode_count) = (0u32, 0u32);
+        // SAFETY: count pointers remain writable for the synchronous size query.
+        let status = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+        };
+        ensure!(
+            status == 0 && (1..=1024).contains(&path_count) && (1..=4096).contains(&mode_count),
+            "Active display paths unavailable"
+        );
+        // SAFETY: these SDK C records contain integer fields and unions for which zero
+        // is a valid bit pattern. QueryDisplayConfig initializes the returned entries.
+        let mut paths =
+            vec![unsafe { std::mem::zeroed::<DISPLAYCONFIG_PATH_INFO>() }; path_count as usize];
+        let mut modes =
+            vec![unsafe { std::mem::zeroed::<DISPLAYCONFIG_MODE_INFO>() }; mode_count as usize];
+        let status = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        if status == 122 {
+            continue;
+        }
+        ensure!(
+            status == 0 && path_count as usize <= paths.len() && mode_count as usize <= modes.len(),
+            "Active display query failed"
+        );
+        paths.truncate(path_count as usize);
+        let mut result = PhysicalPaths::new();
+        for path in paths {
+            // SAFETY: the two SDK records are zero-initializable; the header specifies
+            // the complete record size and remains live for DisplayConfigGetDeviceInfo.
+            let mut source: DISPLAYCONFIG_SOURCE_DEVICE_NAME = unsafe { std::mem::zeroed() };
+            source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            source.header.size = std::mem::size_of_val(&source) as u32;
+            source.header.adapterId = path.sourceInfo.adapterId;
+            source.header.id = path.sourceInfo.id;
+            let status = unsafe { DisplayConfigGetDeviceInfo(&mut source.header) };
+            let name = string(&source.viewGdiDeviceName).to_ascii_uppercase();
+            ensure!(
+                status == 0 && !name.is_empty(),
+                "Display source identity unavailable"
+            );
+            let mut target: DISPLAYCONFIG_TARGET_DEVICE_NAME = unsafe { std::mem::zeroed() };
+            target.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+            target.header.size = std::mem::size_of_val(&target) as u32;
+            target.header.adapterId = path.targetInfo.adapterId;
+            target.header.id = path.targetInfo.id;
+            let target_status = unsafe { DisplayConfigGetDeviceInfo(&mut target.header) };
+            let id = if path.targetInfo.targetAvailable != 0 && target_status == 0 {
+                string(&target.monitorDevicePath)
+            } else {
+                String::new()
+            };
+            result.entry(name).or_default().push(id);
+        }
+        // Query order can change independently of the topology.
+        for ids in result.values_mut() {
+            ids.sort();
+        }
+        return Ok(result);
+    }
+    bail!("Active display topology changed repeatedly")
+}
+
+fn monitor_info(m: Handle, paths: &PhysicalPaths) -> Option<Display> {
     unsafe {
         let mut info: MonitorInfo = std::mem::zeroed();
         info.size = std::mem::size_of::<MonitorInfo>() as u32;
@@ -482,36 +572,13 @@ fn monitor_info(m: Handle) -> Option<Display> {
             return None;
         }
         let label = string(&info.device);
-        let mut dev: DisplayDevice = std::mem::zeroed();
-        dev.size = std::mem::size_of::<DisplayDevice>() as u32;
-        let mut ids = Vec::new();
-        for i in 0..16 {
-            dev.size = std::mem::size_of::<DisplayDevice>() as u32;
-            if EnumDisplayDevicesW(info.device.as_ptr(), i, &mut dev, 1) == 0 {
-                break;
-            }
-            let id = string(&dev.id);
-            if dev.flags & 1 != 0 && !id.is_empty() {
-                ids.push(id);
-            }
-        }
-        ids.sort();
-        ids.dedup();
-        let id = if ids.len() == 1 {
-            ids.remove(0)
-        } else {
-            String::new()
-        };
+        let id = unique_physical_id(paths, &label);
         let mut x = 0;
         let mut y = 0;
         let result = GetDpiForMonitor(m, 0, &mut x, &mut y);
         let dpi = checked_monitor_dpi(result, x, y)?;
         Some(Display {
-            id: if id.is_empty() {
-                format!("session:{label}")
-            } else {
-                id
-            },
+            id: id.unwrap_or_else(|| format!("session:{label}")),
             label,
             area: info.monitor.into(),
             work: info.work.into(),
@@ -537,30 +604,42 @@ fn complete_displays(completed: bool, list: Vec<Display>) -> Result<Vec<Display>
     Ok(list)
 }
 pub fn displays() -> Result<Vec<Display>> {
+    struct Scan {
+        paths: PhysicalPaths,
+        displays: Vec<Display>,
+    }
     extern "system" fn cb(m: Handle, _: Handle, _: *mut R, data: isize) -> Bool {
-        let Some(d) = monitor_info(m) else {
+        // SAFETY: EnumDisplayMonitors invokes the callback synchronously with the live scan.
+        let scan = unsafe { &mut *(data as *mut Scan) };
+        let Some(d) = monitor_info(m, &scan.paths) else {
             return 0;
         };
-        // SAFETY: EnumDisplayMonitors invokes the callback synchronously with the live list.
-        unsafe { (&mut *(data as *mut Vec<Display>)).push(d) }
+        scan.displays.push(d);
         1
     }
-    let mut list = Vec::new();
-    let completed = unsafe {
-        EnumDisplayMonitors(
-            0,
-            std::ptr::null(),
-            cb,
-            (&mut list as *mut Vec<Display>) as isize,
-        )
+    // A failed CCD query permits temporary geometry only; persistent monitor
+    // names remain unavailable rather than guessing a physical device.
+    let before = physical_paths().ok();
+    let mut scan = Scan {
+        paths: before.clone().unwrap_or_default(),
+        displays: Vec::new(),
     };
-    complete_displays(completed != 0, list)
+    let completed =
+        unsafe { EnumDisplayMonitors(0, std::ptr::null(), cb, (&mut scan as *mut Scan) as isize) };
+    ensure!(
+        before == physical_paths().ok(),
+        "Active display paths changed during enumeration"
+    );
+    complete_displays(completed != 0, scan.displays)
 }
-fn display_of(hwnd: Hwnd) -> Option<Display> {
+fn display_of_with(hwnd: Hwnd, paths: &PhysicalPaths) -> Option<Display> {
     if hwnd == 0 {
         return None;
     }
-    monitor_info(unsafe { MonitorFromWindow(hwnd, 2) })
+    monitor_info(unsafe { MonitorFromWindow(hwnd, 2) }, paths)
+}
+fn display_of(hwnd: Hwnd) -> Option<Display> {
+    display_of_with(hwnd, &physical_paths().unwrap_or_default())
 }
 #[repr(C)]
 #[derive(Default)]
@@ -595,6 +674,21 @@ extern "system" {
     ) -> usize;
     fn GetSystemMetricsForDpi(index: i32, dpi: u32) -> i32;
 }
+fn placement_to_screen(mut rect: Rect, display: &Display, tool_window: bool) -> Option<Rect> {
+    // WINDOWPLACEMENT uses workspace coordinates except for WS_EX_TOOLWINDOW.
+    if !tool_window {
+        rect.x = i32::try_from(
+            i64::from(rect.x) + i64::from(display.work.x) - i64::from(display.area.x),
+        )
+        .ok()?;
+        rect.y = i32::try_from(
+            i64::from(rect.y) + i64::from(display.work.y) - i64::from(display.area.y),
+        )
+        .ok()?;
+    }
+    rect.valid().then_some(rect)
+}
+
 fn normal_bounds(hwnd: Hwnd, display: &Display) -> Option<Rect> {
     unsafe {
         if IsIconic(hwnd) == 0 && IsZoomed(hwnd) == 0 {
@@ -607,12 +701,11 @@ fn normal_bounds(hwnd: Hwnd, display: &Display) -> Option<Rect> {
         if GetWindowPlacement(hwnd, &mut p) == 0 {
             return None;
         }
-        let mut r: Rect = p.normal.into();
-        r.x = i32::try_from(i64::from(r.x) + i64::from(display.work.x) - i64::from(display.area.x))
-            .ok()?;
-        r.y = i32::try_from(i64::from(r.y) + i64::from(display.work.y) - i64::from(display.area.y))
-            .ok()?;
-        r.valid().then_some(r)
+        placement_to_screen(
+            p.normal.into(),
+            display,
+            GetWindowLongPtrW(hwnd, -20) & 0x80 != 0,
+        )
     }
 }
 fn bounds(hwnd: Hwnd) -> Option<Rect> {
@@ -633,10 +726,19 @@ fn bounds(hwnd: Hwnd) -> Option<Rect> {
     }
 }
 type ProcessInfo = (u64, String, Option<bool>);
-#[derive(Default)]
 struct ScanCache {
     processes: HashMap<u32, Option<ProcessInfo>>,
     monitors: HashMap<Handle, Option<Display>>,
+    paths: PhysicalPaths,
+}
+impl Default for ScanCache {
+    fn default() -> Self {
+        Self {
+            processes: HashMap::new(),
+            monitors: HashMap::new(),
+            paths: physical_paths().unwrap_or_default(),
+        }
+    }
 }
 pub fn window(hwnd: Hwnd) -> Option<Window> {
     window_cached(hwnd, &mut ScanCache::default())
@@ -679,10 +781,11 @@ fn window_cached(hwnd: Hwnd, cache: &mut ScanCache) -> Option<Window> {
             .as_ref()?
             .clone();
         let m = MonitorFromWindow(hwnd, 2);
+        let paths = &cache.paths;
         let monitor = cache
             .monitors
             .entry(m)
-            .or_insert_with(|| monitor_info(m))
+            .or_insert_with(|| monitor_info(m, paths))
             .as_ref()?;
         let rect = normal_bounds(hwnd, monitor)?;
         let display = monitor.id.clone();
@@ -852,6 +955,7 @@ pub fn snapshot(source: &str) -> InvocationContext {
         let available = GetCursorPos(&mut p) != 0;
         let monitor = cursor_monitor_with(p, available, |point| MonitorFromPoint(point, 2));
         let fg = GetForegroundWindow();
+        let paths = physical_paths().unwrap_or_default();
         InvocationContext {
             timestamp_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -860,11 +964,11 @@ pub fn snapshot(source: &str) -> InvocationContext {
             cursor: [p.x, p.y],
             foreground: identity(fg),
             cursor_display: if monitor != 0 {
-                monitor_info(monitor)
+                monitor_info(monitor, &paths)
             } else {
                 None
             },
-            foreground_display: display_of(fg),
+            foreground_display: display_of_with(fg, &paths),
             source: source.into(),
         }
     }
@@ -980,7 +1084,7 @@ fn place_inner(
         "Window is missing or invalid geometry"
     );
     let h = id.handle as Hwnd;
-    let dpi = monitor_info(unsafe {
+    let monitor = unsafe {
         MonitorFromPoint(
             Point {
                 x: r.x + r.w / 2,
@@ -988,9 +1092,11 @@ fn place_inner(
             },
             2,
         )
-    })
-    .ok_or_else(|| anyhow!("Target display DPI unavailable"))?
-    .dpi;
+    };
+    let (mut x, mut y) = (0, 0);
+    let status = unsafe { GetDpiForMonitor(monitor, 0, &mut x, &mut y) };
+    let dpi = checked_monitor_dpi(status, x, y)
+        .ok_or_else(|| anyhow!("Target display DPI unavailable"))?;
     unsafe {
         if IsIconic(h) != 0 || IsZoomed(h) != 0 {
             show_checked(id, 9, c)?;
@@ -1118,13 +1224,16 @@ pub fn restore_state(w: &Window, c: &desk_impulse_core::engine::Control<'_>) -> 
 pub enum ClipboardEffect {
     Copied,
     ClearedButCopyFailed,
+    CopiedButCloseFailed,
+    ClearedButCloseFailed,
 }
-fn clipboard_result(cleared: bool, copied: bool) -> Result<ClipboardEffect> {
+fn clipboard_result(cleared: bool, copied: bool, closed: bool) -> Result<ClipboardEffect> {
     ensure!(cleared, "Windows refused to clear clipboard");
-    Ok(if copied {
-        ClipboardEffect::Copied
-    } else {
-        ClipboardEffect::ClearedButCopyFailed
+    Ok(match (copied, closed) {
+        (true, true) => ClipboardEffect::Copied,
+        (false, true) => ClipboardEffect::ClearedButCopyFailed,
+        (true, false) => ClipboardEffect::CopiedButCloseFailed,
+        (false, false) => ClipboardEffect::ClearedButCloseFailed,
     })
 }
 pub fn clipboard(
@@ -1168,17 +1277,21 @@ pub fn clipboard(
             bail!("Clipboard is busy or action cancelled")
         }
         if control.check().is_err() {
-            CloseClipboard();
+            let closed = CloseClipboard() != 0;
             GlobalFree(mem);
+            ensure!(
+                closed,
+                "Clipboard operation interrupted; clipboard close failed"
+            );
             bail!("Clipboard operation interrupted");
         }
         let cleared = EmptyClipboard() != 0;
         let copied = cleared && SetClipboardData(13, mem) != 0;
-        CloseClipboard();
+        let closed = CloseClipboard() != 0;
         if !copied {
             GlobalFree(mem);
         }
-        clipboard_result(cleared, copied)
+        clipboard_result(cleared, copied, closed)
     }
 }
 #[link(name = "user32")]
@@ -1867,13 +1980,14 @@ fn resolve_ui_invocation_with(
         return None;
     }
     let foreground = seed.foreground.take().filter(valid);
+    let paths = physical_paths().unwrap_or_default();
     let foreground_display = foreground
         .as_ref()
-        .and_then(|id| display_of(id.handle as Hwnd));
+        .and_then(|id| display_of_with(id.handle as Hwnd, &paths));
     let cursor_display = if seed.cursor_monitor == 0 {
         None
     } else {
-        monitor_info(seed.cursor_monitor)
+        monitor_info(seed.cursor_monitor, &paths)
     };
     if expired(&seed) {
         return None;
@@ -2020,6 +2134,55 @@ impl Drop for RegistryKey {
     }
 }
 const HKCU: Handle = 0x80000001u32 as i32 as isize;
+pub fn registry_read_string(sub: &str, name: &str) -> Result<Option<std::ffi::OsString>> {
+    let sub = wide(sub);
+    let name = wide(name);
+    let mut size = 0u32;
+    // SAFETY: both UTF-16 names are terminated and the size pointer is writable.
+    let status = unsafe {
+        RegGetValueW(
+            HKCU,
+            sub.as_ptr(),
+            name.as_ptr(),
+            2,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    if status == 2 {
+        return Ok(None);
+    }
+    ensure!(
+        status == 0 && (2..=65536).contains(&size) && size % 2 == 0,
+        "Registry string unavailable: {status}"
+    );
+    let mut data = vec![0u16; size as usize / 2];
+    let capacity = size;
+    // SAFETY: the UTF-16 buffer is aligned and writable for capacity bytes.
+    let status = unsafe {
+        RegGetValueW(
+            HKCU,
+            sub.as_ptr(),
+            name.as_ptr(),
+            2,
+            std::ptr::null_mut(),
+            data.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    ensure!(
+        status == 0 && size >= 2 && size <= capacity && size % 2 == 0,
+        "Registry string changed or unavailable: {status}"
+    );
+    data.truncate(size as usize / 2);
+    ensure!(
+        data.pop() == Some(0) && !data.contains(&0),
+        "Invalid registry string"
+    );
+    Ok(Some(std::ffi::OsString::from_wide(&data)))
+}
+
 pub fn registry_set(sub: &str, name: Option<&str>, value: &std::ffi::OsStr) -> Result<()> {
     let mut h = 0;
     let rc = unsafe {
@@ -2190,14 +2353,23 @@ mod clipboard_effect_tests {
     use super::*;
     #[test]
     fn clipboard_clear_is_distinct_from_rejected_clear_and_successful_copy() {
-        assert!(clipboard_result(false, false).is_err());
+        assert!(clipboard_result(false, false, true).is_err());
+        assert!(clipboard_result(false, false, false).is_err());
         assert_eq!(
-            clipboard_result(true, false).unwrap(),
+            clipboard_result(true, false, true).unwrap(),
             ClipboardEffect::ClearedButCopyFailed
         );
         assert_eq!(
-            clipboard_result(true, true).unwrap(),
+            clipboard_result(true, true, true).unwrap(),
             ClipboardEffect::Copied
+        );
+        assert_eq!(
+            clipboard_result(true, true, false).unwrap(),
+            ClipboardEffect::CopiedButCloseFailed
+        );
+        assert_eq!(
+            clipboard_result(true, false, false).unwrap(),
+            ClipboardEffect::ClearedButCloseFailed
         );
     }
 }
@@ -2334,5 +2506,64 @@ mod checked_window_scan_tests {
         assert!(placement_matches(target, target, true));
         assert!(!placement_matches(Rect { x: 110, ..target }, target, true));
         assert!(!placement_matches(Rect { w: 900, ..target }, target, false));
+    }
+}
+
+#[cfg(test)]
+mod placement_coordinate_tests {
+    use super::*;
+
+    #[test]
+    fn tool_windows_do_not_receive_workspace_offset() {
+        let display = Display {
+            area: Rect {
+                x: -1200,
+                y: 0,
+                w: 1200,
+                h: 800,
+            },
+            work: Rect {
+                x: -1160,
+                y: 30,
+                w: 1160,
+                h: 770,
+            },
+            ..Default::default()
+        };
+        let rect = Rect {
+            x: -1000,
+            y: 100,
+            w: 300,
+            h: 200,
+        };
+        assert_eq!(placement_to_screen(rect, &display, true), Some(rect));
+        assert_eq!(
+            placement_to_screen(rect, &display, false),
+            Some(Rect {
+                x: -960,
+                y: 130,
+                ..rect
+            })
+        );
+    }
+}
+
+#[cfg(test)]
+mod monitor_identity_regression {
+    use super::{unique_physical_id, PhysicalPaths};
+    #[test]
+    fn only_a_unique_active_target_has_a_persistent_id() {
+        let id = "monitor".to_owned();
+        let mut paths = PhysicalPaths::from([("SOURCE".into(), vec![id.clone()])]);
+        assert_eq!(unique_physical_id(&paths, "source"), Some(id.clone()));
+        assert_eq!(unique_physical_id(&paths, "missing"), None);
+        paths.get_mut("SOURCE").unwrap().push(String::new());
+        assert_eq!(unique_physical_id(&paths, "SOURCE"), None);
+        paths.insert("SOURCE".into(), vec![id.clone(), id.clone()]);
+        assert_eq!(unique_physical_id(&paths, "SOURCE"), None);
+        paths.insert("SOURCE".into(), vec![id]);
+        paths.insert("SECOND".into(), vec!["MONITOR".into()]);
+        assert_eq!(unique_physical_id(&paths, "SOURCE"), None);
+        assert_eq!(unique_physical_id(&PhysicalPaths::new(), "SOURCE"), None);
     }
 }

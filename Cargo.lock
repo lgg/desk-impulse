@@ -772,7 +772,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
 name = "desk-impulse"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "anyhow",
  "desk-impulse-core",
@@ -781,12 +781,14 @@ dependencies = [
  "serde",
  "serde_json",
  "tray-icon",
+ "windows",
+ "windows-sys 0.59.0",
  "winres",
 ]
 
 [[package]]
 name = "desk-impulse-core"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "anyhow",
  "serde",

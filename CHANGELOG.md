@@ -1,3 +1,21 @@
+# DeskImpulse v0.1.13 (audit candidate)
+
+- Replace production loopback TCP IPC with local Windows named pipes, user DACLs, kernel peer PID and effective token verification, session/logon isolation and bounded cancellable overlapped I/O. Reject legacy protocol endpoints; restart old hosts after upgrade.
+- Verify both Terminal tabs on the actual owner HWND, including the selected user tab, before accepting a version-matched helper receipt. Support the standard registered alias and explicit registered Terminal package paths without custom arguments; reject known automatic elevation conflicts and verify UAC linked-token identity.
+- Include all accumulated v0.1.12 audit fixes below. Unsupported delegation remains partial without a guessed HWND. See the audit matrix and manual Windows QA; native validation and release publication require evidence.
+
+# DeskImpulse v0.1.12 (unverified audit candidate)
+
+- Require a normal desktop runtime and check live loopback TCP ownership, process birth, user, session and integrity on IPC requests; reject mismatched or unobservable peers. This remains a TCP-based check, not a kernel-authenticated named-pipe transport.
+- Recheck the Terminal host's user and session; pass a specified starting directory to the default tab, and keep explicit executable paths on the direct launch path.
+- Use only the created tab identity returned by Chrome, distinguish clipboard close failures from success, and correct workspace coordinates for tool windows.
+- Cancel recording when the draft shortcut disappears. Add regression cases for the affected decisions.
+- Verify smart positioning after mutation, bound workflow preparation, guard action deletion across all output dependencies, prune proven stale Chrome descriptors by handle, report unobservable shell command completion as partial, and reject stale display rebinding choices.
+- Verify actual autostart registry state, restore the exact prior Run value on failure, report mismatch in Settings and allow retry without editing the saved configuration.
+- Own runtime worker and IPC client lifetimes, wake idle queues on shutdown, join before releasing hotkeys/clipboard and instance ownership, and fail nonzero on uninterruptible shutdown.
+- Resolve stable monitor names from active CCD topology rather than a GDI enumeration guess; refuse clone/missing/duplicate identities and check topology around display enumeration.
+- This is an incomplete audit candidate; see docs/AUDIT-2026-12-12.md. No new Windows CI or physical acceptance claimed.
+
 # DeskImpulse v0.1.11
 
 - Standard Windows Terminal launches without custom arguments now request a new window with the user's default profile and a temporary verification tab. Its console helper obtains the exact Terminal HWND through the Win32 console owner relation, including when the launcher delegates to an existing Terminal process.

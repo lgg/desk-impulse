@@ -17,7 +17,7 @@ function setup(){
     update:async(id,options)=>{calls.push(["window",id,options]);win={...win,...options};return {...win}},
     getAll:async()=>[{...win}],
     getLastFocused:async()=>({...win}),
-    create:async({url})=>{win={...win,id:4,focused:true};tab={id:9,windowId:4,url,active:true};return {...win}}
+    create:async({url})=>{win={...win,id:4,focused:true};tab={id:9,windowId:4,url,active:true};return {...win,tabs:[{...tab}]}}
   }};
   return {calls,unfocus:()=>{chrome.windows.update=async()=>({...win})}};
 }
@@ -37,10 +37,24 @@ test("new window and new tab have distinct result identity",async()=>{
   setup();out=await execute({op:"new_tab",url:"https://example.com/"});
   assert.equal(out.created_window,false);assert.equal(out.tab,2);
 });
+test("new window uses only the returned created tab identity",async()=>{
+  setup();
+  chrome.tabs.query=async()=>[{id:123,windowId:4,url:"https://example.com/",active:true}];
+  const out=await execute({op:"new_window",url:"https://example.com/"});
+  assert.equal(out.tab,9);
+  setup();
+  const create=chrome.windows.create;
+  chrome.windows.create=async(options)=>{const w=await create(options);delete w.tabs;return w;};
+  await assert.rejects(execute({op:"new_window",url:"https://example.com/"}),/not identifiable/);
+  setup();
+  chrome.windows.getAll=async()=>[];
+  chrome.tabs.query=async()=>[{id:123,windowId:4,url:"https://example.com/",active:true}];
+  assert.equal((await execute({op:"new_tab",url:"https://example.com/"})).tab,9);
+});
 test("replace updates active tab and refuses false foreground success",async()=>{
   const {calls,unfocus}=setup();let out=await execute({op:"replace",url:"https://example.com/new"});
   assert.equal(out.tab,1);assert.equal(out.url,"https://example.com/new");assert.equal(calls[0][0],"update");
-  const x=setup();x.unfocus();await assert.rejects(execute({op:"new_tab",url:"https://example.com/"}),/did not activate/);
+  const x=setup();x.unfocus();const partial=await execute({op:"new_tab",url:"https://example.com/"});assert.equal(partial.focused,false);assert.equal(partial.url,"https://example.com/");
 });
 test("unsafe URL schemes and credentials are rejected",async()=>{
   assert.equal(allowed("https://example.com"),true);assert.equal(allowed("file:///C:/test"),false);
@@ -123,7 +137,7 @@ test("focus result rechecks active tab after asynchronous window lookup",async()
   const {calls}=setup();const get=chrome.windows.get;
   let reads=0;
   chrome.windows.get=async id=>{const w=await get(id);if(++reads===2){const current=chrome.tabs.get;chrome.tabs.get=async tabId=>({...await current(tabId),active:false});}return w;};
-  await assert.rejects(execute({op:"focus",session:null,tab:1,window:3,url:"https://example.com/?x=1#one"}),/did not activate/);
+  const partial=await execute({op:"focus",session:null,tab:1,window:3,url:"https://example.com/?x=1#one"});assert.equal(partial.focused,false);assert.equal(partial.tab,1);
   assert.equal(calls.length,2);
 });
 test("selected tab ID cannot be substituted by a different returned tab",async()=>{
@@ -142,7 +156,7 @@ test("focus refuses a tab that changes while fetching its window",async()=>{
     chrome.tabs.get=async tabId=>({...await getTab(tabId),active:false});
     return window;
   };
-  await assert.rejects(execute({op:"focus",session:null,tab:1,window:3,url:"https://example.com/?x=1#one"}),/changed before window focus/);
+  const partial=await execute({op:"focus",session:null,tab:1,window:3,url:"https://example.com/?x=1#one"});assert.equal(partial.focused,false);assert.equal(partial.tab,1);
   assert.deepEqual(calls.map(x=>x[0]),["update"]);
 });
 test("replace rejects a substituted active tab identity",async()=>{

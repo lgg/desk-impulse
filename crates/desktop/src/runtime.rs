@@ -9,13 +9,13 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
     fs,
-    net::TcpListener,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender, SyncSender},
         Arc, Mutex, RwLock,
     },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 pub enum Job {
@@ -30,6 +30,7 @@ pub enum Job {
     Export(PathBuf),
     Register(String),
     Unregister,
+    Shutdown,
 }
 pub enum Event {
     SystemTheme(bool),
@@ -45,6 +46,7 @@ pub enum Event {
     ),
     Tabs(Vec<TabId>),
     Paused(bool),
+    StartupVerified(bool),
 }
 struct QueuedAction {
     job: Job,
@@ -204,6 +206,7 @@ struct HotService {
     thread: u32,
     blocked: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
 }
 impl HotService {
     fn set(&self, triggers: Vec<TriggerSpec>) -> Result<()> {
@@ -250,9 +253,19 @@ impl HotService {
 impl Drop for HotService {
     fn drop(&mut self) {
         self.blocked.store(true, Ordering::Release);
-        if self.alive.load(Ordering::Acquire) {
-            unsafe {
-                win::PostThreadMessageW(self.thread, 0x12, 0, 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.alive.load(Ordering::Acquire) {
+            if unsafe { win::PostThreadMessageW(self.thread, 0x12, 0, 0) } != 0 {
+                break;
+            }
+            if Instant::now() >= deadline {
+                shutdown_timeout("hotkey message loop wake");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if let Some(handle) = self.handle.take() {
+            if let Err(e) = join_worker(handle, deadline) {
+                eprintln!("{e}");
             }
         }
     }
@@ -293,6 +306,7 @@ enum HotkeyFailure {
     Removal,
     Rollback,
     StartupRollback,
+    BothRollbacks,
 }
 impl std::fmt::Display for HotkeyFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -300,7 +314,8 @@ impl std::fmt::Display for HotkeyFailure {
             Self::Conflict(h)=>write!(f,"Shortcut {} is reserved or already in use; previous bindings retained",h.label()),
             Self::Removal=>write!(f,"Windows refused shortcut removal; previous bindings retained"),
             Self::Rollback=>write!(f,"Hotkey rollback failed; shortcuts disabled until successful re-registration or restart"),
-            Self::StartupRollback=>write!(f,"Settings write failed and Windows autostart rollback failed; review startup settings"),
+            Self::StartupRollback=>write!(f,"Windows autostart rollback could not be verified; review startup settings"),
+            Self::BothRollbacks=>write!(f,"Autostart and hotkey rollback failed; shortcuts disabled; review startup settings"),
         }
     }
 }
@@ -423,7 +438,7 @@ fn start_hotkeys(
     let thread_blocked = blocked.clone();
     let alive = Arc::new(AtomicBool::new(true));
     let thread_alive = alive.clone();
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("hotkey-message-loop".into())
         .spawn(move || {
             let _guard = HotLoopGuard {
@@ -534,14 +549,24 @@ fn start_hotkeys(
             }
             drop(hook);
         })?;
-    let thread = ready_rx
-        .recv_timeout(Duration::from_secs(3))?
-        .map_err(|e| anyhow!("{e}"))?;
+    let ready = ready_rx
+        .recv_timeout(Duration::from_secs(3))
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result.map_err(|e| anyhow!("{e}")));
+    drop(ready_rx);
+    let thread = match ready {
+        Ok(thread) => thread,
+        Err(error) => {
+            join_worker(handle, Instant::now() + Duration::from_secs(5))?;
+            return Err(error);
+        }
+    };
     Ok(HotService {
         tx,
         thread,
         blocked,
         alive,
+        handle: Some(handle),
     })
 }
 fn existing_config(path: &Path) -> Result<bool> {
@@ -645,15 +670,59 @@ fn safe_export(destination: &Path, active: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn startup(enable: bool) -> Result<()> {
-    let key = r"Software\Microsoft\Windows\CurrentVersion\Run";
-    if enable {
-        let exe = std::env::current_exe()?;
-        let value = format!("\"{}\" --tray", exe.display());
-        win::registry_set(key, Some("DeskImpulse"), std::ffi::OsStr::new(&value))
-    } else {
-        win::registry_delete_value(key, "DeskImpulse")
+const STARTUP_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const STARTUP_NAME: &str = "DeskImpulse";
+fn startup_value(enable: bool) -> Result<Option<std::ffi::OsString>> {
+    if !enable {
+        return Ok(None);
     }
+    let exe = std::env::current_exe()?;
+    let mut value = std::ffi::OsString::from("\"");
+    value.push(exe.as_os_str());
+    value.push("\" --tray");
+    Ok(Some(value))
+}
+fn read_startup() -> Result<Option<std::ffi::OsString>> {
+    win::registry_read_string(STARTUP_KEY, STARTUP_NAME)
+}
+fn write_startup(value: Option<&std::ffi::OsStr>) -> Result<()> {
+    match value {
+        Some(value) => win::registry_set(STARTUP_KEY, Some(STARTUP_NAME), value),
+        None => win::registry_delete_value(STARTUP_KEY, STARTUP_NAME),
+    }
+}
+fn startup_matches_saved(saved: &Settings) -> bool {
+    startup_value(saved.autostart)
+        .and_then(|desired| Ok(read_startup()? == desired))
+        .unwrap_or(false)
+}
+fn startup_transaction(
+    desired: Option<std::ffi::OsString>,
+    mut read: impl FnMut() -> Result<Option<std::ffi::OsString>>,
+    mut write: impl FnMut(Option<&std::ffi::OsStr>) -> Result<()>,
+    commit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let previous = read()?;
+    let changed = previous != desired;
+    let result = (|| {
+        if changed {
+            write(desired.as_deref())?;
+            ensure!(
+                read()? == desired,
+                "Windows autostart write could not be verified"
+            );
+        }
+        commit()
+    })();
+    if result.is_err() && changed && !read().is_ok_and(|actual| actual == previous) {
+        let restored = write(previous.as_deref())
+            .and_then(|_| read())
+            .is_ok_and(|actual| actual == previous);
+        if !restored {
+            return Err(HotkeyFailure::StartupRollback.into());
+        }
+    }
+    result
 }
 
 fn apply(
@@ -673,32 +742,21 @@ fn apply(
     if rebind {
         hot.set(candidate.triggers.clone())?;
     }
-    if candidate.autostart != previous.autostart {
-        if let Err(e) = startup(candidate.autostart) {
-            if rebind && hot.set(previous.triggers.clone()).is_err() {
-                hot.blocked.store(true, Ordering::Release);
-                return Err(HotkeyFailure::Rollback.into());
-            }
-            return Err(e);
-        }
-    }
-    if let Err(e) = config::save(path, &candidate, win::atomic_replace) {
-        let hot_result = if rebind {
-            hot.set(previous.triggers.clone())
-        } else {
-            Ok(())
-        };
-        let startup_result = if candidate.autostart != previous.autostart {
-            startup(previous.autostart)
-        } else {
-            Ok(())
-        };
-        if hot_result.is_err() {
+    let startup_result = startup_value(candidate.autostart).and_then(|desired| {
+        startup_transaction(desired, read_startup, write_startup, || {
+            config::save(path, &candidate, win::atomic_replace)
+        })
+    });
+    if let Err(e) = startup_result {
+        if rebind && hot.set(previous.triggers.clone()).is_err() {
             hot.blocked.store(true, Ordering::Release);
+            if matches!(
+                e.downcast_ref::<HotkeyFailure>(),
+                Some(HotkeyFailure::StartupRollback)
+            ) {
+                return Err(HotkeyFailure::BothRollbacks.into());
+            }
             return Err(HotkeyFailure::Rollback.into());
-        }
-        if startup_result.is_err() {
-            return Err(HotkeyFailure::StartupRollback.into());
         }
         return Err(e);
     }
@@ -718,7 +776,7 @@ fn worker(
     rx: Receiver<Job>,
     events: EventBus,
     settings: Arc<RwLock<Arc<Settings>>>,
-    hot: HotService,
+    hot: Arc<HotService>,
     path: PathBuf,
     paused_state: Arc<AtomicBool>,
     lifecycle: (Arc<AtomicU64>, Arc<AtomicBool>),
@@ -800,6 +858,7 @@ fn worker(
                     bridge::unregister()?;
                     let _ = events.send(Event::Status("Native host unregistered".into()));
                 }
+                Job::Shutdown => bail!("Shutdown request outside shutdown"),
                 Job::Run(..) | Job::RunUi(..) => bail!("Invocation routed to settings queue"),
             }
             Ok(())
@@ -808,6 +867,10 @@ fn worker(
         if reported_paused != effective_paused {
             reported_paused = effective_paused;
             let _ = events.send(Event::Paused(effective_paused));
+        }
+        if settings_job {
+            let verified = settings.read().is_ok_and(|s| startup_matches_saved(&s));
+            let _ = events.send(Event::StartupVerified(verified));
         }
         if let Err(e) = result {
             let _ = events.send(if settings_job {
@@ -1062,7 +1125,7 @@ fn wait_cli_outcome(
 }
 
 fn endpoint_path() -> Result<PathBuf> {
-    Ok(bridge::user_dir()?.join("instance.json"))
+    Ok(bridge::ipc_dir()?.join("instance.json"))
 }
 fn local_server(
     jobs: SyncSender<QueuedAction>,
@@ -1071,24 +1134,39 @@ fn local_server(
     visible: Arc<AtomicBool>,
     events: EventBus,
     shutdown: Arc<AtomicBool>,
-) -> Result<(PathBuf, u16)> {
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    let endpoint = bridge::Endpoint::new(listener.local_addr()?.port(), "desktop".into())?;
+) -> Result<(PathBuf, bridge::Endpoint, JoinHandle<()>)> {
+    let endpoint = bridge::Endpoint::new("desktop".into())?;
+    let mut listener =
+        desk_impulse::pipe::Listener::bind(&endpoint.token, crate::security::local_pipe_acl()?)?;
     let path = endpoint_path()?;
-    let port = endpoint.port;
     let published = endpoint.clone();
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("ipc-listener".into())
         .spawn(move || {
             let clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            for socket in listener.incoming() {
+            let mut workers = Vec::<JoinHandle<()>>::new();
+            while !shutdown.load(Ordering::Acquire) {
+                let mut index = 0;
+                while index < workers.len() {
+                    if workers[index].is_finished() {
+                        if workers.swap_remove(index).join().is_err() {
+                            let _ = events.send(Event::Status("Local IPC client failed".into()));
+                        }
+                    } else {
+                        index += 1;
+                    }
+                }
                 if shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                let Ok(mut socket) = socket else {
-                    let _ = events.send(Event::Status("Local IPC listener stopped".into()));
-                    break;
+                let mut socket = match listener.accept_for(Duration::from_millis(100)) {
+                    Ok(Some(socket)) => socket,
+                    Ok(None) => continue,
+                    Err(_) => {
+                        let _ = events.send(Event::Status("Local IPC listener stopped".into()));
+                        break;
+                    }
                 };
                 if clients.fetch_add(1, Ordering::AcqRel) >= 8 {
                     clients.fetch_sub(1, Ordering::AcqRel);
@@ -1106,109 +1184,193 @@ fn local_server(
                 let slots = clients.clone();
                 let runs = runs.clone();
                 let closing = shutdown.clone();
-                if std::thread::Builder::new()
-                    .name("ipc-client".into())
-                    .spawn(move || {
-                        struct ClientSlot(Arc<std::sync::atomic::AtomicUsize>);
-                        impl Drop for ClientSlot {
-                            fn drop(&mut self) {
-                                self.0.fetch_sub(1, Ordering::AcqRel);
-                            }
-                        }
-                        let _slot = ClientSlot(clients);
-                        let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
-                        let _ = socket.set_write_timeout(Some(Duration::from_secs(2)));
-                        let Ok(req) = bridge::read_socket_frame(
-                            &mut socket,
-                            Instant::now() + Duration::from_secs(2),
-                            None,
-                            65536,
-                        ) else {
-                            return;
-                        };
-                        if closing.load(Ordering::Acquire)
-                            || req["token"].as_str() != Some(endpoint.token.as_str())
-                        {
-                            return;
-                        }
-                        let body = &req["body"];
-                        let result: Result<Value> = (|| match body["op"].as_str() {
-                            Some("show") => {
-                                visible.store(true, Ordering::Release);
-                                let _ = events.send(Event::Show);
-                                Ok(json!(true))
-                            }
-                            Some("list") => {
-                                let s = settings
-                                    .read()
-                                    .map_err(|_| anyhow!("Settings unavailable"))?
-                                    .clone();
-                                Ok(json!(s
-                                    .actions
-                                    .iter()
-                                    .map(|a| json!({"id":a.id,"name":a.name}))
-                                    .collect::<Vec<_>>()))
-                            }
-                            Some("run") => {
-                                if runs.fetch_add(1, Ordering::AcqRel) >= 4 {
-                                    runs.fetch_sub(1, Ordering::AcqRel);
-                                    bail!("Too many concurrent CLI actions");
+                let worker =
+                    std::thread::Builder::new()
+                        .name("ipc-client".into())
+                        .spawn(move || {
+                            struct ClientSlot(Arc<std::sync::atomic::AtomicUsize>);
+                            impl Drop for ClientSlot {
+                                fn drop(&mut self) {
+                                    self.0.fetch_sub(1, Ordering::AcqRel);
                                 }
-                                let _run_slot = ClientSlot(runs);
-                                let id = body["id"]
-                                    .as_str()
-                                    .ok_or_else(|| anyhow!("Action ID required"))?;
-                                ensure!(!id.is_empty() && id.len() <= 128, "Invalid action ID");
-                                let id = id.to_owned();
-                                let deadline = Instant::now() + INVOCATION_TTL;
-                                let queued_revision = revision.load(Ordering::Acquire);
-                                let ctx = win::snapshot_external("cli");
-                                ensure!(
-                                    invocation_is_current(deadline, Instant::now()),
-                                    "CLI invocation expired during context resolution"
-                                );
-                                ensure!(
-                                    !closing.load(Ordering::Acquire),
-                                    "Application is shutting down"
-                                );
-                                let (tx, rx) = mpsc::channel();
-                                jobs.try_send(QueuedAction {
-                                    job: Job::Run(id, ctx, Some(tx)),
-                                    revision: queued_revision,
-                                    deadline,
-                                })
-                                .map_err(|_| anyhow!("Action queue is full"))?;
-                                let result = wait_cli_outcome(
-                                    &rx,
-                                    &closing,
-                                    Instant::now() + Duration::from_secs(310),
-                                )?;
-                                Ok(json!({"status":result.status,"message":result.message}))
                             }
-                            _ => Err(anyhow!("Unsupported command")),
-                        })();
-                        let reply = match result {
-                            Ok(v) => json!({"token":endpoint.token,"ok":true,"result":v}),
-                            Err(e) => {
-                                json!({"token":endpoint.token,"ok":false,"error":e.to_string()})
+                            let _slot = ClientSlot(clients);
+                            let Ok(req) = bridge::read_socket_frame(
+                                &mut socket,
+                                Instant::now() + Duration::from_secs(2),
+                                None,
+                                65536,
+                            ) else {
+                                return;
+                            };
+                            if closing.load(Ordering::Acquire)
+                                || req["token"].as_str() != Some(endpoint.token.as_str())
+                                || crate::security::verify_pipe_client(&socket).is_err()
+                            {
+                                return;
                             }
-                        };
-                        let _ = bridge::write_socket_frame(
-                            &mut socket,
-                            &reply,
-                            Instant::now() + Duration::from_secs(2),
-                            None,
-                        );
-                    })
-                    .is_err()
-                {
-                    slots.fetch_sub(1, Ordering::AcqRel);
+                            let body = &req["body"];
+                            let result: Result<Value> = (|| match body["op"].as_str() {
+                                Some("show") => {
+                                    visible.store(true, Ordering::Release);
+                                    let _ = events.send(Event::Show);
+                                    Ok(json!(true))
+                                }
+                                Some("list") => {
+                                    let s = settings
+                                        .read()
+                                        .map_err(|_| anyhow!("Settings unavailable"))?
+                                        .clone();
+                                    Ok(json!(s
+                                        .actions
+                                        .iter()
+                                        .map(|a| json!({"id":a.id,"name":a.name}))
+                                        .collect::<Vec<_>>()))
+                                }
+                                Some("run") => {
+                                    if runs.fetch_add(1, Ordering::AcqRel) >= 4 {
+                                        runs.fetch_sub(1, Ordering::AcqRel);
+                                        bail!("Too many concurrent CLI actions");
+                                    }
+                                    let _run_slot = ClientSlot(runs);
+                                    let id = body["id"]
+                                        .as_str()
+                                        .ok_or_else(|| anyhow!("Action ID required"))?;
+                                    ensure!(!id.is_empty() && id.len() <= 128, "Invalid action ID");
+                                    let id = id.to_owned();
+                                    let deadline = Instant::now() + INVOCATION_TTL;
+                                    let queued_revision = revision.load(Ordering::Acquire);
+                                    let ctx = win::snapshot_external("cli");
+                                    ensure!(
+                                        invocation_is_current(deadline, Instant::now()),
+                                        "CLI invocation expired during context resolution"
+                                    );
+                                    ensure!(
+                                        !closing.load(Ordering::Acquire),
+                                        "Application is shutting down"
+                                    );
+                                    let (tx, rx) = mpsc::channel();
+                                    jobs.try_send(QueuedAction {
+                                        job: Job::Run(id, ctx, Some(tx)),
+                                        revision: queued_revision,
+                                        deadline,
+                                    })
+                                    .map_err(|_| anyhow!("Action queue is full"))?;
+                                    let result = wait_cli_outcome(
+                                        &rx,
+                                        &closing,
+                                        Instant::now() + Duration::from_secs(310),
+                                    )?;
+                                    Ok(json!({"status":result.status,"message":result.message}))
+                                }
+                                _ => Err(anyhow!("Unsupported command")),
+                            })();
+                            let reply = match result {
+                                Ok(v) => json!({"token":endpoint.token,"ok":true,"result":v}),
+                                Err(e) => {
+                                    json!({"token":endpoint.token,"ok":false,"error":e.to_string()})
+                                }
+                            };
+                            let _ = bridge::reply_and_ack(&mut socket, &reply, &endpoint.token);
+                        });
+                match worker {
+                    Ok(handle) => workers.push(handle),
+                    Err(_) => {
+                        slots.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+            }
+            for worker in workers {
+                if worker.join().is_err() {
+                    let _ = events.send(Event::Status("Local IPC client failed".into()));
                 }
             }
         })?;
-    bridge::publish_endpoint(&path, &published)?;
-    Ok((path, port))
+    Ok((path, published, handle))
 }
+fn shutdown_timeout(name: &str) -> ! {
+    // Exit while the single-instance mutex is still owned: releasing it before
+    // an uninterruptible native operation ends could permit concurrent mutation.
+    eprintln!("DeskImpulse shutdown deadline exceeded: {name}");
+    std::process::exit(1)
+}
+
+fn join_worker(handle: JoinHandle<()>, deadline: Instant) -> Result<()> {
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            shutdown_timeout(handle.thread().name().unwrap_or("worker"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    handle
+        .join()
+        .map_err(|_| anyhow!("DeskImpulse worker panicked"))
+}
+
+struct RuntimeTasks {
+    _mutex: win::Owned,
+    shutdown: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    events: EventBus,
+    jobs: SyncSender<Job>,
+    inventory: SyncSender<Job>,
+    actions: SyncSender<QueuedAction>,
+    theme: Option<win::ThemeStop>,
+    hot: Option<Arc<HotService>>,
+    endpoint: Option<PathBuf>,
+    workers: Vec<JoinHandle<()>>,
+    finished: bool,
+}
+impl RuntimeTasks {
+    fn finish(&mut self) -> Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        self.shutdown.store(true, Ordering::Release);
+        self.cancel.store(true, Ordering::Release);
+        if let Some(hot) = &self.hot {
+            hot.blocked.store(true, Ordering::Release);
+        }
+        // A full queue is already a wake-up; all consumers check shutdown
+        // before executing their next job.
+        let _ = self.jobs.try_send(Job::Shutdown);
+        let _ = self.inventory.try_send(Job::Shutdown);
+        let _ = self.actions.try_send(QueuedAction {
+            job: Job::Shutdown,
+            revision: 0,
+            deadline: Instant::now(),
+        });
+        self.events.close();
+        drop(self.theme.take());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut result = Ok(());
+        for handle in self.workers.drain(..) {
+            if let Err(e) = join_worker(handle, deadline) {
+                result = Err(e);
+            }
+        }
+        // Keep the clipboard-owner message loop alive until all action and
+        // settings workers have stopped.
+        drop(self.hot.take());
+        if let Some(path) = self.endpoint.take() {
+            if let Err(e) = fs::remove_file(path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    result = Err(e.into());
+                }
+            }
+        }
+        result
+    }
+}
+impl Drop for RuntimeTasks {
+    fn drop(&mut self) {
+        if let Err(e) = self.finish() {
+            eprintln!("{e}");
+        }
+    }
+}
+
 fn remote(body: Value) -> Result<Value> {
     let path = endpoint_path()?;
     let e = bridge::read_endpoint(&path)?;
@@ -1237,6 +1399,7 @@ pub fn main() -> Result<()> {
         println!("Self-test passed: schema and x64");
         return Ok(());
     }
+    crate::security::require_normal_runtime()?;
     if let Some(origin) = args
         .first()
         .filter(|a| a.starts_with("chrome-extension://"))
@@ -1286,22 +1449,44 @@ pub fn main() -> Result<()> {
     let shutdown = Arc::new(AtomicBool::new(false));
     let event_tx = EventBus::default();
     let event_rx = event_tx.clone();
+    let mut tasks = RuntimeTasks {
+        _mutex: mutex,
+        shutdown: shutdown.clone(),
+        cancel: cancel.clone(),
+        events: event_tx.clone(),
+        jobs: job_tx.clone(),
+        inventory: inventory_tx.clone(),
+        actions: action_tx.clone(),
+        theme: None,
+        hot: None,
+        endpoint: None,
+        workers: Vec::new(),
+        finished: false,
+    };
     let system_dark = win::system_dark();
     let theme_events = event_tx.clone();
     let theme_stop = win::ThemeStop::new()?;
     let theme_handle = theme_stop.handle();
-    std::thread::Builder::new()
-        .name("theme-notification".into())
-        .spawn(move || {
-            if let Err(e) = win::watch_system_theme(theme_handle, |dark| {
-                theme_events.send(Event::SystemTheme(dark)).is_ok()
-            }) {
-                let _ = theme_events.send(Event::Status(format!(
-                    "System theme notification unavailable: {e}"
-                )));
-            }
-        })?;
-    let hot = start_hotkeys(action_tx.clone(), event_tx.clone(), revision.clone())?;
+    tasks.theme = Some(theme_stop);
+    tasks.workers.push(
+        std::thread::Builder::new()
+            .name("theme-notification".into())
+            .spawn(move || {
+                if let Err(e) = win::watch_system_theme(theme_handle, |dark| {
+                    theme_events.send(Event::SystemTheme(dark)).is_ok()
+                }) {
+                    let _ = theme_events.send(Event::Status(format!(
+                        "System theme notification unavailable: {e}"
+                    )));
+                }
+            })?,
+    );
+    let hot = Arc::new(start_hotkeys(
+        action_tx.clone(),
+        event_tx.clone(),
+        revision.clone(),
+    )?);
+    tasks.hot = Some(hot.clone());
     let paused = match hot.set(initial.triggers.clone()) {
         Ok(()) => false,
         Err(e) => {
@@ -1315,9 +1500,10 @@ pub fn main() -> Result<()> {
     if recovered {
         let _ = event_tx.send(Event::Status("Recovered settings from backup".into()));
     }
+    let _ = event_tx.send(Event::StartupVerified(startup_matches_saved(&initial)));
     let paused_state = Arc::new(AtomicBool::new(paused));
     let hot_blocked = hot.blocked.clone();
-    let (endpoint, ipc_port) = local_server(
+    let (endpoint, descriptor, listener) = local_server(
         action_tx.clone(),
         revision.clone(),
         settings.clone(),
@@ -1325,6 +1511,9 @@ pub fn main() -> Result<()> {
         event_tx.clone(),
         shutdown.clone(),
     )?;
+    tasks.endpoint = Some(endpoint.clone());
+    tasks.workers.push(listener);
+    bridge::publish_endpoint(&endpoint, &descriptor)?;
     let worker_path = path.clone();
     let (control_events, control_settings, control_paused, control_revision) = (
         event_tx.clone(),
@@ -1333,47 +1522,53 @@ pub fn main() -> Result<()> {
         revision.clone(),
     );
     let control_shutdown = shutdown.clone();
-    std::thread::Builder::new()
-        .name("settings-worker".into())
-        .spawn(move || {
-            worker(
-                job_rx,
-                control_events,
-                control_settings,
-                hot,
-                worker_path,
-                control_paused,
-                (control_revision, control_shutdown),
-            )
-        })?;
+    tasks.workers.push(
+        std::thread::Builder::new()
+            .name("settings-worker".into())
+            .spawn(move || {
+                worker(
+                    job_rx,
+                    control_events,
+                    control_settings,
+                    hot,
+                    worker_path,
+                    control_paused,
+                    (control_revision, control_shutdown),
+                )
+            })?,
+    );
     let inventory_events = event_tx.clone();
     let inventory_state = inventory_pending.clone();
     let inventory_shutdown = shutdown.clone();
-    std::thread::Builder::new()
-        .name("inventory-worker".into())
-        .spawn(move || {
-            inventory_worker(
-                inventory_rx,
-                inventory_events,
-                inventory_state,
-                inventory_shutdown,
-            )
-        })?;
+    tasks.workers.push(
+        std::thread::Builder::new()
+            .name("inventory-worker".into())
+            .spawn(move || {
+                inventory_worker(
+                    inventory_rx,
+                    inventory_events,
+                    inventory_state,
+                    inventory_shutdown,
+                )
+            })?,
+    );
     let (action_cancel, action_revision) = (cancel.clone(), revision.clone());
     let action_shutdown = shutdown.clone();
-    std::thread::Builder::new()
-        .name("action-worker".into())
-        .spawn(move || {
-            action_worker(
-                action_rx,
-                event_tx,
-                settings,
-                action_cancel,
-                (paused_state, hot_blocked),
-                action_revision,
-                action_shutdown,
-            )
-        })?;
+    tasks.workers.push(
+        std::thread::Builder::new()
+            .name("action-worker".into())
+            .spawn(move || {
+                action_worker(
+                    action_rx,
+                    event_tx,
+                    settings,
+                    action_cancel,
+                    (paused_state, hot_blocked),
+                    action_revision,
+                    action_shutdown,
+                )
+            })?,
+    );
     let client = Client {
         jobs: job_tx,
         actions: action_tx,
@@ -1389,20 +1584,9 @@ pub fn main() -> Result<()> {
         paused,
         system_dark,
     };
-    let shutdown_events = client.events.clone();
-    let shutdown_cancel = client.cancel.clone();
     let result = ui::run(client);
-    shutdown.store(true, Ordering::Release);
-    shutdown_cancel.store(true, Ordering::Release);
-    shutdown_events.close();
-    drop(theme_stop);
-    let _ = std::net::TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], ipc_port)),
-        Duration::from_millis(100),
-    );
-    let _ = fs::remove_file(endpoint);
-    drop(mutex);
-    result
+    let cleanup = tasks.finish();
+    result.and(cleanup)
 }
 
 fn continue_run_rejected(
@@ -1938,5 +2122,99 @@ mod export_publication_tests {
         assert!(!config::backup_path(&dest).exists());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod startup_transaction_regression {
+    use super::*;
+    use std::{
+        cell::{Cell, RefCell},
+        ffi::OsString,
+    };
+
+    #[test]
+    fn rollback_restores_actual_registry_value_not_saved_boolean() {
+        let old = Some(OsString::from("old portable path"));
+        let registry = RefCell::new(old.clone());
+        let result = startup_transaction(
+            None,
+            || Ok(registry.borrow().clone()),
+            |value| {
+                registry.replace(value.map(|s| s.to_os_string()));
+                Ok(())
+            },
+            || bail!("disk unavailable"),
+        );
+        assert!(result.is_err());
+        assert_eq!(*registry.borrow(), old);
+    }
+
+    #[test]
+    fn failed_write_and_failed_rollback_are_distinguished() {
+        let old = Some(OsString::from("previous"));
+        let registry = RefCell::new(old);
+        let writes = Cell::new(0);
+        let result = startup_transaction(
+            None,
+            || Ok(registry.borrow().clone()),
+            |value| {
+                writes.set(writes.get() + 1);
+                if writes.get() == 1 {
+                    registry.replace(value.map(|s| s.to_os_string()));
+                }
+                bail!("registry refused operation")
+            },
+            || panic!("cannot save if autostart write failed"),
+        );
+        assert!(matches!(
+            result.unwrap_err().downcast_ref::<HotkeyFailure>(),
+            Some(HotkeyFailure::StartupRollback)
+        ));
+        assert_eq!(writes.get(), 2);
+    }
+
+    #[test]
+    fn unchanged_saved_setting_can_repair_actual_registry() {
+        let registry = RefCell::new(None);
+        let desired = Some(OsString::from("current"));
+        startup_transaction(
+            desired.clone(),
+            || Ok(registry.borrow().clone()),
+            |value| {
+                registry.replace(value.map(|s| s.to_os_string()));
+                Ok(())
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(*registry.borrow(), desired);
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_regression {
+    use super::*;
+    #[test]
+    fn shutdown_sentinel_wakes_idle_consumer_and_full_queue_needs_no_extra_slot() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel(1);
+        let closing = stop.clone();
+        let worker = std::thread::spawn(move || {
+            let job = rx.recv().unwrap();
+            assert!(closing.load(Ordering::Acquire));
+            assert!(matches!(job, Job::Shutdown));
+        });
+        stop.store(true, Ordering::Release);
+        tx.try_send(Job::Shutdown).unwrap();
+        join_worker(worker, Instant::now() + Duration::from_secs(2)).unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.try_send(Job::Scan).unwrap();
+        assert!(matches!(
+            tx.try_send(Job::Shutdown),
+            Err(mpsc::TrySendError::Full(_))
+        ));
+        assert!(stop.load(Ordering::Acquire));
+        assert!(matches!(rx.recv().unwrap(), Job::Scan));
     }
 }

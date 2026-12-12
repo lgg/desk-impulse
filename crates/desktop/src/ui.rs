@@ -964,6 +964,8 @@ struct Desktop {
     system_dark: bool,
     quit: bool,
     quit_pending: bool,
+    quit_prompt: bool,
+    startup_verified: Option<bool>,
     shown: bool,
     inventory_requested: bool,
     _tray: TrayIcon,
@@ -1049,6 +1051,8 @@ impl Desktop {
             system_dark: client_system_dark,
             quit: false,
             quit_pending: false,
+            quit_prompt: false,
+            startup_verified: None,
             shown,
             inventory_requested: shown,
             _tray: tray,
@@ -1150,6 +1154,7 @@ impl Desktop {
                     self.saved = s;
                     if self.quit_pending && self.dirty() {
                         self.quit_pending = false;
+                        self.quit_prompt = true;
                         self.status = t("Saved; newer edits are still unsaved");
                     } else {
                         self.status = t("Saved");
@@ -1158,6 +1163,7 @@ impl Desktop {
                 Event::Status(s) => self.status = s,
                 Event::ApplyFailed(s) => {
                     self.pending = None;
+                    self.quit_prompt |= self.quit_pending;
                     self.quit_pending = false;
                     self.status = s;
                 }
@@ -1177,6 +1183,8 @@ impl Desktop {
                 Event::Inventory(w, d, icons) => {
                     self.windows = w;
                     self.displays = d;
+                    self.rebind
+                        .retain(|old, new| eligible_rebind(&self.draft, &self.displays, old, new));
                     self.icons.retain(|exe, _| icons.contains_key(exe));
                     for (exe, bytes) in icons
                         .into_iter()
@@ -1196,6 +1204,7 @@ impl Desktop {
                     self.tabs = tabs;
                     self.status = t("Browser tabs refreshed");
                 }
+                Event::StartupVerified(verified) => self.startup_verified = Some(verified),
                 Event::Paused(v) => {
                     self.paused = v;
                     self.status = t(if v {
@@ -1364,7 +1373,12 @@ impl Desktop {
             self.draft.actions.push(a);
         }
         if delete {
-            if self.draft.actions.iter().any(|a|matches!(&a.action,Action::Workflow{steps} if steps.iter().any(|s|s.action==id))||matches!(&a.action,Action::Arrange{selection,..} if selection.outputs.contains(&id))){self.status=t("Remove this action from dependent workflows and layouts first");}else{self.draft.actions.remove(index);self.draft.triggers.retain(|t|t.action!=id);self.action=None;}
+            match self.draft.remove_action(&id) {
+                Ok(()) => self.action = None,
+                Err(_) => {
+                    self.status = t("Remove this action from dependent workflows and layouts first")
+                }
+            }
         }
         if run {
             self.submit(Job::RunUi(id, win::capture_ui_invocation()));
@@ -1551,6 +1565,9 @@ impl Desktop {
             ui.push_id(&id, |ui| {
                 ui.label(format!("{name} · {}", t("Disconnected")));
                 let value = self.rebind.entry(id.clone()).or_default();
+                if !eligible_rebind(&self.draft, &self.displays, &id, value) {
+                    value.clear();
+                }
                 egui::ComboBox::from_id_salt("rebind")
                     .selected_text(display_name(value, &self.draft, &self.displays))
                     .show_ui(ui, |ui| {
@@ -1563,7 +1580,7 @@ impl Desktop {
                     });
                 if ui
                     .add_enabled(
-                        !value.is_empty(),
+                        eligible_rebind(&self.draft, &self.displays, &id, value),
                         egui::Button::new(t("Rebind display and dependent actions")),
                     )
                     .clicked()
@@ -1602,6 +1619,20 @@ impl Desktop {
             ],
         );
         ui.checkbox(&mut self.draft.autostart, t("Start with Windows"));
+        if self.startup_verified == Some(false) {
+            ui.label(t(
+                "Saved autostart and the Windows Run entry do not match or could not be verified.",
+            ));
+            if ui
+                .add_enabled(
+                    self.pending.is_none() && !self.dirty(),
+                    egui::Button::new(t("Repair saved autostart")),
+                )
+                .clicked()
+            {
+                self.submit(Job::Apply(self.saved.clone()));
+            }
+        }
         ui.label(t("Configuration location"));
         ui.monospace(self.client.path.display().to_string());
         ui.separator();
@@ -1661,7 +1692,10 @@ impl Desktop {
         let Some(id) = self.recording.clone() else {
             return;
         };
-        if !self.shown || !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
+        if !self.draft.triggers.iter().any(|trigger| trigger.id == id)
+            || !self.shown
+            || !ctx.input(|i| i.viewport().focused.unwrap_or(true))
+        {
             if self.record_new {
                 self.draft.triggers.retain(|t| t.id != id);
             }
@@ -1737,10 +1771,9 @@ impl eframe::App for Desktop {
             } else if e.id == self.pause.id().clone() {
                 self.submit(Job::Pause(!self.paused));
             } else if e.id == self.exit.id().clone() {
-                if self.pending.is_some() && !self.quit_pending {
-                    self.quit_pending = true;
+                if needs_quit_confirmation(self.dirty(), self.pending.is_some()) {
+                    self.quit_prompt = true;
                     self.client.visible.store(true, Ordering::Release);
-                    self.status = t("Saving settings; quit again to exit without waiting");
                 } else {
                     self.quit = true;
                     self.client.stop();
@@ -1859,8 +1892,56 @@ impl eframe::App for Desktop {
                 });
         });
         self.recorder(ctx);
+        if self.quit_prompt {
+            egui::Window::new(t("Confirm exit"))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    if self.pending.is_some() {
+                        ui.label(t("Settings are being saved."));
+                        if ui.button(t("Wait and quit")).clicked() {
+                            self.quit_pending = true;
+                            self.quit_prompt = false;
+                        }
+                    } else {
+                        ui.label(t("Unsaved settings will be lost if discarded."));
+                        if ui.button(t("Save and quit")).clicked() {
+                            self.submit(Job::Apply(Arc::new(self.draft.clone())));
+                            if self.pending.is_some() {
+                                self.quit_pending = true;
+                                self.quit_prompt = false;
+                            }
+                        }
+                        if ui.button(t("Discard and quit")).clicked() {
+                            self.quit = true;
+                            self.client.stop();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                    if ui.button(t("Cancel")).clicked() {
+                        self.quit_pending = false;
+                        self.quit_prompt = false;
+                    }
+                });
+        }
     }
 }
+
+fn eligible_rebind(settings: &Settings, displays: &[Display], old: &str, new: &str) -> bool {
+    !new.is_empty()
+        && !new.starts_with("session:")
+        && old != new
+        && settings.display_names.contains_key(old)
+        && !settings.display_names.contains_key(new)
+        && !displays.iter().any(|d| d.id == old)
+        && displays.iter().filter(|d| d.id == new).count() == 1
+}
+
+fn needs_quit_confirmation(dirty: bool, pending: bool) -> bool {
+    dirty || pending
+}
+
 pub fn run(client: Client) -> anyhow::Result<()> {
     let initial = client.visible.load(Ordering::Acquire);
     let icon = Arc::new(egui::IconData {
@@ -1928,5 +2009,46 @@ mod ui_load_tests {
             assert!(Arc::ptr_eq(&text, &original));
         }
         assert_eq!(offset, 0);
+    }
+}
+
+#[cfg(test)]
+mod quit_regression {
+    use super::needs_quit_confirmation;
+    #[test]
+    fn only_a_clean_idle_draft_may_exit_without_confirmation() {
+        assert!(!needs_quit_confirmation(false, false));
+        assert!(needs_quit_confirmation(true, false));
+        assert!(needs_quit_confirmation(false, true));
+        assert!(needs_quit_confirmation(true, true));
+    }
+}
+
+#[cfg(test)]
+mod rebind_selection_tests {
+    use super::*;
+    #[test]
+    fn stale_or_duplicate_display_cannot_receive_rebinding() {
+        let mut s = Settings::default();
+        s.display_names.insert("old".into(), "Old".into());
+        let target = Display {
+            id: "new".into(),
+            ..Default::default()
+        };
+        assert!(eligible_rebind(
+            &s,
+            std::slice::from_ref(&target),
+            "old",
+            "new"
+        ));
+        assert!(!eligible_rebind(&s, &[], "old", "new"));
+        assert!(!eligible_rebind(
+            &s,
+            &[target.clone(), target.clone()],
+            "old",
+            "new"
+        ));
+        s.display_names.insert("new".into(), "Already named".into());
+        assert!(!eligible_rebind(&s, &[target], "old", "new"));
     }
 }
