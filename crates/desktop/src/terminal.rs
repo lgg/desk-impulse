@@ -68,11 +68,15 @@ pub struct Probe {
 impl Probe {
     pub fn prepare(cwd: &str) -> Result<Self> {
         let path = std::env::current_exe()?.with_file_name(PROBE_NAME);
-        ensure!(path.is_file(), "Packaged Terminal verification helper missing");
+        ensure!(
+            path.is_file(),
+            "Packaged Terminal verification helper missing"
+        );
         let token = bridge::token()?;
         let marker = bridge::token()?;
         let title = format!("{} {}", t("DeskImpulse window verification"), &marker[..16]);
-        let listener = desk_impulse::pipe::Listener::bind(&token, crate::security::local_pipe_acl()?)?;
+        let listener =
+            desk_impulse::pipe::Listener::bind(&token, crate::security::local_pipe_acl()?)?;
         let pid = std::process::id();
         let birth = win::process_started(pid)
             .ok_or_else(|| anyhow!("Desktop process birth unavailable"))?;
@@ -96,8 +100,12 @@ impl Probe {
             |receipt, w| {
                 owner_matches(receipt)
                     && win::valid(&w.id)
-                    && crate::security::terminal_host_context(receipt.pid, receipt.started, elevated)
-                        .unwrap_or(false)
+                    && crate::security::terminal_host_context(
+                        receipt.pid,
+                        receipt.started,
+                        elevated,
+                    )
+                    .unwrap_or(false)
             },
             |w| win::valid(&w.id),
         )
@@ -117,7 +125,10 @@ impl Probe {
             c.check().map_err(|status| anyhow!("{status:?}"))?;
             ensure!(Instant::now() < deadline, "Terminal verification timed out");
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let Some(mut socket) = self.listener.accept_for(remaining.min(Duration::from_millis(100)))? else {
+            let Some(mut socket) = self
+                .listener
+                .accept_for(remaining.min(Duration::from_millis(100)))?
+            else {
                 continue;
             };
             let frame = bridge::read_socket_frame(
@@ -150,8 +161,10 @@ impl Probe {
                 !self.before.contains(&receipt.handle),
                 "Terminal verification referred to a pre-existing window"
             );
-            ensure!(selected_user_tab(&receipt.tabs, &self.title),
-                "Terminal intended user tab not verified");
+            ensure!(
+                selected_user_tab(&receipt.tabs, &self.title),
+                "Terminal intended user tab not verified"
+            );
             let w = observe(&receipt, deadline, c)?;
             ensure!(
                 receipt_matches(&receipt, &w, elevated, &self.before),
@@ -177,8 +190,10 @@ impl Probe {
                     Err(e) => return Err(e.into()),
                 }
             }
-            ensure!(final_ack == *b"2" && recheck(&receipt, &w) && live(&w),
-                "Terminal user tab or window identity changed");
+            ensure!(
+                final_ack == *b"2" && recheck(&receipt, &w) && live(&w),
+                "Terminal user tab or window identity changed"
+            );
             c.check().map_err(|status| anyhow!("{status:?}"))?;
             let remaining = deadline.saturating_duration_since(Instant::now());
             ensure!(!remaining.is_zero(), "Terminal verification timed out");
@@ -191,7 +206,10 @@ impl Probe {
             ensure!(!remaining.is_zero(), "Terminal final proof expired");
             socket.set_read_timeout(remaining.min(Duration::from_millis(500)));
             socket.read_exact(&mut release_ack)?;
-            ensure!(release_ack == *b"4" && live(&w), "Terminal helper release not confirmed");
+            ensure!(
+                release_ack == *b"4" && live(&w),
+                "Terminal helper release not confirmed"
+            );
             c.check().map_err(|status| anyhow!("{status:?}"))?;
             return Ok(w);
         }
@@ -242,12 +260,11 @@ fn receipt_matches(receipt: &Receipt, w: &Window, elevated: bool, before: &[u64]
         && exe.is_some_and(|name| name.eq_ignore_ascii_case("WindowsTerminal.exe"))
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use desk_impulse_core::WindowId;
     use desk_impulse::pipe;
+    use desk_impulse_core::WindowId;
     use std::sync::atomic::AtomicBool;
 
     const TITLE: &str = "verification-marker";
@@ -261,14 +278,25 @@ mod tests {
             pid: 20,
             started: 30,
             tabs: vec![
-                TabObservation { title: "PowerShell".into(), selected: true },
-                TabObservation { title: TITLE.into(), selected: false },
+                TabObservation {
+                    title: "PowerShell".into(),
+                    selected: true,
+                },
+                TabObservation {
+                    title: TITLE.into(),
+                    selected: false,
+                },
             ],
         }
     }
     fn window() -> Window {
         Window {
-            id: WindowId { handle: 10, pid: 20, started: 30, generation: 1 },
+            id: WindowId {
+                handle: 10,
+                pid: 20,
+                started: 30,
+                generation: 1,
+            },
             executable: "WindowsTerminal.exe".into(),
             elevated: Some(false),
             ..Default::default()
@@ -276,8 +304,15 @@ mod tests {
     }
     fn fixture(before: Vec<u64>) -> Probe {
         let token = bridge::token().unwrap();
-        let listener = pipe::Listener::bind(&token, crate::security::local_pipe_acl().unwrap()).unwrap();
-        Probe { listener, token, title: TITLE.into(), before, args: vec![] }
+        let listener =
+            pipe::Listener::bind(&token, crate::security::local_pipe_acl().unwrap()).unwrap();
+        Probe {
+            listener,
+            token,
+            title: TITLE.into(),
+            before,
+            args: vec![],
+        }
     }
     fn send(nonce: &str, receipt: &Receipt) -> pipe::Stream {
         let mut socket = pipe::connect(nonce, Instant::now() + Duration::from_secs(2)).unwrap();
@@ -323,10 +358,38 @@ mod tests {
         let path = Path::new("C:/Program Files/DeskImpulse/DeskImpulseTerminalProbe.exe");
         let args = probe_args(path, "nonce", TITLE, (42, 123), "").unwrap();
         assert_eq!(&args[..4], ["--window", "new", "new-tab", ";"]);
-        assert_eq!(&args[6..13], [TITLE, "--suppressApplicationTitle", path.to_str().unwrap(), "nonce", TITLE, "42", "123"]);
-        assert!(probe_args(Path::new("C:/bad;path/probe.exe"), "nonce", TITLE, (42, 123), "").is_err());
+        assert_eq!(
+            &args[6..13],
+            [
+                TITLE,
+                "--suppressApplicationTitle",
+                path.to_str().unwrap(),
+                "nonce",
+                TITLE,
+                "42",
+                "123"
+            ]
+        );
+        assert!(probe_args(
+            Path::new("C:/bad;path/probe.exe"),
+            "nonce",
+            TITLE,
+            (42, 123),
+            ""
+        )
+        .is_err());
         let args = probe_args(path, "nonce", TITLE, (42, 123), "C:/work dir").unwrap();
-        assert_eq!(&args[..6], ["--window", "new", "new-tab", "--startingDirectory", "C:/work dir", ";"]);
+        assert_eq!(
+            &args[..6],
+            [
+                "--window",
+                "new",
+                "new-tab",
+                "--startingDirectory",
+                "C:/work dir",
+                ";"
+            ]
+        );
         assert!(probe_args(path, "nonce", TITLE, (42, 123), "C:/bad;dir").is_err());
     }
     #[test]
@@ -356,8 +419,20 @@ mod tests {
             socket.write_all(b"4").unwrap();
         });
         let stop = AtomicBool::new(false);
-        let c = Control { cancelled: &stop, deadline: Instant::now() + Duration::from_secs(4) };
-        let result = probe.wait_with(false, &c, |_| true, |_, _, _| Ok(window()), |_, _| true, |_| true).unwrap();
+        let c = Control {
+            cancelled: &stop,
+            deadline: Instant::now() + Duration::from_secs(4),
+        };
+        let result = probe
+            .wait_with(
+                false,
+                &c,
+                |_| true,
+                |_, _, _| Ok(window()),
+                |_, _| true,
+                |_| true,
+            )
+            .unwrap();
         assert_eq!(result.id.handle, 10);
         writer.join().unwrap();
     }
@@ -366,8 +441,20 @@ mod tests {
         let probe = fixture(vec![]);
         let mut socket = send(&probe.token, &receipt(&probe.token));
         let stop = AtomicBool::new(false);
-        let c = Control { cancelled: &stop, deadline: Instant::now() + Duration::from_secs(3) };
-        assert!(probe.wait_with(false, &c, |_| true, |_, _, _| Ok(window()), |_, _| false, |_| true).is_err());
+        let c = Control {
+            cancelled: &stop,
+            deadline: Instant::now() + Duration::from_secs(3),
+        };
+        assert!(probe
+            .wait_with(
+                false,
+                &c,
+                |_| true,
+                |_, _, _| Ok(window()),
+                |_, _| false,
+                |_| true
+            )
+            .is_err());
         let mut ack = [0u8; 1];
         assert_ne!(socket.read(&mut ack).ok(), Some(1));
     }
@@ -376,22 +463,40 @@ mod tests {
         let probe = fixture(vec![10]);
         let _socket = send(&probe.token, &receipt(&probe.token));
         let stop = AtomicBool::new(false);
-        let c = Control { cancelled: &stop, deadline: Instant::now() + Duration::from_secs(3) };
-        assert!(probe.wait_with(false, &c, |_| true,
-            |_, _, _| panic!("pre-existing window must not be observed as a launch"),
-            |_, _| panic!("pre-existing window must not be acknowledged"),
-            |_| panic!("pre-existing window must not be returned")).is_err());
+        let c = Control {
+            cancelled: &stop,
+            deadline: Instant::now() + Duration::from_secs(3),
+        };
+        assert!(probe
+            .wait_with(
+                false,
+                &c,
+                |_| true,
+                |_, _, _| panic!("pre-existing window must not be observed as a launch"),
+                |_, _| panic!("pre-existing window must not be acknowledged"),
+                |_| panic!("pre-existing window must not be returned")
+            )
+            .is_err());
     }
     #[test]
     fn correct_nonce_does_not_override_rejected_peer_identity() {
         let probe = fixture(vec![]);
         let _socket = send(&probe.token, &receipt(&probe.token));
         let stop = AtomicBool::new(false);
-        let c = Control { cancelled: &stop, deadline: Instant::now() + Duration::from_millis(200) };
-        assert!(probe.wait_with(false, &c, |_| false,
-            |_, _, _| panic!("unauthorized peer must not be observed"),
-            |_, _| panic!("unauthorized peer must not be acknowledged"),
-            |_| panic!("unauthorized peer must not be returned")).is_err());
+        let c = Control {
+            cancelled: &stop,
+            deadline: Instant::now() + Duration::from_millis(200),
+        };
+        assert!(probe
+            .wait_with(
+                false,
+                &c,
+                |_| false,
+                |_, _, _| panic!("unauthorized peer must not be observed"),
+                |_, _| panic!("unauthorized peer must not be acknowledged"),
+                |_| panic!("unauthorized peer must not be returned")
+            )
+            .is_err());
     }
     #[test]
     fn helper_only_or_missing_final_proof_never_returns_window() {
@@ -400,10 +505,20 @@ mod tests {
         r.tabs.remove(0);
         let _socket = send(&probe.token, &r);
         let stop = AtomicBool::new(false);
-        let c = Control { cancelled: &stop, deadline: Instant::now() + Duration::from_secs(2) };
-        assert!(probe.wait_with(false, &c, |_| true,
-            |_, _, _| panic!("helper-only window is not a user launch"),
-            |_, _| true, |_| true).is_err());
+        let c = Control {
+            cancelled: &stop,
+            deadline: Instant::now() + Duration::from_secs(2),
+        };
+        assert!(probe
+            .wait_with(
+                false,
+                &c,
+                |_| true,
+                |_, _, _| panic!("helper-only window is not a user launch"),
+                |_, _| true,
+                |_| true
+            )
+            .is_err());
         let probe = fixture(vec![]);
         let nonce = probe.token.clone();
         let writer = std::thread::spawn(move || {
@@ -413,17 +528,35 @@ mod tests {
             assert_eq!(ack, *b"1");
             socket.write_all(b"0").unwrap();
         });
-        let c = Control { cancelled: &stop, deadline: Instant::now() + Duration::from_secs(3) };
-        assert!(probe.wait_with(false, &c, |_| true, |_, _, _| Ok(window()), |_, _| true, |_| true).is_err());
+        let c = Control {
+            cancelled: &stop,
+            deadline: Instant::now() + Duration::from_secs(3),
+        };
+        assert!(probe
+            .wait_with(
+                false,
+                &c,
+                |_| true,
+                |_, _, _| Ok(window()),
+                |_, _| true,
+                |_| true
+            )
+            .is_err());
         writer.join().unwrap();
     }
     #[test]
     fn cancellation_and_expired_deadline_stop_listener_without_peer() {
         let cancelled = AtomicBool::new(true);
-        let c = Control { cancelled: &cancelled, deadline: Instant::now() + Duration::from_secs(60) };
+        let c = Control {
+            cancelled: &cancelled,
+            deadline: Instant::now() + Duration::from_secs(60),
+        };
         assert!(fixture(vec![]).wait(false, &c).is_err());
         let cancelled = AtomicBool::new(false);
-        let c = Control { cancelled: &cancelled, deadline: Instant::now() };
+        let c = Control {
+            cancelled: &cancelled,
+            deadline: Instant::now(),
+        };
         assert!(fixture(vec![]).wait(false, &c).is_err());
     }
 }

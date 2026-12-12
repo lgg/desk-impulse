@@ -1,21 +1,24 @@
 //! Chrome native messaging over authenticated local Windows named pipes.
 use anyhow::{anyhow, bail, ensure, Result};
+use desk_impulse::pipe;
 use desk_impulse_core::{engine::Control, *};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{
-    fs,
-    io::{self, Read, Write},
-    os::windows::{fs::{MetadataExt, OpenOptionsExt}, io::AsRawHandle},
-    path::PathBuf,
-    sync::mpsc,
-    time::{Duration, Instant},
-};
-use desk_impulse::pipe;
 #[cfg(test)]
 use std::net::TcpListener;
 #[cfg(test)]
 use std::net::TcpStream;
+use std::{
+    fs,
+    io::{self, Read, Write},
+    os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
+    path::PathBuf,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 const MAX: usize = 1024 * 1024;
 const PIPE_PROTOCOL: u8 = 2;
 #[link(name = "bcrypt")]
@@ -96,8 +99,10 @@ impl Endpoint {
         self.protocol == PIPE_PROTOCOL && self.checked_live().unwrap_or(false)
     }
     fn require_pipe(&self) -> Result<()> {
-        ensure!(self.protocol == PIPE_PROTOCOL && self.valid_descriptor(),
-            "Legacy local endpoint; restart DeskImpulse and Chrome companion");
+        ensure!(
+            self.protocol == PIPE_PROTOCOL && self.valid_descriptor(),
+            "Legacy local endpoint; restart DeskImpulse and Chrome companion"
+        );
         Ok(())
     }
 }
@@ -160,7 +165,13 @@ fn endpoints_in(root: &std::path::Path) -> Result<Vec<Endpoint>> {
         let path = ent.path();
         let endpoint = match read_descriptor(&path) {
             Ok(endpoint) => endpoint,
-            Err(error) if error.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => continue,
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            {
+                continue
+            }
             Err(error) => return Err(error),
         };
         if endpoint.checked_live()? {
@@ -237,7 +248,11 @@ fn send_inner(
     ensure!(!timeout.is_zero(), "Bridge deadline expired");
     e.require_pipe()?;
     let connect_deadline = Instant::now()
-        + timeout.min(Duration::from_millis(if control.is_some() { 500 } else { 2000 }));
+        + timeout.min(Duration::from_millis(if control.is_some() {
+            500
+        } else {
+            2000
+        }));
     let mut socket = pipe::connect(&e.token, connect_deadline)?;
     crate::security::verify_pipe_server(&socket, (e.pid, e.started))?;
     let request = json!({"token":e.token,"body":body});
@@ -402,10 +417,9 @@ fn action_from_endpoints(
             "Exact browser tab not found"
         );
         selected_endpoint = es.iter().find(|e| {
-            scanned
-                .profiles
-                .iter()
-                .any(|(live, _)| live.token == e.token && live.pid == e.pid && live.started == e.started)
+            scanned.profiles.iter().any(|(live, _)| {
+                live.token == e.token && live.pid == e.pid && live.started == e.started
+            })
         });
     }
     for e in es {
@@ -766,7 +780,10 @@ pub fn native_host(origin: &str) -> Result<()> {
         !disconnected.load(std::sync::atomic::Ordering::Acquire),
         "Browser disconnected during handshake"
     );
-    let path = dir()?.join(format!("{profile}-{}-{}.json", endpoint.pid, endpoint.started));
+    let path = dir()?.join(format!(
+        "{profile}-{}-{}.json",
+        endpoint.pid, endpoint.started
+    ));
     publish_endpoint(&path, &endpoint)?;
     struct Cleanup(PathBuf);
     impl Drop for Cleanup {
@@ -966,7 +983,10 @@ pub(crate) fn reply_and_ack(socket: &mut pipe::Stream, reply: &Value, token: &st
     let deadline = Instant::now() + Duration::from_secs(2);
     write_socket_frame(socket, reply, deadline, None)?;
     let ack = read_socket_frame(socket, deadline, None, 256)?;
-    ensure!(ack["ack"].as_str() == Some(token), "Local response not acknowledged");
+    ensure!(
+        ack["ack"].as_str() == Some(token),
+        "Local response not acknowledged"
+    );
     Ok(())
 }
 
@@ -1152,7 +1172,10 @@ mod endpoint_tests {
         let replaced = root.join("replaced.json");
         publish_endpoint(&replaced, &stale).unwrap();
         publish_endpoint(&replaced, &live).unwrap();
-        assert_eq!(prune_stale_descriptor(&replaced).unwrap().unwrap().token, live.token);
+        assert_eq!(
+            prune_stale_descriptor(&replaced).unwrap().unwrap().token,
+            live.token
+        );
         assert!(replaced.exists());
         fs::write(root.join("broken.json"), b"broken").unwrap();
         assert!(endpoints_in(&root).is_err());
@@ -1216,10 +1239,14 @@ mod inventory_decision_tests {
         result: Value,
     ) -> (Endpoint, std::thread::JoinHandle<()>) {
         let endpoint = Endpoint::new(profile.to_owned()).unwrap();
-        let mut listener = pipe::Listener::bind(&endpoint.token, crate::security::local_pipe_acl().unwrap()).unwrap();
+        let mut listener =
+            pipe::Listener::bind(&endpoint.token, crate::security::local_pipe_acl().unwrap())
+                .unwrap();
         let token = endpoint.token.clone();
         let handle = std::thread::spawn(move || {
-            let mut socket = listener.accept(Instant::now() + Duration::from_secs(3)).unwrap();
+            let mut socket = listener
+                .accept(Instant::now() + Duration::from_secs(3))
+                .unwrap();
             let req = read_socket_frame(
                 &mut socket,
                 Instant::now() + Duration::from_secs(2),

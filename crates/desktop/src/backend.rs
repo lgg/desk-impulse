@@ -238,8 +238,7 @@ fn matches(w: &Window, exe: &str, elevated: bool) -> bool {
     w.elevated == Some(elevated)
         && (candidate == wanted
             || (!wanted.contains('.') && candidate == format!("{wanted}.exe"))
-            || (matches!(wanted.as_str(), "wt" | "wt.exe")
-                && candidate == "windowsterminal.exe"))
+            || (matches!(wanted.as_str(), "wt" | "wt.exe") && candidate == "windowsterminal.exe"))
 }
 fn layout_status(confirmed: usize, failures: usize) -> Status {
     if failures == 0 {
@@ -302,8 +301,8 @@ fn move_near(w: &Window, p: &Placement, ctx: &InvocationContext, c: &Control<'_>
     );
     let rect = geometry::near_cursor(d.work, cursor, size, p.center);
     win::place(&w.id, rect, c)?;
-    let actual = native_observation(&w.id)
-        .ok_or_else(|| anyhow!("Placed window identity changed"))?;
+    let actual =
+        native_observation(&w.id).ok_or_else(|| anyhow!("Placed window identity changed"))?;
     ensure!(
         smart_placement_verified(&actual, rect, &d, &displays, &win::displays()?),
         "Smart placement could not be verified"
@@ -342,8 +341,11 @@ fn launch(exe: &str, args: &[String], cwd: &str, elevated: bool) -> Result<Optio
     Ok(Some(Launched::Child(cmd.spawn()?)))
 }
 fn unobserved_command_launch() -> Outcome {
-    Outcome::new(Status::Partial, "Windows accepted command; completion is unverified")
-        .with_diagnostic(DiagnosticCode::CommandUnverified)
+    Outcome::new(
+        Status::Partial,
+        "Windows accepted command; completion is unverified",
+    )
+    .with_diagnostic(DiagnosticCode::CommandUnverified)
 }
 enum Launched {
     Child(std::process::Child),
@@ -559,7 +561,7 @@ impl Windows {
                         .ok_or_else(|| anyhow!("Workflow output window is no longer live"))?;
                     Ok(((selection.include_minimized || !w.minimized)
                         && (needle.is_empty() || w.executable.to_lowercase().contains(&needle)))
-                        .then(|| PreparedLayout::Native(w.clone())))
+                    .then(|| PreparedLayout::Native(w.clone())))
                 }
                 LayoutWindow::Browser(tab) => {
                     if !needle.is_empty() && !"chrome.exe".contains(&needle) {
@@ -567,15 +569,19 @@ impl Windows {
                     }
                     let endpoint = bridge::layout_endpoint(&tab, c)?;
                     let original = bridge::layout_snapshot(&endpoint, &tab, &displays, c)?;
-                    Ok(Some(PreparedLayout::Browser(Box::new(PreparedBrowserLayout {
-                        tab,
-                        endpoint,
-                        original,
-                    }))))
+                    Ok(Some(PreparedLayout::Browser(Box::new(
+                        PreparedBrowserLayout {
+                            tab,
+                            endpoint,
+                            original,
+                        },
+                    ))))
                 }
             }
         })?;
-        let mixed = prepared.iter().any(|w| matches!(w, PreparedLayout::Browser(_)));
+        let mixed = prepared
+            .iter()
+            .any(|w| matches!(w, PreparedLayout::Browser(_)));
         if mixed {
             ensure!(
                 prepared.iter().all(|w| match w {
@@ -735,13 +741,12 @@ impl Windows {
                 let before = win::windows()?;
                 if *mode != LaunchMode::AlwaysNew {
                     let mru = win::recent_from(&before);
-                    let found = mru
-                        .iter()
-                        .chain(before.iter())
-                        .find(|w| match &recipe {
-                            Some(recipe) => w.elevated == Some(*elevated) && recipe.matches_host(&w.executable),
-                            None => matches(w, executable, *elevated),
-                        });
+                    let found = mru.iter().chain(before.iter()).find(|w| match &recipe {
+                        Some(recipe) => {
+                            w.elevated == Some(*elevated) && recipe.matches_host(&w.executable)
+                        }
+                        None => matches(w, executable, *elevated),
+                    });
                     if let Some(w) = found {
                         let effect = win::focus(&w.id, *mode == LaunchMode::Toggle, c)?;
                         if let Some(p) = existing_placement(placement.as_ref(), effect) {
@@ -772,12 +777,18 @@ impl Windows {
                 let launch_args = probe
                     .as_ref()
                     .map_or(args.as_slice(), |probe| probe.args.as_slice());
-                let launch_executable = recipe.as_ref().map_or(executable.as_str(), |recipe| recipe.executable.as_str());
+                let launch_executable = recipe
+                    .as_ref()
+                    .map_or(executable.as_str(), |recipe| recipe.executable.as_str());
                 let process = launch(launch_executable, launch_args, cwd, *elevated)?;
                 let result = match (probe, process) {
                     (Some(probe), _process) => probe.wait(*elevated, c).and_then(|window| {
-                        ensure!(recipe.as_ref().is_some_and(|recipe| recipe.matches_host(&window.executable)),
-                            "Terminal delegated to a different package or executable");
+                        ensure!(
+                            recipe
+                                .as_ref()
+                                .is_some_and(|recipe| recipe.matches_host(&window.executable)),
+                            "Terminal delegated to a different package or executable"
+                        );
                         Ok(window)
                     }),
                     (None, Some(process)) => correlate(&before, &process, executable, *elevated, c),
@@ -1285,8 +1296,14 @@ mod clipboard_outcome_tests {
             Status::Success
         );
         for (effect, diagnostic) in [
-            (win::ClipboardEffect::CopiedButCloseFailed, DiagnosticCode::ClipboardCopiedCloseFailed),
-            (win::ClipboardEffect::ClearedButCloseFailed, DiagnosticCode::ClipboardClearedCloseFailed),
+            (
+                win::ClipboardEffect::CopiedButCloseFailed,
+                DiagnosticCode::ClipboardCopiedCloseFailed,
+            ),
+            (
+                win::ClipboardEffect::ClearedButCloseFailed,
+                DiagnosticCode::ClipboardClearedCloseFailed,
+            ),
         ] {
             let outcome = clipboard_outcome(effect).redacted();
             assert_eq!(outcome.status, Status::Partial);
@@ -1371,15 +1388,10 @@ mod mixed_workflow_tests {
         assert_eq!(result.id, w.id);
         let mut second = w.clone();
         second.id.handle = 13;
-        assert!(unique_launched_window(
-            &[],
-            vec![w, second],
-            (20, 30),
-            "wt.exe",
-            false,
-            |_| true,
-        )
-        .is_err());
+        assert!(
+            unique_launched_window(&[], vec![w, second], (20, 30), "wt.exe", false, |_| true,)
+                .is_err()
+        );
     }
     #[test]
     fn layout_topology_rejects_changed_geometry_and_duplicate_displays() {
@@ -1736,35 +1748,74 @@ mod recovered_audit_regressions {
             calls.push(n);
             ensure!(n < 4, "must not prepare unselected output");
             Ok((n % 2 == 1).then_some(n))
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(result, vec![1, 3]);
         assert_eq!(calls, vec![0, 1, 2, 3]);
     }
 
     #[test]
     fn smart_placement_requires_final_monitor_state_and_topology() {
-        let rect = Rect { x: 10, y: 10, w: 200, h: 100 };
+        let rect = Rect {
+            x: 10,
+            y: 10,
+            w: 200,
+            h: 100,
+        };
         let display = Display {
             id: "target".into(),
-            area: Rect { x: 0, y: 0, w: 800, h: 600 },
-            work: Rect { x: 0, y: 0, w: 800, h: 600 },
+            area: Rect {
+                x: 0,
+                y: 0,
+                w: 800,
+                h: 600,
+            },
+            work: Rect {
+                x: 0,
+                y: 0,
+                w: 800,
+                h: 600,
+            },
             ..Default::default()
         };
         let before = vec![display.clone()];
-        let mut window = Window { rect, display: display.id.clone(), resizable: true, ..Default::default() };
-        assert!(smart_placement_verified(&window, rect, &display, &before, &before));
+        let mut window = Window {
+            rect,
+            display: display.id.clone(),
+            resizable: true,
+            ..Default::default()
+        };
+        assert!(smart_placement_verified(
+            &window, rect, &display, &before, &before
+        ));
         window.maximized = true;
-        assert!(!smart_placement_verified(&window, rect, &display, &before, &before));
+        assert!(!smart_placement_verified(
+            &window, rect, &display, &before, &before
+        ));
         window.maximized = false;
         window.display = "other".into();
-        assert!(!smart_placement_verified(&window, rect, &display, &before, &before));
+        assert!(!smart_placement_verified(
+            &window, rect, &display, &before, &before
+        ));
         window.display = display.id.clone();
-        let edge = Rect { x: 0, y: 0, w: 200, h: 100 };
+        let edge = Rect {
+            x: 0,
+            y: 0,
+            w: 200,
+            h: 100,
+        };
         window.rect = Rect { x: -1, ..edge };
-        assert!(!smart_placement_verified(&window, edge, &display, &before, &before));
+        assert!(!smart_placement_verified(
+            &window, edge, &display, &before, &before
+        ));
         window.rect = rect;
-        let changed = vec![Display { dpi: 144, ..display.clone() }];
-        assert!(!smart_placement_verified(&window, rect, &display, &before, &changed));
+        let changed = vec![Display {
+            dpi: 144,
+            ..display.clone()
+        }];
+        assert!(!smart_placement_verified(
+            &window, rect, &display, &before, &changed
+        ));
     }
 
     #[test]
@@ -1773,6 +1824,9 @@ mod recovered_audit_regressions {
         assert_eq!(outcome.status, Status::Partial);
         assert_eq!(outcome.diagnostic, Some(DiagnosticCode::CommandUnverified));
         assert!(outcome.output.is_none());
-        assert!(outcome.redacted().message.contains("completion could not be verified"));
+        assert!(outcome
+            .redacted()
+            .message
+            .contains("completion could not be verified"));
     }
 }

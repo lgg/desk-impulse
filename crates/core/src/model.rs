@@ -321,8 +321,12 @@ pub enum DiagnosticCode {
 impl DiagnosticCode {
     fn public_message(self) -> &'static str {
         match self {
-            Self::LaunchUnverified => "Windows accepted launch; window identity could not be established",
-            Self::TerminalElevationConflict => "Terminal default profile requests elevation; select an elevated launch explicitly",
+            Self::LaunchUnverified => {
+                "Windows accepted launch; window identity could not be established"
+            }
+            Self::TerminalElevationConflict => {
+                "Terminal default profile requests elevation; select an elevated launch explicitly"
+            }
             Self::BrowserFocusUnverified => "Browser tab verified; focus could not be verified",
             Self::BrowserPlacementUnverified => {
                 "Browser action completed; placement could not be verified"
@@ -332,8 +336,12 @@ impl DiagnosticCode {
             }
             Self::ClipboardFailed => "Clipboard operation failed; check availability",
             Self::ClipboardCleared => "Clipboard was cleared, but Windows refused the new text",
-            Self::ClipboardCopiedCloseFailed => "Text copied, but Windows could not close the clipboard",
-            Self::ClipboardClearedCloseFailed => "Clipboard cleared, but copying and closing failed",
+            Self::ClipboardCopiedCloseFailed => {
+                "Text copied, but Windows could not close the clipboard"
+            }
+            Self::ClipboardClearedCloseFailed => {
+                "Clipboard cleared, but copying and closing failed"
+            }
             Self::LaunchFailed => {
                 "Application launch or focus failed; check executable and permissions"
             }
@@ -341,7 +349,9 @@ impl DiagnosticCode {
                 "Browser action failed; check extension, profile and permissions"
             }
             Self::CommandFailed => "Command failed; check executable and permissions",
-            Self::CommandUnverified => "Windows accepted command; process completion could not be verified",
+            Self::CommandUnverified => {
+                "Windows accepted command; process completion could not be verified"
+            }
             Self::LayoutFailed => "Layout operation failed or was incomplete",
             Self::WorkflowFailed => "Workflow did not complete successfully",
             Self::WorkflowSkipped => "Workflow skipped; no step conditions matched",
@@ -516,9 +526,8 @@ fn validate_window_target(target: &WindowTarget, settings: &Settings) -> Result<
 }
 impl Action {
     pub fn references_action(&self, id: &str) -> bool {
-        let target_ref = |target: &WindowTarget| {
-            matches!(target, WindowTarget::Output(output) if output == id)
-        };
+        let target_ref =
+            |target: &WindowTarget| matches!(target, WindowTarget::Output(output) if output == id);
         match self {
             Self::Focus { window, .. } | Self::Transfer { window, .. } => target_ref(window),
             Self::Arrange { selection, .. } => selection.outputs.iter().any(|output| output == id),
@@ -533,10 +542,16 @@ impl Action {
 impl Settings {
     pub fn remove_action(&mut self, id: &str) -> Result<()> {
         ensure!(
-            !self.actions.iter().any(|a| a.id != id && a.action.references_action(id)),
+            !self
+                .actions
+                .iter()
+                .any(|a| a.id != id && a.action.references_action(id)),
             "Remove this action from dependent workflows and layouts first"
         );
-        let index = self.actions.iter().position(|a| a.id == id)
+        let index = self
+            .actions
+            .iter()
+            .position(|a| a.id == id)
             .ok_or_else(|| anyhow::anyhow!("Action not found"))?;
         self.actions.remove(index);
         self.triggers.retain(|trigger| trigger.action != id);
@@ -997,20 +1012,63 @@ mod diagnostic_tests {
 mod deletion_dependency_tests {
     use super::*;
     fn action(id: &str, action: Action) -> ActionSpec {
-        ActionSpec { id: id.into(), name: id.into(), action }
+        ActionSpec {
+            id: id.into(),
+            name: id.into(),
+            action,
+        }
     }
     #[test]
     fn refuses_all_output_reference_kinds_without_mutating_draft() {
         let refs = [
-            Action::Focus { window: WindowTarget::Output("source".into()), toggle: false, placement: None },
-            Action::Transfer { window: WindowTarget::Output("source".into()), display: "display".into(), group: false, include_minimized: false },
-            Action::Workflow { steps: vec![Step { action: "other".into(), condition: Condition::WindowExists(WindowTarget::Output("source".into())), continue_on_error: false, timeout_ms: 1000 }] },
-            Action::Workflow { steps: vec![Step { action: "source".into(), condition: Condition::Always, continue_on_error: false, timeout_ms: 1000 }] },
-            Action::Arrange { selection: WindowSelection { rule: Selection::WorkflowOutputs, count: 1, executable_filter: String::new(), include_minimized: false, outputs: vec!["source".into()] }, display: DisplayTarget::Primary, layout: Layout::Auto, gap: 0, padding: 0 },
+            Action::Focus {
+                window: WindowTarget::Output("source".into()),
+                toggle: false,
+                placement: None,
+            },
+            Action::Transfer {
+                window: WindowTarget::Output("source".into()),
+                display: "display".into(),
+                group: false,
+                include_minimized: false,
+            },
+            Action::Workflow {
+                steps: vec![Step {
+                    action: "other".into(),
+                    condition: Condition::WindowExists(WindowTarget::Output("source".into())),
+                    continue_on_error: false,
+                    timeout_ms: 1000,
+                }],
+            },
+            Action::Workflow {
+                steps: vec![Step {
+                    action: "source".into(),
+                    condition: Condition::Always,
+                    continue_on_error: false,
+                    timeout_ms: 1000,
+                }],
+            },
+            Action::Arrange {
+                selection: WindowSelection {
+                    rule: Selection::WorkflowOutputs,
+                    count: 1,
+                    executable_filter: String::new(),
+                    include_minimized: false,
+                    outputs: vec!["source".into()],
+                },
+                display: DisplayTarget::Primary,
+                layout: Layout::Auto,
+                gap: 0,
+                padding: 0,
+            },
         ];
         for dependent in refs {
             let mut s = Settings::default();
-            s.actions = vec![action("source", Action::Undo), action("other", Action::Undo), action("dependent", dependent)];
+            s.actions = vec![
+                action("source", Action::Undo),
+                action("other", Action::Undo),
+                action("dependent", dependent),
+            ];
             let before = s.clone();
             assert!(s.remove_action("source").is_err());
             assert_eq!(s, before);
