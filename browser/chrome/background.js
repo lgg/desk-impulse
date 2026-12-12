@@ -30,7 +30,7 @@ async function asResult(t, created_window = false) {
   if (!t) throw Error("Browser tab not identifiable");
   const w = await chrome.windows.get(t.windowId);
   const latest=await chrome.tabs.get(t.id);
-  if (latest.id!==t.id || latest.windowId!==t.windowId || (latest.pendingUrl||latest.url)!==(t.pendingUrl||t.url) || !latest.active || !w.focused) throw Error("Browser did not activate requested tab and window");
+  if (latest.id!==t.id || latest.windowId!==t.windowId || (latest.pendingUrl||latest.url)!==(t.pendingUrl||t.url) || !latest.active || !w.focused || w.state!=="normal") throw Error("Browser did not activate requested tab and window");
   return {...asTab(latest), created_window, focused: !!w.focused, window_bounds: activeBounds(w)};
 }
 async function mutationResult(t, m, created_window = false, focus = false) {
@@ -139,9 +139,19 @@ async function place(m) {
     if (!latest.active || !latestWindow.focused || latestWindow.state!=="normal" || latestWindow.type && latestWindow.type!=="normal") throw Error("Browser window changed during restore");
     bounds=placementBounds(m.placement,displays,activeBounds(latestWindow));
   }
+  const requested={x:bounds.left,y:bounds.top,w:bounds.width,h:bounds.height};
+  const planned=unique(displays.filter(d=>inside(requested,rect(d.workArea))),"Placement work area not unique");
+  const plannedNative=unique(m.placement.displays.filter(d=>matchesDisplay(d,planned)),"Display coordinate mapping is not unique");
+  const plannedWork=rect(planned.workArea);
   checkDeadline(m);
   await chrome.windows.update(m.window,bounds);
+  const afterDisplays=await chrome.system.display.getInfo();
+  const confirmed=mappedDisplay(m.placement.displays,afterDisplays,plannedNative.id);
+  if (!sameRect(confirmed.work,plannedWork)) throw Error("Placement display changed");
+  const afterWindow=await chrome.windows.get(m.window);
+  if (afterWindow.id!==m.window || afterWindow.state!=="normal") throw Error("Placement window state changed");
   const result=await asResult(await exactTab(m));
+  if (!inside(result.window_bounds,confirmed.work)) throw Error("Placement outside confirmed work area");
   const actual=result.window_bounds;
   if (![["left","x"],["top","y"],["width","w"],["height","h"]].every(([key,field])=>Math.abs(actual[field]-bounds[key])<=1)) {
     throw Error("Browser rejected requested bounds");
@@ -227,6 +237,14 @@ async function execute(m) {
   if (m.op === "list") return (await chrome.tabs.query({})).filter(t=>t.id!=null&&typeof (t.pendingUrl||t.url)==="string").map(asTab);
   if (!allowed(m.url)) throw Error("Only HTTP(S) URLs without credentials are allowed");
   if (m.op === "place") return place(m);
+  if (m.op==="layout_state_v1") {
+    const t=await exactTab(m);
+    const w=await chrome.windows.get(t.windowId);
+    const current=await exactTab(m);
+    checkDeadline(m);
+    if(w.id!==m.window || (w.type&&w.type!=="normal") || !["normal","minimized","maximized","fullscreen","locked-fullscreen"].includes(w.state)) throw Error("Browser layout window state unavailable");
+    return {tab:asTab(current),state:w.state};
+  }
   if (m.op==="layout_snapshot" || m.op==="layout_set_v2") return layoutOperation(m);
   if (m.op === "focus") {
     const t=await exactTab(m);

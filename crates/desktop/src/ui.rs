@@ -710,6 +710,9 @@ fn edit_action(
                     (Selection::WorkflowOutputs, "Specific workflow outputs"),
                 ],
             );
+            if selection.rule != Selection::WorkflowOutputs {
+                selection.outputs.clear();
+            }
             if selection.rule == Selection::WorkflowOutputs {
                 let mut remove = None;
                 for (i, id) in selection.outputs.iter_mut().enumerate() {
@@ -1065,6 +1068,12 @@ impl Desktop {
         })
     }
     fn submit(&mut self, job: Job) {
+        if let Job::Apply(settings) = &job {
+            if let Err(error) = settings.validate() {
+                self.status = error.to_string();
+                return;
+            }
+        }
         let pending = match &job {
             Job::Apply(s) => Some(s.clone()),
             Job::Import(_) => Some(Arc::new(self.draft.clone())),

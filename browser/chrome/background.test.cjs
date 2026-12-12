@@ -316,3 +316,28 @@ test("partial restoration reports new guard geometry for a second undo attempt",
   assert.equal(completed.matched,true);
   assert.deepEqual(completed.bounds,original.bounds);
 });
+
+test("layout state identifies minimized browser without moving it",async()=>{
+  const {calls}=setup();
+  const get=chrome.windows.get;
+  chrome.windows.get=async id=>({...await get(id),state:"minimized"});
+  const req={op:"layout_state_v1",session:null,tab:1,window:3,url:"https://example.com/?x=1#one"};
+  assert.equal((await execute(req)).state,"minimized");
+  assert.equal(calls.length,0);
+  await assert.rejects(execute({...req,window:4}),/changed/);
+});
+test("smart placement rejects changed display mapping and post-mutation state",async()=>{
+  const url="https://example.com/?x=1#one";
+  const req={op:"place",session:null,tab:1,window:3,url,placement:{displays:[native],target:"monitor",cursor:[900,500],size:[800,600],center:true}};
+  setup();
+  await execute({op:"focus",session:null,tab:1,window:3,url});
+  let reads=0;
+  chrome.system={display:{getInfo:async()=>++reads===1?[display]:[{...display,workArea:{...display.workArea,height:1000}}]}};
+  await assert.rejects(execute(req),/mapping|display/i);
+  setup();
+  await execute({op:"focus",session:null,tab:1,window:3,url});
+  chrome.system={display:{getInfo:async()=>[display]}};
+  const update=chrome.windows.update;
+  chrome.windows.update=async(id,options)=>update(id,{...options,state:"maximized"});
+  await assert.rejects(execute(req),/state changed/);
+});

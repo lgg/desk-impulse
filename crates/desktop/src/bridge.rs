@@ -551,6 +551,18 @@ fn layout_request(
         c,
     )
 }
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BrowserWindowState { Normal, Minimized, Maximized, Fullscreen, #[serde(rename = "locked-fullscreen")] LockedFullscreen }
+
+pub fn layout_state(endpoint: &Endpoint, tab: &TabId, c: &Control<'_>) -> Result<BrowserWindowState> {
+    #[derive(Deserialize)]
+    struct Observed { tab: TabId, state: BrowserWindowState }
+    let observed: Observed = serde_json::from_value(layout_request(endpoint, tab, "layout_state_v1", Value::Null, c)?)?;
+    ensure!(layout_identity_matches(&observed.tab, tab), "Browser layout identity changed");
+    Ok(observed.state)
+}
+
 pub fn layout_snapshot(
     endpoint: &Endpoint,
     tab: &TabId,
@@ -872,6 +884,7 @@ pub fn native_host(origin: &str) -> Result<()> {
                 | "new_window"
                 | "replace"
                 | "place"
+                | "layout_state_v1"
                 | "layout_snapshot"
                 | "layout_set_v2"
         ) {
@@ -884,6 +897,7 @@ pub fn native_host(origin: &str) -> Result<()> {
                 | "new_window"
                 | "replace"
                 | "place"
+                | "layout_state_v1"
                 | "layout_snapshot"
                 | "layout_set_v2"
         ) && !body["url"].as_str().is_some_and(valid_web_url)
