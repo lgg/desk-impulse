@@ -51,7 +51,7 @@ jobs:
             if (Test-Path dist) { Remove-Item dist -Recurse -Force -ErrorAction Stop }
             gh run download $run.databaseId --name desk-impulse-windows-x64 --dir dist
             if ($LASTEXITCODE -ne 0) { continue }
-            if (!(Test-Path dist/tested-tree.txt) -or !(Test-Path dist/tested-commit.txt) -or !(Test-Path dist/coverage/rust.lcov) -or !(Test-Path dist/coverage/rustsec.json) -or !(Test-Path dist/coverage/browser.txt)) { continue }
+            if (!(Test-Path dist/tested-tree.txt) -or !(Test-Path dist/tested-commit.txt) -or !(Test-Path dist/coverage/rust.lcov) -or !(Test-Path dist/coverage/rustsec.json) -or !(Test-Path dist/coverage/browser.txt) -or !(Test-Path dist/coverage/release.txt) -or !(Test-Path dist/coverage/dependencies.txt)) { continue }
             if ((Get-Content dist/tested-tree.txt -Raw).Trim() -ne $tree) { continue }
             $testedCommit = (Get-Content dist/tested-commit.txt -Raw).Trim()
             if ($testedCommit -notmatch '^[0-9a-f]{40}$') { throw 'Invalid tested commit identity' }
@@ -95,9 +95,11 @@ jobs:
           cargo clippy --workspace --all-targets --locked -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force dist/coverage | Out-Null
-          cargo audit --json | Set-Content dist/coverage/rustsec.json -Encoding utf8
+          cargo audit --target-arch x86_64 --target-os windows --json | Set-Content dist/coverage/rustsec.json -Encoding utf8
           if ($LASTEXITCODE -ne 0) { Get-Content dist/coverage/rustsec.json; throw 'RustSec found vulnerabilities or audit failed' }
           Get-Content dist/coverage/rustsec.json
+          cargo tree --locked --target x86_64-pc-windows-msvc -e normal,build | Set-Content dist/coverage/dependencies.txt -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo llvm-cov --workspace --locked --lcov --output-path dist/coverage/rust.lcov
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo llvm-cov report | Set-Content dist/coverage/rust-summary.txt -Encoding utf8
@@ -106,6 +108,8 @@ jobs:
           node --check browser/chrome/background.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --experimental-test-coverage --test browser/chrome/background.test.cjs | Tee-Object -FilePath dist/coverage/browser.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --experimental-test-coverage --test scripts/release-reconcile.test.cjs | Tee-Object -FilePath dist/coverage/release.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git diff --exit-code
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -204,7 +208,7 @@ jobs:
             if (Test-Path dist) { Remove-Item dist -Recurse -Force -ErrorAction Stop }
             gh run download $run.databaseId --name desk-impulse-windows-x64 --dir dist
             if ($LASTEXITCODE -ne 0) { continue }
-            if (!(Test-Path dist/tested-tree.txt) -or !(Test-Path dist/tested-commit.txt)) { continue }
+            if (!(Test-Path dist/tested-tree.txt) -or !(Test-Path dist/tested-commit.txt) -or !(Test-Path dist/coverage/rust.lcov) -or !(Test-Path dist/coverage/rustsec.json) -or !(Test-Path dist/coverage/browser.txt) -or !(Test-Path dist/coverage/release.txt) -or !(Test-Path dist/coverage/dependencies.txt)) { continue }
             if ((Get-Content dist/tested-tree.txt -Raw).Trim() -ne $tree) { continue }
             $testedCommit = (Get-Content dist/tested-commit.txt -Raw).Trim()
             if ($testedCommit -notmatch '^[0-9a-f]{40}$') { throw 'Invalid tested commit identity' }
@@ -218,52 +222,5 @@ jobs:
           $checksum = Get-Item "$($archive.FullName).sha256"
           $expected = ((Get-Content $checksum -Raw).Trim() -split '\s+')[0]
           if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Artifact checksum mismatch' }
-          $version = 'v0.1.14'
-          $tag = git ls-remote --tags origin "refs/tags/$version" "refs/tags/$version^{}"
+          node scripts/release-reconcile.cjs $sha 'v0.1.14' $archive.FullName $checksum.FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $tagCommit = @($tag | Where-Object { $_ -match '\^\{\}$' } | ForEach-Object { ($_ -split '\s+')[0] })
-          if ($tagCommit.Count -eq 0) { $tagCommit = @($tag | ForEach-Object { ($_ -split '\s+')[0] }) }
-          if ($tagCommit.Count -gt 0 -and ($tagCommit.Count -ne 1 -or $tagCommit[0] -ne $sha)) { throw 'Existing tag points to another commit' }
-          $expectedAssets = @{}
-          foreach ($file in @($archive,$checksum)) {
-            $expectedAssets[$file.Name] = 'sha256:' + (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-          }
-          $release = gh release view $version --json databaseId,isDraft,isPrerelease,targetCommitish 2>$null | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) {
-            gh release create $version --draft --target $sha --title "DeskImpulse $version" --notes-file CHANGELOG.md
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $release = gh release view $version --json databaseId,isDraft,isPrerelease,targetCommitish | ConvertFrom-Json
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          if ($release.isPrerelease -or ($tagCommit.Count -eq 0 -and $release.targetCommitish -ne $sha)) { throw 'Conflicting release target or prerelease; refusing to alter it' }
-          $record = gh api "repos/$env:GITHUB_REPOSITORY/releases/$($release.databaseId)" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $record.tag_name -ne $version) { throw 'Cannot verify release identity' }
-          foreach ($asset in $record.assets) {
-            if (!$expectedAssets.ContainsKey($asset.name) -or $asset.state -ne 'uploaded' -or $asset.digest -ne $expectedAssets[$asset.name]) { throw "Conflicting release asset: $($asset.name); manual reconciliation required" }
-          }
-          if ($release.isDraft) {
-            foreach ($file in @($archive,$checksum)) {
-              if ($file.Name -notin @($record.assets.name)) {
-                gh release upload $version $file.FullName
-                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-              }
-            }
-            $record = gh api "repos/$env:GITHUB_REPOSITORY/releases/$($release.databaseId)" | ConvertFrom-Json
-            if ($LASTEXITCODE -ne 0 -or !$record.draft -or $record.prerelease -or $record.assets.Count -ne 2) { throw 'Draft is not complete' }
-            foreach ($asset in $record.assets) {
-              if (!$expectedAssets.ContainsKey($asset.name) -or $asset.state -ne 'uploaded' -or $asset.digest -ne $expectedAssets[$asset.name]) { throw 'Draft asset verification failed' }
-            }
-            gh release edit $version --draft=false --prerelease=false --latest
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          $record = gh api "repos/$env:GITHUB_REPOSITORY/releases/$($release.databaseId)" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $record.draft -or $record.prerelease -or $record.tag_name -ne $version -or $record.assets.Count -ne 2) { throw 'Stable release verification failed' }
-          foreach ($asset in $record.assets) {
-            if (!$expectedAssets.ContainsKey($asset.name) -or $asset.state -ne 'uploaded' -or $asset.digest -ne $expectedAssets[$asset.name]) { throw 'Published asset verification failed' }
-          }
-          $tag = git ls-remote --tags origin "refs/tags/$version" "refs/tags/$version^{}"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $resolved = @($tag | Where-Object { $_ -match '\^\{\}$' })
-          if ($resolved.Count -eq 0) { $resolved = @($tag) }
-          if ($resolved.Count -ne 1 -or ($resolved[0] -split '\s+')[0] -ne $sha) { throw 'Published tag identity mismatch' }
-          Write-Output "Verified stable release $version for $sha"
