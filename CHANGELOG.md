@@ -1,3 +1,9 @@
+# DeskImpulse v0.1.13 (audit candidate)
+
+- Replace production loopback TCP IPC with local Windows named pipes, user DACLs, kernel peer PID and effective token verification, session/logon isolation and bounded cancellable overlapped I/O. Reject legacy protocol endpoints; restart old hosts after upgrade.
+- Verify both Terminal tabs on the actual owner HWND, including the selected user tab, before accepting a version-matched helper receipt. Support the standard registered alias and explicit registered Terminal package paths without custom arguments; reject known automatic elevation conflicts and verify UAC linked-token identity.
+- Include all accumulated v0.1.12 audit fixes below. Unsupported delegation remains partial without a guessed HWND. See the audit matrix and manual Windows QA; native validation and release publication require evidence.
+
 # DeskImpulse v0.1.12 (unverified audit candidate)
 
 - Require a normal desktop runtime and check live loopback TCP ownership, process birth, user, session and integrity on IPC requests; reject mismatched or unobservable peers. This remains a TCP-based check, not a kernel-authenticated named-pipe transport.
