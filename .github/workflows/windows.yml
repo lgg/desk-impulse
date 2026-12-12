@@ -172,6 +172,13 @@ jobs:
           $test = Start-Process -FilePath (Resolve-Path dist/verify/DeskImpulse.exe) -ArgumentList '--self-test' -Wait -PassThru
           if ($test.ExitCode -ne 0) { throw 'Packaged executable self-test failed' }
       - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: desk-impulse-validation-diagnostics
+          path: dist/coverage/**
+          if-no-files-found: ignore
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
         with:
           name: desk-impulse-windows-x64
           path: |

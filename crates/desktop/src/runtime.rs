@@ -1321,7 +1321,10 @@ impl ActionInventoryCache {
 }
 
 fn inventory_page(data: &str, offset: usize, revision: u64) -> Result<Value> {
-    ensure!(offset < data.len() && data.is_char_boundary(offset), "Invalid inventory offset");
+    ensure!(
+        offset < data.len() && data.is_char_boundary(offset),
+        "Invalid inventory offset"
+    );
     let mut end = offset.saturating_add(INVENTORY_CHUNK).min(data.len());
     while !data.is_char_boundary(end) {
         end -= 1;
@@ -1603,30 +1606,64 @@ fn remote(body: Value) -> Result<Value> {
     if body["op"] != "list" || !e.supports_paged_inventory() {
         return bridge::send(&e, body, timeout);
     }
+    collect_inventory(Instant::now() + Duration::from_secs(30), |body, remaining| {
+        bridge::send(&e, body, remaining.min(timeout))
+    })
+}
+
+fn collect_inventory(
+    deadline: Instant,
+    mut fetch: impl FnMut(Value, Duration) -> Result<Value>,
+) -> Result<Value> {
     let mut offset = 0usize;
     let mut revision = None;
     let mut data = String::new();
     loop {
-        let page = bridge::send(
-            &e,
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "Inventory deadline expired");
+        let page = fetch(
             json!({"op":"list_page","offset":offset,"revision":revision}),
-            timeout,
+            remaining,
         )?;
-        let current = page["revision"].as_u64().ok_or_else(|| anyhow!("Invalid inventory revision"))?;
-        ensure!(current & 1 == 0 && revision.is_none_or(|old| old == current), "Inventory revision changed");
-        ensure!(page["offset"].as_u64() == Some(offset as u64), "Inventory offset changed");
-        let chunk = page["chunk"].as_str().ok_or_else(|| anyhow!("Invalid inventory chunk"))?;
-        ensure!(!chunk.is_empty() && chunk.len() <= INVENTORY_CHUNK && data.len().saturating_add(chunk.len()) as u64 <= config::MAX_CONFIG, "Inventory chunk exceeds limits");
+        ensure!(Instant::now() < deadline, "Inventory deadline expired");
+        let current = page["revision"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("Invalid inventory revision"))?;
+        ensure!(
+            current & 1 == 0 && revision.is_none_or(|old| old == current),
+            "Inventory revision changed"
+        );
+        ensure!(
+            page["offset"].as_u64() == Some(offset as u64),
+            "Inventory offset changed"
+        );
+        let chunk = page["chunk"]
+            .as_str()
+            .ok_or_else(|| anyhow!("Invalid inventory chunk"))?;
+        ensure!(
+            !chunk.is_empty()
+                && chunk.len() <= INVENTORY_CHUNK
+                && data.len().saturating_add(chunk.len()) as u64 <= config::MAX_CONFIG,
+            "Inventory chunk exceeds limits"
+        );
         offset += chunk.len();
-        ensure!(page["next"].as_u64() == Some(offset as u64), "Invalid inventory continuation");
+        ensure!(
+            page["next"].as_u64() == Some(offset as u64),
+            "Invalid inventory continuation"
+        );
         data.push_str(chunk);
         match page["done"].as_bool() {
-            Some(true) => return Ok(serde_json::from_str(&data)?),
+            Some(true) => {
+                let inventory: Value = serde_json::from_str(&data)?;
+                ensure!(inventory.is_array(), "Invalid action inventory");
+                return Ok(inventory);
+            }
             Some(false) => revision = Some(current),
             None => bail!("Invalid inventory completion flag"),
         }
     }
 }
+
 pub fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "--version") {
@@ -2634,5 +2671,67 @@ mod startup_length_tests {
         assert_eq!(startup_command(OsStr::new(&name)).unwrap().encode_wide().count(), 260);
         assert!(startup_command(OsStr::new(&(name+"a"))).is_err());
         assert!(startup_command(OsStr::new(&"🦀".repeat(130))).is_err());
+    }
+}
+
+#[cfg(test)]
+mod inventory_transport_regressions {
+    use super::*;
+
+    #[test]
+    fn client_reassembles_large_snapshot_with_actual_page_producer() {
+        let settings = Settings {
+            actions: vec![ActionSpec {
+                id: "large".into(),
+                name: "Действие🦀".repeat(80_000),
+                action: Action::Undo,
+            }],
+            ..Settings::default()
+        };
+        let mut cache = ActionInventoryCache::default();
+        let data = cache.snapshot(&settings, 8).unwrap();
+        let mut pages = 0;
+        let result = collect_inventory(
+            Instant::now() + Duration::from_secs(10),
+            |request, _| {
+                assert_eq!(request["op"], "list_page");
+                if pages == 0 {
+                    assert!(request["revision"].is_null());
+                } else {
+                    assert_eq!(request["revision"], 8);
+                }
+                pages += 1;
+                inventory_page(
+                    &data,
+                    request["offset"].as_u64().unwrap() as usize,
+                    8,
+                )
+            },
+        )
+        .unwrap();
+        assert!(pages > 1);
+        assert_eq!(result, action_inventory(&settings));
+    }
+
+    #[test]
+    fn stale_revision_wrong_offset_or_incomplete_page_never_returns_inventory() {
+        for second in [
+            json!({"revision":4,"offset":1,"next":2,"chunk":"]","done":true}),
+            json!({"revision":2,"offset":0,"next":2,"chunk":"]","done":true}),
+            json!({"revision":2,"offset":1,"next":2,"chunk":"]"}),
+            json!({"revision":2,"offset":1,"next":1,"chunk":"","done":true}),
+        ] {
+            let mut replies = [
+                json!({"revision":2,"offset":0,"next":1,"chunk":"[","done":false}),
+                second,
+            ]
+            .into_iter();
+            assert!(collect_inventory(
+                Instant::now() + Duration::from_secs(1),
+                |_, _| Ok(replies.next().unwrap()),
+            )
+            .is_err());
+        }
+        assert!(collect_inventory(Instant::now(), |_, _| panic!("expired")).is_err());
     }
 }

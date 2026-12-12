@@ -1278,7 +1278,9 @@ impl Desktop {
     }
 
     fn submit(&mut self, job: Job) {
-        if self.recording.is_some() && matches!(&job, Job::Apply(_) | Job::Import(_) | Job::ExportDraft(..)) {
+        if self.recording.is_some()
+            && matches!(&job, Job::Apply(_) | Job::Import(_) | Job::ExportDraft(..))
+        {
             self.status = t("Finish or cancel shortcut recording first");
             return;
         }
@@ -2263,7 +2265,7 @@ impl eframe::App for Desktop {
                         ui.label(t("Unsaved settings will be lost if discarded."));
                         if ui
                             .add_enabled(
-                                !self.client.read_only,
+                                !self.client.read_only && self.recording.is_none(),
                                 egui::Button::new(t("Save and quit")),
                             )
                             .clicked()

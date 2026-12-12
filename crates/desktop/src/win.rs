@@ -1971,17 +1971,25 @@ fn file_identity(path: &Path) -> Option<FileIdentityInfo> {
     };
     (ok != 0 && info.identifier != [0; 16]).then_some(info)
 }
-pub fn same_file_path(a: &Path, b: &Path) -> bool {
+fn same_file_path_with(
+    a: &Path,
+    b: &Path,
+    identify: impl Fn(&Path) -> Option<FileIdentityInfo>,
+) -> bool {
     if !a.is_absolute() || !b.is_absolute() || a.to_str().is_none() || b.to_str().is_none() {
         return false;
     }
     if a.as_os_str() == b.as_os_str() {
         return true;
     }
-    match (file_identity(a), file_identity(b)) {
+    match (identify(a), identify(b)) {
         (Some(a), Some(b)) => a == b,
         _ => false,
     }
+}
+
+pub fn same_file_path(a: &Path, b: &Path) -> bool {
+    same_file_path_with(a, b, file_identity)
 }
 
 pub fn resolve_executable(exe: &str) -> Result<std::path::PathBuf> {
@@ -2994,5 +3002,45 @@ mod native_prerequisite_tests {
         assert!(lost.load(Ordering::Acquire));
         assert!(generations.lock().unwrap().is_empty());
         assert!(history.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod file_identity_case_regressions {
+    use super::*;
+
+    #[test]
+    fn distinct_case_sensitive_images_are_not_conflated() {
+        let lower = Path::new(r"C:\apps\example.exe");
+        let upper = Path::new(r"C:\apps\EXAMPLE.exe");
+        assert!(!same_file_path_with(lower, upper, |path| {
+            Some(FileIdentityInfo {
+                volume: 1,
+                identifier: if path.as_os_str() == lower.as_os_str() {
+                    [1; 16]
+                } else {
+                    [2; 16]
+                },
+            })
+        }));
+        assert!(same_file_path_with(lower, upper, |_| {
+            Some(FileIdentityInfo {
+                volume: 1,
+                identifier: [1; 16],
+            })
+        }));
+        assert!(!same_file_path_with(lower, upper, |_| None));
+    }
+
+    #[test]
+    fn unrepresentable_path_cannot_authorize_image_reuse() {
+        let invalid = std::ffi::OsString::from_wide(&[
+            b'C' as u16,
+            b':' as u16,
+            b'\\' as u16,
+            0xd800,
+        ]);
+        let path = Path::new(&invalid);
+        assert!(!same_file_path_with(path, path, |_| panic!("lossy identity")));
     }
 }
