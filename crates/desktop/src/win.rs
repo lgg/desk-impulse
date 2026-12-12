@@ -997,6 +997,15 @@ fn show_checked(
 pub enum FocusEffect {
     Activated,
     Minimized,
+    RestoredWithoutActivation,
+}
+
+fn focus_denied_effect(restored: bool, still_live: bool, still_restored: bool) -> Result<FocusEffect> {
+    if restored && still_live && still_restored {
+        Ok(FocusEffect::RestoredWithoutActivation)
+    } else {
+        bail!("Windows refused foreground activation")
+    }
 }
 pub fn focus(
     id: &WindowId,
@@ -1019,7 +1028,8 @@ pub fn focus(
             }
             bail!("Window did not minimize")
         }
-        if IsIconic(h) != 0 {
+        let was_iconic = IsIconic(h) != 0;
+        if was_iconic {
             show_checked(id, 9, c)?;
             for _ in 0..15 {
                 native_check(c)?;
@@ -1035,10 +1045,10 @@ pub fn focus(
         if GetForegroundWindow() == h {
             return Ok(FocusEffect::Activated);
         }
-        ensure!(
-            SetForegroundWindow(h) != 0,
-            "Windows refused foreground activation"
-        );
+        if SetForegroundWindow(h) == 0 {
+            native_check(c)?;
+            return focus_denied_effect(was_iconic, valid(id), IsIconic(h) == 0);
+        }
         for _ in 0..15 {
             native_check(c)?;
             if GetForegroundWindow() == h && valid(id) {
@@ -1046,7 +1056,8 @@ pub fn focus(
             }
             std::thread::sleep(Duration::from_millis(15));
         }
-        bail!("Windows refused foreground activation")
+        native_check(c)?;
+        focus_denied_effect(was_iconic, valid(id), IsIconic(h) == 0)
     }
 }
 pub fn placement_matches(actual: Rect, expected: Rect, resize: bool) -> bool {
@@ -2565,5 +2576,17 @@ mod monitor_identity_regression {
         paths.insert("SECOND".into(), vec!["MONITOR".into()]);
         assert_eq!(unique_physical_id(&paths, "SOURCE"), None);
         assert_eq!(unique_physical_id(&PhysicalPaths::new(), "SOURCE"), None);
+    }
+}
+
+#[cfg(test)]
+mod focus_denial_regressions {
+    use super::*;
+    #[test]
+    fn only_observed_live_restoration_is_partial() {
+        assert_eq!(focus_denied_effect(true, true, true).unwrap(), FocusEffect::RestoredWithoutActivation);
+        for (restored, live, state) in [(false,true,true),(true,false,true),(true,true,false)] {
+            assert!(focus_denied_effect(restored, live, state).is_err());
+        }
     }
 }

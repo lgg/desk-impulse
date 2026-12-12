@@ -272,6 +272,14 @@ fn existing_placement(
 ) -> Option<&Placement> {
     placement.filter(|p| p.move_existing && effect == win::FocusEffect::Activated)
 }
+fn focus_partial(w: &Window, code: DiagnosticCode) -> Outcome {
+    let mut out = Outcome::new(Status::Partial, "Window restored but foreground activation not verified")
+        .with_diagnostic(code);
+    if win::valid(&w.id) {
+        out = out.with_output(Output::Window(w.id.clone()));
+    }
+    out
+}
 fn window_placement_partial(w: &Window) -> Outcome {
     let mut out = Outcome::new(
         Status::Partial,
@@ -671,7 +679,9 @@ impl Windows {
                     );
                     match result {
                         Ok(applied) => {
-                            if applied.matched {
+                            if applied.matched
+                                && win::displays().is_ok_and(|current| same_display_topology(&displays, &current))
+                            {
                                 verified.push(LayoutWindow::Browser(tab.clone()));
                             } else {
                                 failed += 1;
@@ -731,6 +741,10 @@ impl Windows {
             } => {
                 let w = selected(window, ctx, o)?;
                 let effect = win::focus(&w.id, *toggle, c)?;
+                if effect == win::FocusEffect::RestoredWithoutActivation {
+                    interrupted(c)?;
+                    return Ok(focus_partial(&w, DiagnosticCode::WindowFailed));
+                }
                 if let Some(p) = existing_placement(placement.as_ref(), effect) {
                     if move_near(&w, p, ctx, c).is_err() {
                         interrupted(c)?;
@@ -784,6 +798,10 @@ impl Windows {
                             "Terminal alias changed before reuse"
                         );
                         let effect = win::focus(&w.id, *mode == LaunchMode::Toggle, c)?;
+                        if effect == win::FocusEffect::RestoredWithoutActivation {
+                            interrupted(c)?;
+                            return Ok(focus_partial(w, DiagnosticCode::LaunchFocusUnverified));
+                        }
                         if let Some(p) = existing_placement(placement.as_ref(), effect) {
                             if move_near(w, p, ctx, c).is_err() {
                                 interrupted(c)?;
@@ -835,6 +853,7 @@ impl Windows {
                     (None, Some(process)) => {
                         let actual_image = if direct_terminal {
                             win::process_image(process.handle())
+                                .map(|path| path.to_string_lossy().into_owned())
                         } else { None };
                         let expected = recipe.as_ref().map_or_else(
                             || actual_image.as_deref().or(direct_path.as_deref()).unwrap_or(executable),
@@ -872,7 +891,7 @@ impl Windows {
                         return Ok(window_placement_partial(&w));
                     }
                 }
-                if win::focus(&w.id, false, c).is_err() {
+                if !matches!(win::focus(&w.id, false, c), Ok(win::FocusEffect::Activated)) {
                     interrupted(c)?;
                     let mut out = Outcome::new(
                         Status::Partial,
@@ -1221,7 +1240,9 @@ impl Windows {
                             }
                         }
                     };
-                    if complete {
+                    let topology_verified = win::displays()
+                        .is_ok_and(|current| same_display_topology(&displays, &current));
+                    if complete && topology_verified {
                         restored += 1;
                     } else {
                         if progress {
@@ -1930,5 +1951,16 @@ mod recovered_audit_regressions {
             .redacted()
             .message
             .contains("completion could not be verified"));
+    }
+}
+
+#[cfg(test)]
+mod post_mutation_topology_regressions {
+    use super::*;
+    #[test]
+    fn identical_coordinates_do_not_prove_same_display_identity() {
+        let before = Display { id: "display-a".into(), ..Default::default() };
+        let after = Display { id: "display-b".into(), ..before.clone() };
+        assert!(!same_display_topology(&[before], &[after]));
     }
 }
