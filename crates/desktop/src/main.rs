@@ -36,6 +36,7 @@ fn main() {
             std::process::exit(1)
         } else {
             win::alert("DeskImpulse", &e.to_string());
+            std::process::exit(1);
         }
     }
 }

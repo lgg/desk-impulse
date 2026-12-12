@@ -180,10 +180,69 @@ fn write_bounded_json(writer: impl Write, s: &Settings, limit: u64) -> Result<()
     bounded.flush()?;
     Ok(())
 }
+// Validate object member uniqueness before converting to the migration tree.
+struct UniqueValue(serde_json::Value);
+impl<'de> serde::Deserialize<'de> for UniqueValue {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+        use serde_json::Value;
+        struct Unique;
+        impl<'de> Visitor<'de> for Unique {
+            type Value = Value;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("JSON without duplicate object members")
+            }
+            fn visit_bool<E: Error>(self, v: bool) -> std::result::Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_i64<E: Error>(self, v: i64) -> std::result::Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_u64<E: Error>(self, v: u64) -> std::result::Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_f64<E: Error>(self, v: f64) -> std::result::Result<Value, E> {
+                serde_json::Number::from_f64(v)
+                    .map(Value::Number)
+                    .ok_or_else(|| E::custom("Invalid JSON number"))
+            }
+            fn visit_str<E: Error>(self, v: &str) -> std::result::Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_unit<E: Error>(self) -> std::result::Result<Value, E> {
+                Ok(Value::Null)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> std::result::Result<Value, A::Error> {
+                let mut values = Vec::new();
+                while let Some(UniqueValue(value)) = a.next_element()? {
+                    values.push(value);
+                }
+                Ok(Value::Array(values))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> std::result::Result<Value, A::Error> {
+                let mut values = serde_json::Map::new();
+                while let Some((key, UniqueValue(value))) = a.next_entry::<String, UniqueValue>()? {
+                    if values.insert(key, value).is_some() {
+                        return Err(A::Error::custom("Duplicate JSON object member"));
+                    }
+                }
+                Ok(Value::Object(values))
+            }
+        }
+        d.deserialize_any(Unique).map(Self)
+    }
+}
 pub fn decode(bytes: &[u8]) -> Result<Settings> {
     ensure!(bytes.len() as u64 <= MAX_CONFIG, "Settings file too large");
-    let mut value: serde_json::Value =
-        serde_json::from_slice(bytes).context("Invalid settings JSON")?;
+    // Distinguish invalid syntax (recoverable) from ambiguous valid documents.
+    let mut value = match serde_json::from_slice::<UniqueValue>(bytes) {
+        Ok(UniqueValue(value)) => value,
+        Err(error) => {
+            serde_json::from_slice::<serde::de::IgnoredAny>(bytes)
+                .context("Invalid settings JSON")?;
+            return Err(IncompatibleSettings(error.to_string()).into());
+        }
+    };
     let version = value
         .get("schema")
         .and_then(|v| v.as_u64())
@@ -488,5 +547,26 @@ mod compatibility_tests {
         .is_err());
         assert_eq!(fs::read(backup_path(&path)).unwrap(), primary);
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod strict_document_tests {
+    use super::*;
+
+    #[test]
+    fn ambiguous_and_unknown_members_are_incompatible_not_recoverable() {
+        let cases: &[&[u8]] = &[
+            br#"{"schema":0,"schema":1}"#,
+            br#"{"schema":1,"schema":0}"#,
+            br#"{"schema":0,"display_names":{"a":"first","a":"second"}}"#,
+            br#"{"schema":0,"future":true}"#,
+            br#"{"schema":0,"actions":[{"id":"a","name":"A","action":{"type":"undo","future":1}}]}"#,
+        ];
+        for bytes in cases {
+            assert!(decode(bytes).unwrap_err().is::<IncompatibleSettings>());
+        }
+        assert!(decode(br#"{"schema":"#).unwrap_err().is::<serde_json::Error>());
+        assert_eq!(decode(br#"{"schema":0}"#).unwrap(), Settings::default());
     }
 }

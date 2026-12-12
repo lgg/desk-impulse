@@ -10,6 +10,7 @@ pub const SCHEMA: u32 = 1;
 pub const PROTOCOL: u32 = 1;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WindowId {
     pub handle: u64,
     pub pid: u32,
@@ -53,6 +54,7 @@ pub enum TriggerKind {
     External(String),
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Hotkey {
     pub modifiers: u32,
     pub key: u32,
@@ -96,6 +98,7 @@ impl Hotkey {
     }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TriggerSpec {
     pub id: String,
     pub enabled: bool,
@@ -103,6 +106,7 @@ pub struct TriggerSpec {
     pub action: String,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Snippet {
     pub id: String,
     pub name: String,
@@ -130,6 +134,7 @@ pub enum DisplayTarget {
     Named(String),
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Placement {
     pub display: DisplayTarget,
     pub move_existing: bool,
@@ -144,6 +149,7 @@ pub enum Selection {
     WorkflowOutputs,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WindowSelection {
     pub rule: Selection,
     pub count: usize,
@@ -153,6 +159,7 @@ pub struct WindowSelection {
     pub outputs: Vec<String>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Layout {
     Columns(usize),
     Rows(usize),
@@ -168,6 +175,7 @@ pub enum BrowserMode {
     FocusOrOpen,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TabId {
     pub profile: String,
     #[serde(default)]
@@ -183,6 +191,7 @@ pub struct TabId {
     pub created_window: bool,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum WindowTarget {
     Foreground,
     Exact(WindowId),
@@ -202,6 +211,7 @@ pub enum Condition {
     PreviousSucceeded,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Step {
     pub action: String,
     pub condition: Condition,
@@ -209,7 +219,7 @@ pub struct Step {
     pub timeout_ms: u64,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     CopySnippet {
         snippet: String,
@@ -266,6 +276,7 @@ pub enum Action {
     },
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ActionSpec {
     pub id: String,
     pub name: String,
@@ -453,6 +464,7 @@ pub struct ExtensionManifest {
     pub capabilities: Vec<String>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Settings {
     pub schema: u32,
     pub theme: Theme,
@@ -729,6 +741,10 @@ impl Settings {
                     );
                     if let Some(tab) = selected {
                         ensure!(
+                            matches!(mode, BrowserMode::FocusOnly | BrowserMode::FocusOrOpen),
+                            "Pinned tab requires a focus policy"
+                        );
+                        ensure!(
                             tab.tab >= 0
                                 && tab.window >= 0
                                 && !tab.profile.is_empty()
@@ -785,6 +801,9 @@ impl Settings {
                         Layout::Auto => 1,
                     };
                     ensure!((1..=64).contains(&n), "Invalid layout dimensions");
+                    if matches!(layout, Layout::Grid { .. }) {
+                        ensure!(n >= selection.count, "Grid has fewer cells than requested windows");
+                    }
                 }
                 Action::Swap { first, second, .. } => ensure!(
                     !first.is_empty()
@@ -1318,5 +1337,37 @@ mod dependency_graph_tests {
         assert!(s.validate().is_err());
         s.triggers[0].enabled = false;
         assert!(s.validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod audit_policy_tests {
+    use super::*;
+
+    #[test]
+    fn grid_capacity_and_pinned_policy_are_validated() {
+        let mut settings = Settings::default();
+        settings.actions.push(ActionSpec {
+            id: "grid".into(),
+            name: "Grid".into(),
+            action: Action::Arrange {
+                selection: WindowSelection {
+                    rule: Selection::Recent,
+                    count: 6,
+                    executable_filter: String::new(),
+                    include_minimized: false,
+                    outputs: vec![],
+                },
+                display: DisplayTarget::Primary,
+                layout: Layout::Grid { columns: 2, rows: 2 },
+                gap: 0,
+                padding: 0,
+            },
+        });
+        assert!(settings.validate().is_err());
+        if let Action::Arrange { selection, .. } = &mut settings.actions[0].action {
+            selection.count = 4;
+        }
+        assert!(settings.validate().is_ok());
     }
 }

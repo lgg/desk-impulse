@@ -374,6 +374,9 @@ impl ProviderRegistry {
         if !p.descriptor().action_ids.iter().any(|a| a == id) || p.validate(id, params).is_err() {
             return Outcome::new(Status::Failed, "Provider request rejected");
         }
+        if let Err(status) = c.check() {
+            return Outcome::new(status, "Provider request interrupted before invocation");
+        }
         checked_outcome(p.invoke(id, params, ctx, c), c)
     }
     pub fn descriptors(&self) -> impl Iterator<Item = &ProviderDescriptor> {
