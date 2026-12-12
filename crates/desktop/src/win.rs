@@ -100,6 +100,7 @@ extern "system" {
     pub fn GetForegroundWindow() -> Hwnd;
     fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
     fn ShowWindowAsync(hwnd: Hwnd, cmd: i32) -> Bool;
+    fn InvalidateRect(hwnd: Hwnd, rect: *const R, erase: Bool) -> Bool;
     fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, w: i32, h: i32, flags: u32) -> Bool;
     fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> Handle;
     fn MonitorFromPoint(point: Point, flags: u32) -> Handle;
@@ -200,6 +201,77 @@ fn string(s: &[u16]) -> String {
 fn last() -> anyhow::Error {
     std::io::Error::last_os_error().into()
 }
+pub fn wake_settings_window(hwnd: Hwnd, restore: bool) {
+    unsafe {
+        let mut pid = 0;
+        if hwnd == 0
+            || IsWindow(hwnd) == 0
+            || GetWindowThreadProcessId(hwnd, &mut pid) == 0
+            || pid != GetCurrentProcessId()
+        {
+            return;
+        }
+        if restore && IsIconic(hwnd) != 0 {
+            ShowWindowAsync(hwnd, 9);
+        } else if IsWindowVisible(hwnd) == 0 {
+            ShowWindowAsync(hwnd, 4);
+        }
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+    }
+}
+
+pub fn choose_json_file(owner: Hwnd, save: bool) -> Result<Option<std::path::PathBuf>> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        CommDlgExtendedError, GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+        OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let mut buffer = vec![0_u16; 32768];
+    let filter = wide("JSON settings (*.json)\0*.json\0");
+    let extension = wide("json");
+    let title = wide(if save {
+        "Choose a new JSON backup file"
+    } else {
+        "Open JSON settings"
+    });
+    if save {
+        let default = wide("DeskImpulse-backup.json");
+        buffer[..default.len()].copy_from_slice(&default);
+    }
+    let mut dialog: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    dialog.hwndOwner = owner as _;
+    dialog.lpstrFilter = filter.as_ptr();
+    dialog.nFilterIndex = 1;
+    dialog.lpstrFile = buffer.as_mut_ptr();
+    dialog.nMaxFile = buffer.len() as u32;
+    dialog.lpstrDefExt = extension.as_ptr();
+    dialog.lpstrTitle = title.as_ptr();
+    dialog.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    if !save {
+        dialog.Flags |= OFN_FILEMUSTEXIST;
+    }
+    let accepted = unsafe {
+        if save {
+            GetSaveFileNameW(&mut dialog)
+        } else {
+            GetOpenFileNameW(&mut dialog)
+        }
+    };
+    if accepted == 0 {
+        let error = unsafe { CommDlgExtendedError() };
+        ensure!(error == 0, "Windows file dialog failed (code {error})");
+        return Ok(None);
+    }
+    let length = buffer
+        .iter()
+        .position(|value| *value == 0)
+        .unwrap_or(buffer.len());
+    ensure!(length > 0, "No file selected");
+    Ok(Some(std::path::PathBuf::from(
+        std::ffi::OsString::from_wide(&buffer[..length]),
+    )))
+}
+
 pub fn alert(title: &str, message: &str) {
     unsafe {
         MessageBoxW(0, wide(message).as_ptr(), wide(title).as_ptr(), 0x10);

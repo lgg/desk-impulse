@@ -772,11 +772,12 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
 name = "desk-impulse"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "desk-impulse-core",
  "eframe",
+ "raw-window-handle",
  "resvg",
  "serde",
  "serde_json",
@@ -788,7 +789,7 @@ dependencies = [
 
 [[package]]
 name = "desk-impulse-core"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "serde",

@@ -1,6 +1,6 @@
 use crate::{
     locale::t,
-    runtime::{Client, Event, Job},
+    runtime::{Client, ControlKind, Event, Job},
     win,
 };
 use desk_impulse_core::{
@@ -8,16 +8,204 @@ use desk_impulse_core::{
     *,
 };
 use eframe::egui::{self, Color32, RichText, Ui, Vec2};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     path::PathBuf,
-    sync::{atomic::Ordering, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem},
     Icon, TrayIcon, TrayIconBuilder,
 };
-const ACCENT: Color32 = Color32::from_rgb(217, 119, 66);
+const ACCENT: Color32 = Color32::from_rgb(100, 145, 245);
+const GUIDE_PAGE: usize = 5;
+const ABOUT_PAGE: usize = 6;
+const NAVIGATION: [(usize, &str); 7] = [
+    (GUIDE_PAGE, "Getting started"),
+    (0, "Actions"),
+    (1, "Snippets"),
+    (2, "Displays"),
+    (3, "Settings"),
+    (4, "Diagnostics"),
+    (ABOUT_PAGE, "About"),
+];
+
+fn initial_page(settings: &Settings) -> usize {
+    if settings.actions.is_empty() && settings.snippets.is_empty() {
+        GUIDE_PAGE
+    } else {
+        0
+    }
+}
+
+fn primary_button(label: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(t(label)).color(Color32::WHITE).strong())
+        .fill(Color32::from_rgb(43, 82, 170))
+        .min_size(Vec2::new(0.0, 34.0))
+}
+
+fn empty_state(ui: &mut Ui, title: &str, description: &str) {
+    surface(ui, |ui| {
+        ui.set_min_width((ui.available_width() - 12.0).max(0.0));
+        ui.add_space(12.0);
+        ui.strong(t(title));
+        ui.label(t(description));
+        ui.add_space(12.0);
+    });
+}
+
+fn action_button(ui: &mut Ui, label: impl Into<egui::WidgetText>) -> egui::Response {
+    let response = ui.add(egui::Button::new(label));
+    button_feedback(ui, response)
+}
+
+fn button_feedback(ui: &Ui, response: egui::Response) -> egui::Response {
+    let emphasis = ui.ctx().animate_bool_with_time(
+        response.id.with("feedback"),
+        response.enabled() && (response.hovered() || response.has_focus()),
+        0.14,
+    );
+    if emphasis > 0.0 && response.enabled() {
+        ui.painter().rect_stroke(
+            response.rect.shrink(0.5),
+            8.0,
+            egui::Stroke::new(
+                if response.is_pointer_button_down_on() {
+                    2.0_f32
+                } else {
+                    1.0_f32
+                },
+                ACCENT.gamma_multiply(emphasis),
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
+    response
+}
+
+fn enabled_button(ui: &mut Ui, enabled: bool, button: egui::Button<'_>) -> egui::Response {
+    let response = ui.add_enabled(enabled, button);
+    button_feedback(ui, response)
+}
+
+fn surface(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    let fill = ui.visuals().window_fill;
+    let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(12)
+        .inner_margin(egui::Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 2.0).max(0.0));
+            add_contents(ui);
+        });
+}
+
+fn inventory_button(ui: &mut Ui, label: &str, pending: bool) -> bool {
+    ui.horizontal(|ui| {
+        if pending {
+            ui.spinner();
+        }
+        enabled_button(
+            ui,
+            !pending,
+            egui::Button::new(t(if pending { "Refreshing…" } else { label })),
+        )
+        .clicked()
+    })
+    .inner
+}
+
+fn dashboard_style(dark: bool) -> egui::Style {
+    let mut v = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    let palette = if dark {
+        [24, 32, 42, 54, 72, 235]
+    } else {
+        [247, 255, 237, 225, 203, 30]
+    };
+    let [base, surface, control, hover, border, ink] = palette.map(Color32::from_gray);
+    v.panel_fill = base;
+    v.window_fill = surface;
+    v.extreme_bg_color = if dark {
+        Color32::from_gray(18)
+    } else {
+        Color32::WHITE
+    };
+    v.faint_bg_color = surface;
+    v.widgets.noninteractive.bg_fill = surface;
+    v.widgets.noninteractive.weak_bg_fill = surface;
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, border);
+    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, ink);
+    v.widgets.inactive.bg_fill = control;
+    v.widgets.inactive.weak_bg_fill = control;
+    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, border);
+    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, ink);
+    v.widgets.hovered.bg_fill = hover;
+    v.widgets.hovered.weak_bg_fill = hover;
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT);
+    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.5_f32, ink);
+    v.widgets.active = v.widgets.hovered;
+    v.widgets.active.bg_fill = if dark {
+        Color32::from_gray(68)
+    } else {
+        Color32::from_gray(208)
+    };
+    v.widgets.active.weak_bg_fill = v.widgets.active.bg_fill;
+    v.widgets.open = v.widgets.hovered;
+    for widget in [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        widget.corner_radius = egui::CornerRadius::same(8);
+    }
+    v.window_corner_radius = egui::CornerRadius::same(12);
+    v.window_stroke = egui::Stroke::new(1.0_f32, border);
+    v.menu_corner_radius = egui::CornerRadius::same(10);
+    v.selection.bg_fill = if dark {
+        Color32::from_rgb(43, 62, 100)
+    } else {
+        Color32::from_rgb(211, 226, 255)
+    };
+    v.selection.stroke = egui::Stroke::new(1.0_f32, ink);
+    v.hyperlink_color = if dark {
+        Color32::from_rgb(155, 190, 255)
+    } else {
+        Color32::from_rgb(36, 76, 158)
+    };
+    let mut style = egui::Style {
+        visuals: v,
+        animation_time: 0.16,
+        ..Default::default()
+    };
+    style.spacing.item_spacing = Vec2::new(10.0, 10.0);
+    style.spacing.button_padding = Vec2::new(13.0, 8.0);
+    style.spacing.interact_size = Vec2::new(44.0, 34.0);
+    style.spacing.text_edit_width = 280.0;
+    style.spacing.window_margin = egui::Margin::same(14);
+    for (kind, size) in [
+        (egui::TextStyle::Small, 12.0),
+        (egui::TextStyle::Body, 15.0),
+        (egui::TextStyle::Button, 14.0),
+        (egui::TextStyle::Heading, 22.0),
+    ] {
+        style
+            .text_styles
+            .insert(kind, egui::FontId::proportional(size));
+    }
+    style
+}
 const ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon.rgba"));
 fn fresh() -> String {
     crate::bridge::token().unwrap_or_else(|_| {
@@ -92,6 +280,18 @@ fn new_action(kind: usize, s: &Settings) -> Action {
         _ => Action::Undo,
     }
 }
+const ACTION_DESCRIPTIONS: [&str; 10] = [
+    "Launch or focus an application. Configure arguments, elevation and placement.",
+    "Focus, position or toggle a specific window.",
+    "Open websites or find existing tabs. Exact tab controls need the Chrome companion.",
+    "Arrange recent or visible windows in columns, rows or a grid.",
+    "Move a window or a group of windows to another display.",
+    "Swap window groups between two named displays.",
+    "Copy a saved snippet to the clipboard.",
+    "Run an executable with explicit arguments and optional elevation.",
+    "Chain actions with conditions and controlled error handling.",
+    "Restore the last supported layout or display transfer.",
+];
 const KINDS: [&str; 10] = [
     "Application",
     "Window",
@@ -119,9 +319,9 @@ fn kind(a: &Action) -> usize {
     }
 }
 fn section(ui: &mut Ui, title: &str, body: &str) {
-    ui.heading(t(title));
-    ui.label(RichText::new(t(body)).weak());
-    ui.add_space(12.0);
+    ui.label(RichText::new(t(title)).size(26.0).strong());
+    ui.label(t(body));
+    ui.add_space(16.0);
 }
 fn text_field(ui: &mut Ui, label: &str, value: &mut String) {
     ui.label(t(label));
@@ -162,9 +362,12 @@ fn snippet_editor(ui: &mut Ui, id: &str, text: &mut Arc<String>, offset: &mut us
     ui.label(t("Exact text"));
     if text.len() > SNIPPET_PAGE_BYTES || *offset > 0 {
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(range.start > 0, egui::Button::new(t("Previous text page")))
-                .clicked()
+            if enabled_button(
+                ui,
+                range.start > 0,
+                egui::Button::new(t("Previous text page")),
+            )
+            .clicked()
             {
                 navigation = -1;
             }
@@ -175,12 +378,12 @@ fn snippet_editor(ui: &mut Ui, id: &str, text: &mut Arc<String>, offset: &mut us
                 text.len(),
                 t("bytes")
             ));
-            if ui
-                .add_enabled(
-                    range.end < text.len(),
-                    egui::Button::new(t("Next text page")),
-                )
-                .clicked()
+            if enabled_button(
+                ui,
+                range.end < text.len(),
+                egui::Button::new(t("Next text page")),
+            )
+            .clicked()
             {
                 navigation = 1;
             }
@@ -522,7 +725,7 @@ fn args_editor(ui: &mut Ui, args: &mut Vec<String>) {
                             ui.label(t(
                                 "Oversized argument retained; remove or replace it before running",
                             ));
-                            if ui.small_button(t("Clear")).clicked() {
+                            if action_button(ui, t("Clear")).clicked() {
                                 arg.clear();
                             }
                         } else {
@@ -531,7 +734,7 @@ fn args_editor(ui: &mut Ui, args: &mut Vec<String>) {
                                     .desired_width((ui.available_width() - 42.0).max(80.0)),
                             );
                         }
-                        if ui.small_button("−").clicked() {
+                        if action_button(ui, "−").clicked() {
                             remove = Some(i);
                         }
                     });
@@ -541,7 +744,7 @@ fn args_editor(ui: &mut Ui, args: &mut Vec<String>) {
     if let Some(i) = remove {
         args.remove(i);
     }
-    if ui.button(t("Add argument")).clicked() {
+    if action_button(ui, t("Add argument")).clicked() {
         args.push(String::new());
     }
 }
@@ -638,7 +841,7 @@ fn edit_action(
                             (true, "Apply standard preset; reset arguments and directory"),
                             (false, "Apply preset; keep custom arguments and directory"),
                         ] {
-                            if ui.button(t(description)).clicked() {
+                            if action_button(ui, t(description)).clicked() {
                                 apply_launch_preset(
                                     (exe, admin),
                                     reset,
@@ -824,7 +1027,7 @@ fn edit_action(
                             ui.push_id(i, |ui| {
                                 ui.horizontal(|ui| {
                                     action_picker(ui, "layout_output", id, s);
-                                    if ui.small_button(t("Remove")).clicked() {
+                                    if action_button(ui, t("Remove")).clicked() {
                                         remove = Some(i);
                                     }
                                 });
@@ -834,7 +1037,7 @@ fn edit_action(
                 if let Some(i) = remove {
                     selection.outputs.remove(i);
                 }
-                if ui.button(t("Add output")).clicked() {
+                if action_button(ui, t("Add output")).clicked() {
                     selection.outputs.push(String::new());
                 }
             }
@@ -967,13 +1170,19 @@ fn edit_action(
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
                             ui.strong(format!("{} {}", t("Step"), i + 1));
-                            if ui.small_button("↑").clicked() && i > 0 {
+                            if enabled_button(ui, i > 0, egui::Button::new("↑"))
+                                .on_hover_text(t("Move step up"))
+                                .clicked()
+                            {
                                 move_step = Some((i, i - 1));
                             }
-                            if ui.small_button("↓").clicked() && i + 1 < len {
+                            if enabled_button(ui, i + 1 < len, egui::Button::new("↓"))
+                                .on_hover_text(t("Move step down"))
+                                .clicked()
+                            {
                                 move_step = Some((i, i + 1));
                             }
-                            if ui.small_button("−").clicked() {
+                            if action_button(ui, "−").clicked() {
                                 remove = Some(i);
                             }
                         });
@@ -1032,7 +1241,7 @@ fn edit_action(
             } else if let Some((a, b)) = move_step {
                 steps.swap(a, b);
             }
-            if ui.button(t("Add workflow step")).clicked() {
+            if action_button(ui, t("Add workflow step")).clicked() {
                 steps.push(Step {
                     action: String::new(),
                     condition: Condition::Always,
@@ -1074,6 +1283,10 @@ struct Desktop {
     draft: Settings,
     saved: Arc<Settings>,
     pending: Option<PendingSettings>,
+    controls: std::collections::BTreeMap<ControlKind, &'static str>,
+    active_action: Option<String>,
+    hwnd: win::Hwnd,
+    guide_step: usize,
     import_confirm: Option<(PathBuf, Arc<Settings>)>,
     action_search: NameSearch,
     snippet_search: NameSearch,
@@ -1100,6 +1313,7 @@ struct Desktop {
     theme: Option<bool>,
     system_dark: bool,
     quit: bool,
+    quit_requested: Arc<AtomicBool>,
     quit_pending: bool,
     quit_prompt: bool,
     startup_verified: Option<bool>,
@@ -1111,33 +1325,30 @@ struct Desktop {
     inventory_state: InventoryState,
     tabs_state: InventoryState,
     _tray: TrayIcon,
-    open: MenuItem,
-    pause: MenuItem,
-    exit: MenuItem,
-    menu_events: std::sync::mpsc::Receiver<MenuEvent>,
-    tray_events: std::sync::mpsc::Receiver<tray_icon::TrayIconEvent>,
+    _menu_items: [MenuItem; 3],
     brand: egui::TextureHandle,
 }
 impl Desktop {
     fn new(
         client: Client,
         ctx: &egui::Context,
+        hwnd: win::Hwnd,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let wake = ctx.clone();
-        client.events.set_waker(move || wake.request_repaint());
-        let (menu_tx, menu_events) = std::sync::mpsc::sync_channel(16);
-        let wake = ctx.clone();
-        MenuEvent::set_event_handler(Some(move |event| {
-            if menu_tx.try_send(event).is_ok() {
-                wake.request_repaint();
+        let visible = client.visible.clone();
+        client.events.set_waker(move || {
+            if visible.load(Ordering::Acquire) {
+                win::wake_settings_window(hwnd, false);
             }
-        }));
-        let (tray_tx, tray_events) = std::sync::mpsc::sync_channel(4);
+            wake.request_repaint();
+        });
+        let quit_requested = Arc::new(AtomicBool::new(false));
         let wake = ctx.clone();
+        let visible = client.visible.clone();
         tray_icon::TrayIconEvent::set_event_handler(Some(move |event| {
-            if matches!(&event, tray_icon::TrayIconEvent::DoubleClick { .. })
-                && tray_tx.try_send(event).is_ok()
-            {
+            if matches!(&event, tray_icon::TrayIconEvent::DoubleClick { .. }) {
+                visible.store(true, Ordering::Release);
+                win::wake_settings_window(hwnd, true);
                 wake.request_repaint();
             }
         }));
@@ -1151,6 +1362,31 @@ impl Desktop {
         let pause = MenuItem::new(t("Pause / resume shortcuts"), true, None);
         let exit = MenuItem::new(t("Quit"), true, None);
         menu.append_items(&[&open, &pause, &exit])?;
+        let open_id = open.id().clone();
+        let pause_id = pause.id().clone();
+        let exit_id = exit.id().clone();
+        let wake = ctx.clone();
+        let visible = client.visible.clone();
+        let requested = quit_requested.clone();
+        let jobs = client.jobs.clone();
+        let events = client.events.clone();
+        let shutdown = client.shutdown.clone();
+        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            if shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            if event.id == open_id {
+                visible.store(true, Ordering::Release);
+                win::wake_settings_window(hwnd, true);
+                wake.request_repaint();
+            } else if event.id == exit_id {
+                requested.store(true, Ordering::Release);
+                win::wake_settings_window(hwnd, true);
+                wake.request_repaint();
+            } else if event.id == pause_id && jobs.try_send(Job::TogglePause).is_err() {
+                let _ = events.send(Event::Status(t("Action queue is full")));
+            }
+        }));
         let icon = Icon::from_rgba(ICON.to_vec(), 128, 128)?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
@@ -1170,15 +1406,20 @@ impl Desktop {
         } else {
             InventoryState::Unloaded
         };
+        let page = initial_page(&draft);
         Ok(Self {
             saved: client.initial.clone(),
             pending: None,
+            controls: Default::default(),
+            active_action: None,
+            hwnd,
+            guide_step: 0,
             import_confirm: None,
             action_search: NameSearch::default(),
             snippet_search: NameSearch::default(),
             draft,
             client,
-            page: 0,
+            page,
             action: None,
             snippet: None,
             snippet_page: 0,
@@ -1201,6 +1442,7 @@ impl Desktop {
             theme: None,
             system_dark: client_system_dark,
             quit: false,
+            quit_requested,
             quit_pending: false,
             quit_prompt: false,
             startup_verified: None,
@@ -1212,11 +1454,7 @@ impl Desktop {
             inventory_state,
             tabs_state: InventoryState::Unloaded,
             _tray: tray,
-            open,
-            pause,
-            exit,
-            menu_events,
-            tray_events,
+            _menu_items: [open, pause, exit],
             brand,
         })
     }
@@ -1290,6 +1528,11 @@ impl Desktop {
             self.status = t("Read-only settings: persistent changes are disabled");
             return;
         }
+        let control = job.control_kind();
+        if control.is_some_and(|kind| self.controls.contains_key(&kind)) {
+            self.status = t("Operation already in progress");
+            return;
+        }
         let pending = match &job {
             Job::Apply(s) => Some(PendingSettings::Save(s.clone())),
             Job::Import(_) => Some(PendingSettings::Import(Arc::new(self.draft.clone()))),
@@ -1304,6 +1547,9 @@ impl Desktop {
         } else {
             if pending.is_some() {
                 self.pending = pending;
+            }
+            if let Some(kind) = control {
+                self.controls.insert(kind, kind.pending_label());
             }
             self.status = t("Working…");
         }
@@ -1321,40 +1567,12 @@ impl Desktop {
             return;
         }
         self.theme = Some(dark);
-        let mut v = if dark {
-            egui::Visuals::dark()
+        ctx.set_theme(if dark {
+            egui::Theme::Dark
         } else {
-            egui::Visuals::light()
-        };
-        v.panel_fill = if dark {
-            Color32::BLACK
-        } else {
-            Color32::from_rgb(249, 249, 247)
-        };
-        v.window_fill = v.panel_fill;
-        v.extreme_bg_color = if dark {
-            Color32::from_gray(12)
-        } else {
-            Color32::WHITE
-        };
-        v.faint_bg_color = if dark {
-            Color32::from_gray(22)
-        } else {
-            Color32::from_gray(236)
-        };
-        v.selection.bg_fill = ACCENT.gamma_multiply(if dark { 0.6 } else { 0.4 });
-        v.selection.stroke =
-            egui::Stroke::new(1.0_f32, if dark { Color32::WHITE } else { Color32::BLACK });
-        v.hyperlink_color = if dark {
-            Color32::from_rgb(255, 178, 114)
-        } else {
-            Color32::from_rgb(150, 66, 23)
-        };
-        ctx.set_visuals(v);
-        ctx.style_mut(|s| {
-            s.spacing.item_spacing = Vec2::new(10.0, 9.0);
-            s.spacing.button_padding = Vec2::new(11.0, 7.0);
+            egui::Theme::Light
         });
+        ctx.set_style(dashboard_style(dark));
     }
     fn events(&mut self, ctx: &egui::Context) {
         for index in 0..32 {
@@ -1396,7 +1614,22 @@ impl Desktop {
                     self.quit_pending = false;
                     self.status = s;
                 }
+                Event::ControlFinished(kind, success, message) => {
+                    self.controls.remove(&kind);
+                    if success && kind == ControlKind::Chrome {
+                        self.tabs.clear();
+                        self.tabs_state = InventoryState::Unloaded;
+                    }
+                    self.status = t(&message);
+                }
+                Event::ActionStarted(id) => {
+                    self.active_action = Some(id);
+                    self.status = t("Action running…");
+                }
                 Event::Outcome(id, out) => {
+                    if self.active_action.as_ref() == Some(&id) {
+                        self.active_action = None;
+                    }
                     let name = self
                         .saved
                         .actions
@@ -1473,6 +1706,7 @@ impl Desktop {
                 }
                 Event::StartupVerified(verified) => self.startup_verified = Some(verified),
                 Event::IdentifyFailed => {
+                    self.controls.remove(&ControlKind::Identify);
                     self.refresh_windows();
                     self.status = t("Display identification failed; refresh required");
                 }
@@ -1487,6 +1721,37 @@ impl Desktop {
             }
         }
     }
+    fn create_action(&mut self, action_kind: usize) {
+        let id = fresh();
+        let action = new_action(action_kind, &self.draft);
+        self.action_search.invalidate();
+        self.draft.actions.push(ActionSpec {
+            id: id.clone(),
+            name: t(KINDS[action_kind]),
+            action,
+        });
+        self.action = Some(id);
+        self.navigate(0);
+        self.filter.clear();
+        self.picker_filter.clear();
+        self.status = t("Action created; configure it and save changes");
+    }
+
+    fn controls_busy(&self, kind: ControlKind) -> bool {
+        self.controls.contains_key(&kind)
+    }
+
+    fn browse_json(&mut self, save: bool) {
+        match win::choose_json_file(self.hwnd, save) {
+            Ok(Some(path)) => match path.into_os_string().into_string() {
+                Ok(path) => self.path = path,
+                Err(_) => self.status = t("Selected path cannot be represented as text"),
+            },
+            Ok(None) => {}
+            Err(error) => self.status = error.to_string(),
+        }
+    }
+
     fn actions(&mut self, ui: &mut Ui) {
         section(
             ui,
@@ -1501,21 +1766,17 @@ impl Desktop {
                         ui.selectable_value(&mut self.new_kind, i, t(k));
                     }
                 });
-            if ui.button(t("New action")).clicked() {
-                let id = fresh();
-                let action = new_action(self.new_kind, &self.draft);
-                self.action_search.invalidate();
-                self.draft.actions.push(ActionSpec {
-                    id: id.clone(),
-                    name: t(KINDS[self.new_kind]),
-                    action,
-                });
-                self.action = Some(id);
+            if enabled_button(ui, true, primary_button("New action")).clicked() {
+                self.create_action(self.new_kind);
             }
-            if ui.button(t("Refresh windows")).clicked() {
+            if inventory_button(ui, "Refresh windows", self.window_request.is_some()) {
                 self.refresh_windows();
             }
-            if ui.button(t("Refresh tabs")).clicked() {
+            if inventory_button(
+                ui,
+                "Refresh tabs",
+                self.tabs_request.is_some() || self.controls_busy(ControlKind::Chrome),
+            ) {
                 self.refresh_tabs();
             }
         });
@@ -1525,11 +1786,33 @@ impl Desktop {
         if let Some(message) = self.tabs_state.hint() {
             ui.label(format!("{}: {}", t("Browser tabs"), t(message)));
         }
+        ui.label(t(ACTION_DESCRIPTIONS[self.new_kind]));
+        ui.label(t(
+            "Choose a type, create an action, configure it, record a shortcut, then save.",
+        ));
+        if self.draft.actions.is_empty() {
+            empty_state(
+                ui,
+                "Create your first action",
+                "Launch an app, focus a window, open a website or arrange your desktop with one shortcut.",
+            );
+            if action_button(ui, t("Explore action types")).clicked() {
+                self.navigate(GUIDE_PAGE);
+            }
+            return;
+        }
         text_field(ui, "Search actions", &mut self.filter);
         let filtered = self.action_search.matching(
             &self.filter,
             self.draft.actions.iter().map(|a| a.name.as_str()),
         );
+        if filtered.is_empty() {
+            empty_state(
+                ui,
+                "No matching actions",
+                "Change or clear the search to find other actions.",
+            );
+        }
         let mut first = std::collections::HashMap::new();
         for trigger in self
             .draft
@@ -1571,15 +1854,27 @@ impl Desktop {
                 }
             });
         let Some(id) = self.action.clone() else {
+            empty_state(
+                ui,
+                "Select an action",
+                "Choose an item above to edit its behavior and shortcuts.",
+            );
             return;
         };
         let Some(index) = self.draft.actions.iter().position(|a| a.id == id) else {
+            self.action = None;
+            empty_state(
+                ui,
+                "Select an action",
+                "Choose an item above to edit its behavior and shortcuts.",
+            );
             return;
         };
         ui.separator();
         let mut duplicate = false;
         let mut delete = false;
         let mut run = false;
+        ui.heading(t("1 · Action details"));
         ui.label(t("Action name"));
         if ui
             .add(
@@ -1595,18 +1890,24 @@ impl Desktop {
             Action::Workflow { steps: Vec::new() },
         );
         ui.horizontal_wrapped(|ui| {
-            duplicate = ui.button(t("Duplicate")).clicked();
-            delete = ui.button(t("Delete")).clicked();
-            run = ui
-                .add_enabled(
-                    self.saved
-                        .actions
-                        .iter()
-                        .any(|a| a.id == id && !a.action.requires_workflow()),
-                    egui::Button::new(t("Run saved action")),
-                )
-                .clicked();
+            duplicate = action_button(ui, t("Duplicate")).clicked();
+            delete = action_button(ui, t("Delete")).clicked();
+            run = enabled_button(
+                ui,
+                self.saved
+                    .actions
+                    .iter()
+                    .any(|a| a.id == id && !a.action.requires_workflow())
+                    && self.active_action.is_none(),
+                egui::Button::new(t("Run saved action")),
+            )
+            .clicked();
         });
+        ui.label(t(
+            "Run saved action uses the saved version, not unsaved edits.",
+        ));
+        ui.heading(t("2 · Configure behavior"));
+        ui.label(t(ACTION_DESCRIPTIONS[kind(&edited)]));
         edit_action(
             ui,
             &mut edited,
@@ -1621,7 +1922,8 @@ impl Desktop {
         );
         self.draft.actions[index].action = edited;
         ui.separator();
-        ui.strong(t("Global shortcuts"));
+        ui.heading(t("3 · Global shortcuts"));
+        ui.label(t("Record a shortcut, enable it, then save changes. Use Pause to temporarily disable all shortcuts."));
         let mut remove = None;
         let mut rec = None;
         let mut is_new = false;
@@ -1630,13 +1932,13 @@ impl Desktop {
                 ui.horizontal_wrapped(|ui| {
                     if let TriggerKind::Hotkey(h) = &trigger.kind {
                         ui.checkbox(&mut trigger.enabled, t("Enabled"));
-                        if ui.button(h.label()).clicked() {
+                        if action_button(ui, h.label()).clicked() {
                             rec = Some(trigger.id.clone());
                         }
                     } else {
                         ui.label(t("Unsupported external trigger; not active"));
                     }
-                    if ui.small_button(t("Remove")).clicked() {
+                    if action_button(ui, t("Remove")).clicked() {
                         remove = Some(trigger.id.clone());
                     }
                 });
@@ -1645,7 +1947,13 @@ impl Desktop {
         if let Some(x) = remove {
             self.draft.triggers.retain(|t| t.id != x);
         }
-        if ui.button(t("Record shortcut")).clicked() {
+        if enabled_button(
+            ui,
+            self.recording.is_none(),
+            primary_button("Record shortcut"),
+        )
+        .clicked()
+        {
             let trigger_id = fresh();
             self.draft.triggers.push(TriggerSpec {
                 id: trigger_id.clone(),
@@ -1692,7 +2000,7 @@ impl Desktop {
             "Snippets",
             "Copy exact text, code or multiline content without opening a launcher.",
         );
-        if ui.button(t("New snippet")).clicked() {
+        if enabled_button(ui, true, primary_button("New snippet")).clicked() {
             let id = fresh();
             self.snippet_search.invalidate();
             self.draft.snippets.push(Snippet {
@@ -1702,12 +2010,29 @@ impl Desktop {
             });
             self.snippet = Some(id);
             self.snippet_page = 0;
+            self.filter.clear();
+            self.status = t("Snippet created; enter its text and save changes");
+        }
+        if self.draft.snippets.is_empty() {
+            empty_state(
+                ui,
+                "Create your first snippet",
+                "Save frequently used text or code. Bind a shortcut to copy it without opening this window.",
+            );
+            return;
         }
         text_field(ui, "Search snippets", &mut self.filter);
         let filtered = self.snippet_search.matching(
             &self.filter,
             self.draft.snippets.iter().map(|s| s.name.as_str()),
         );
+        if filtered.is_empty() {
+            empty_state(
+                ui,
+                "No matching snippets",
+                "Change or clear the search to find other snippets.",
+            );
+        }
         let row_height = ui
             .text_style_height(&egui::TextStyle::Body)
             .max(ui.spacing().interact_size.y);
@@ -1730,9 +2055,20 @@ impl Desktop {
                 }
             });
         let Some(id) = self.snippet.clone() else {
+            empty_state(
+                ui,
+                "Select a snippet",
+                "Choose a snippet above to edit its name, exact text and shortcut.",
+            );
             return;
         };
         let Some(i) = self.draft.snippets.iter().position(|s| s.id == id) else {
+            self.snippet = None;
+            empty_state(
+                ui,
+                "Select a snippet",
+                "Choose a snippet above to edit its name, exact text and shortcut.",
+            );
             return;
         };
         ui.separator();
@@ -1754,11 +2090,12 @@ impl Desktop {
         ) {
             self.status = t("Snippet exceeds 4 MiB or contains NUL; edit not applied");
         }
+        ui.label(t("Bind shortcut creates or opens a copy-snippet action. Save the action and shortcut to activate it."));
         let (mut dup, mut del, mut bind) = (false, false, false);
         ui.horizontal_wrapped(|ui| {
-            dup = ui.button(t("Duplicate")).clicked();
-            del = ui.button(t("Delete")).clicked();
-            bind = ui.button(t("Bind shortcut")).clicked();
+            dup = action_button(ui, t("Duplicate")).clicked();
+            del = action_button(ui, t("Delete")).clicked();
+            bind = action_button(ui, t("Bind shortcut")).clicked();
         });
         if dup {
             let mut s = self.draft.snippets[i].clone();
@@ -1813,15 +2150,21 @@ impl Desktop {
             "Name physical displays and use their identity in shortcuts.",
         );
         ui.horizontal(|ui| {
-            if ui.button(t("Refresh displays")).clicked() {
+            if inventory_button(
+                ui,
+                "Refresh displays",
+                self.window_request.is_some() || self.controls_busy(ControlKind::Identify),
+            ) {
                 self.refresh_windows();
             }
-            if ui
-                .add_enabled(
-                    self.inventory_state == InventoryState::Ready && !self.displays.is_empty(),
-                    egui::Button::new(t("Identify displays")),
-                )
-                .clicked()
+            if enabled_button(
+                ui,
+                self.inventory_state == InventoryState::Ready
+                    && !self.displays.is_empty()
+                    && !self.controls_busy(ControlKind::Identify),
+                egui::Button::new(t("Identify displays")),
+            )
+            .clicked()
             {
                 self.submit(Job::Identify(self.displays.clone()));
             }
@@ -1830,39 +2173,59 @@ impl Desktop {
             ui.label(t(message));
             return;
         }
+        if self.displays.is_empty() {
+            empty_state(
+                ui,
+                "No displays detected",
+                "Refresh displays to check the current monitor topology.",
+            );
+        }
+        ui.label(t("Use Identify displays to match these numbers to your physical monitors. Give each display a name and save."));
         if !self.displays.is_empty() {
             let l = self.displays.iter().map(|d| d.area.x).min().unwrap_or(0);
             let top = self.displays.iter().map(|d| d.area.y).min().unwrap_or(0);
             let r = self
                 .displays
                 .iter()
-                .map(|d| d.area.x + d.area.w)
+                .map(|d| d.area.x.saturating_add(d.area.w))
                 .max()
                 .unwrap_or(1);
             let b = self
                 .displays
                 .iter()
-                .map(|d| d.area.y + d.area.h)
+                .map(|d| d.area.y.saturating_add(d.area.h))
                 .max()
                 .unwrap_or(1);
-            let scale = (ui.available_width().min(550.0) / (r - l).max(1) as f32)
-                .min(200.0 / (b - top).max(1) as f32);
+            let scale = (ui.available_width().min(550.0) / r.saturating_sub(l).max(1) as f32)
+                .min(200.0 / b.saturating_sub(top).max(1) as f32);
             let (rect, _) = ui.allocate_exact_size(
-                Vec2::new((r - l) as f32 * scale, (b - top) as f32 * scale),
+                Vec2::new(
+                    r.saturating_sub(l) as f32 * scale,
+                    b.saturating_sub(top) as f32 * scale,
+                ),
                 egui::Sense::hover(),
             );
             for (i, d) in self.displays.iter().enumerate() {
                 let rr = egui::Rect::from_min_size(
                     rect.min
                         + Vec2::new(
-                            (d.area.x - l) as f32 * scale,
-                            (d.area.y - top) as f32 * scale,
+                            d.area.x.saturating_sub(l) as f32 * scale,
+                            d.area.y.saturating_sub(top) as f32 * scale,
                         ),
                     Vec2::new(d.area.w as f32 * scale, d.area.h as f32 * scale),
                 )
                 .shrink(3.0);
+                if !rr.is_positive() {
+                    continue;
+                }
                 ui.painter()
-                    .rect_filled(rr, 6.0, ACCENT.gamma_multiply(0.4));
+                    .rect_filled(rr, 10.0, ui.visuals().selection.bg_fill);
+                ui.painter().rect_stroke(
+                    rr,
+                    10.0,
+                    ui.visuals().widgets.inactive.bg_stroke,
+                    egui::StrokeKind::Inside,
+                );
                 ui.painter().text(
                     rr.center(),
                     egui::Align2::CENTER_CENTER,
@@ -1873,12 +2236,12 @@ impl Desktop {
             }
         }
         for (i, d) in self.displays.iter().enumerate() {
-            ui.group(|ui|{ui.strong(format!("{} · {} × {} · {} DPI",i+1,d.area.w,d.area.h,d.dpi));ui.label(&d.label);
+            ui.push_id(&d.id, |ui| surface(ui, |ui| { ui.strong(format!("{} · {} × {} · {} DPI",i+1,d.area.w,d.area.h,d.dpi));ui.label(&d.label);
             if d.id.starts_with("session:"){ui.label(t("Display identity is ambiguous; naming is disabled until a stable device ID is available."));return;}
             let mut name=self.draft.display_names.get(&d.id).cloned().unwrap_or_default();
             ui.add(egui::TextEdit::singleline(&mut name).hint_text(t("Custom display name")).desired_width(f32::INFINITY));
             if name.trim().is_empty(){self.draft.display_names.remove(&d.id);}else{self.draft.display_names.insert(d.id.clone(),name);}
-        });
+        }));
         }
         let missing: Vec<_> = self
             .draft
@@ -1904,12 +2267,12 @@ impl Desktop {
                             ui.selectable_value(value, d.id.clone(), &d.label);
                         }
                     });
-                if ui
-                    .add_enabled(
-                        eligible_rebind(&self.draft, &self.displays, &id, value),
-                        egui::Button::new(t("Rebind display and dependent actions")),
-                    )
-                    .clicked()
+                if enabled_button(
+                    ui,
+                    eligible_rebind(&self.draft, &self.displays, &id, value),
+                    egui::Button::new(t("Rebind display and dependent actions")),
+                )
+                .clicked()
                 {
                     let new = value.clone();
                     self.request_rebind(id.clone(), new);
@@ -1923,102 +2286,186 @@ impl Desktop {
             "Settings",
             "Local-first. No accounts, telemetry or clipboard history.",
         );
-        combo(
-            ui,
-            "theme",
-            "Appearance",
-            &mut self.draft.theme,
-            &[
-                (Theme::System, "System"),
-                (Theme::Light, "Light"),
-                (Theme::Dark, "Dark"),
-            ],
-        );
-        ui.checkbox(&mut self.draft.autostart, t("Start with Windows"));
-        if self.startup_verified == Some(false) {
-            ui.label(t(
+        surface(ui, |ui| {
+            combo(
+                ui,
+                "theme",
+                "Appearance",
+                &mut self.draft.theme,
+                &[
+                    (Theme::System, "System"),
+                    (Theme::Light, "Light"),
+                    (Theme::Dark, "Dark"),
+                ],
+            );
+            ui.checkbox(&mut self.draft.autostart, t("Start with Windows"));
+            if self.startup_verified == Some(false) {
+                ui.label(t(
                 "Saved autostart and the Windows Run entry do not match or could not be verified.",
             ));
-            if ui
-                .add_enabled(
+                if enabled_button(
+                    ui,
                     self.pending.is_none() && !self.dirty() && !self.client.read_only,
                     egui::Button::new(t("Repair saved autostart")),
                 )
                 .clicked()
-            {
-                self.submit(Job::Apply(self.saved.clone()));
+                {
+                    self.submit(Job::Apply(self.saved.clone()));
+                }
             }
-        }
-        ui.label(t("Configuration location"));
-        ui.monospace(self.client.path.display().to_string());
-        ui.separator();
-        ui.heading(t("Chrome companion"));
-        ui.label(t(
-            "Load browser/chrome unpacked in Chrome, then enter its extension ID.",
-        ));
-        text_field(ui, "Extension ID", &mut self.extension_id);
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    !self.client.read_only,
+            ui.label(t("Configuration location"));
+            ui.monospace(self.client.path.display().to_string());
+            if action_button(ui, t("Copy configuration path")).clicked() {
+                ui.ctx().copy_text(self.client.path.display().to_string());
+                self.status = t("Configuration path copied");
+            }
+        });
+        surface(ui, |ui| {
+            ui.heading(t("Chrome companion"));
+            ui.label(t(
+                "Optional integration for exact tab matching and browser window controls.",
+            ));
+            ui.label(t(
+                "1. Open chrome://extensions in Chrome and enable Developer mode.",
+            ));
+            if action_button(ui, t("Copy Chrome extensions address")).clicked() {
+                ui.ctx().copy_text("chrome://extensions".into());
+                self.status = t("Address copied");
+            }
+            ui.label(t(
+                "2. Choose Load unpacked and select browser/chrome next to DeskImpulse.exe.",
+            ));
+            if action_button(ui, t("Copy extension folder path")).clicked() {
+                match std::env::current_exe()
+                    .ok()
+                    .and_then(|path| path.parent().map(|dir| dir.join("browser/chrome")))
+                {
+                    Some(path) if path.is_dir() => {
+                        ui.ctx().copy_text(path.display().to_string());
+                        self.status = t("Extension folder path copied");
+                    }
+                    _ => {
+                        self.status =
+                            t("Extension folder is missing; extract the entire portable ZIP")
+                    }
+                }
+            }
+            ui.label(t(
+                "3. Copy the extension ID below, register the host, then reload the extension.",
+            ));
+            ui.label(t("4. Refresh tabs to verify the connection. Unregister the host to disable the integration."));
+            if let Some(message) = self.tabs_state.hint() {
+                ui.label(t(message));
+            } else {
+                ui.label(format!("{}: {}", t("Browser tabs"), self.tabs.len()));
+            }
+            text_field(ui, "Extension ID", &mut self.extension_id);
+            ui.horizontal_wrapped(|ui| {
+                if enabled_button(
+                    ui,
+                    !self.client.read_only
+                        && !self.controls_busy(ControlKind::Chrome)
+                        && self.tabs_request.is_none()
+                        && self.extension_id.len() == 32
+                        && self
+                            .extension_id
+                            .bytes()
+                            .all(|b| (b'a'..=b'p').contains(&b)),
                     egui::Button::new(t("Register native host")),
                 )
                 .clicked()
-            {
-                self.submit(Job::Register(self.extension_id.clone()));
-            }
-            if ui
-                .add_enabled(
-                    !self.client.read_only,
+                {
+                    self.submit(Job::Register(self.extension_id.clone()));
+                }
+                if enabled_button(
+                    ui,
+                    !self.client.read_only
+                        && !self.controls_busy(ControlKind::Chrome)
+                        && self.tabs_request.is_none(),
                     egui::Button::new(t("Unregister native host")),
                 )
                 .clicked()
-            {
-                self.submit(Job::Unregister);
-            }
-            if ui.button(t("Refresh tabs")).clicked() {
-                self.refresh_tabs();
-            }
+                {
+                    self.submit(Job::Unregister);
+                }
+                if inventory_button(
+                    ui,
+                    "Refresh tabs",
+                    self.tabs_request.is_some() || self.controls_busy(ControlKind::Chrome),
+                ) {
+                    self.refresh_tabs();
+                }
+            });
         });
-        ui.separator();
-        ui.heading(t("Import / export"));
-        ui.label(t(
-            "Exports include private snippet text and action parameters. Keep them private.",
-        ));
-        text_field(ui, "JSON file path", &mut self.path);
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    !self.client.read_only && self.pending.is_none(),
+        surface(ui, |ui| {
+            ui.heading(t("Import / export"));
+            ui.label(t(
+                "Exports include private snippet text and action parameters. Keep them private.",
+            ));
+            ui.label(t(
+                "Exports always create a new file; existing files are never overwritten.",
+            ));
+            text_field(ui, "JSON file path", &mut self.path);
+            ui.horizontal_wrapped(|ui| {
+                if action_button(ui, t("Browse import file")).clicked() {
+                    self.browse_json(false);
+                }
+                if action_button(ui, t("Choose export destination")).clicked() {
+                    self.browse_json(true);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if enabled_button(
+                    ui,
+                    !self.client.read_only
+                        && self.pending.is_none()
+                        && !self.controls_busy(ControlKind::Export)
+                        && !self.path.trim().is_empty(),
                     egui::Button::new(t("Import")),
                 )
                 .clicked()
-                && !self.path.trim().is_empty()
-            {
-                let path = PathBuf::from(&self.path);
-                if self.dirty() {
-                    self.import_confirm = Some((path, Arc::new(self.draft.clone())));
-                } else {
-                    self.submit(Job::Import(path));
+                    && !self.path.trim().is_empty()
+                {
+                    let path = PathBuf::from(&self.path);
+                    if self.dirty() {
+                        self.import_confirm = Some((path, Arc::new(self.draft.clone())));
+                    } else {
+                        self.submit(Job::Import(path));
+                    }
                 }
-            }
-            if ui.button(t("Export")).clicked() && !self.path.trim().is_empty() {
-                self.submit(Job::Export(PathBuf::from(&self.path)));
-            }
-            if ui
-                .add_enabled(self.dirty(), egui::Button::new(t("Export valid draft")))
+                if enabled_button(
+                    ui,
+                    !self.path.trim().is_empty() && !self.controls_busy(ControlKind::Export),
+                    egui::Button::new(t("Export")),
+                )
                 .clicked()
-                && !self.path.trim().is_empty()
-            {
-                self.submit(Job::ExportDraft(
-                    PathBuf::from(&self.path),
-                    Arc::new(self.draft.clone()),
-                ));
-            }
+                {
+                    self.submit(Job::Export(PathBuf::from(&self.path)));
+                }
+                if enabled_button(
+                    ui,
+                    self.dirty()
+                        && !self.path.trim().is_empty()
+                        && !self.controls_busy(ControlKind::Export),
+                    egui::Button::new(t("Export valid draft")),
+                )
+                .clicked()
+                    && !self.path.trim().is_empty()
+                {
+                    self.submit(Job::ExportDraft(
+                        PathBuf::from(&self.path),
+                        Arc::new(self.draft.clone()),
+                    ));
+                }
+            });
         });
         ui.separator();
-        ui.label(format!("DeskImpulse {}", env!("CARGO_PKG_VERSION")));
-        ui.label(t("Windows 10 / 11 · x64 Portable"));
+        if action_button(ui, t("About DeskImpulse")).clicked() {
+            self.navigate(ABOUT_PAGE);
+        }
+        if action_button(ui, t("Quit DeskImpulse")).clicked() {
+            self.request_quit(ui.ctx());
+        }
     }
     fn diagnostics(&mut self, ui: &mut Ui) {
         section(
@@ -2027,17 +2474,240 @@ impl Desktop {
             "Recent action outcomes. No snippet contents, URL history or captured keystrokes.",
         );
         ui.horizontal_wrapped(|ui| {
-            if ui.button(t("Clear results")).clicked() {
+            if enabled_button(
+                ui,
+                !self.history.is_empty(),
+                egui::Button::new(t("Clear results")),
+            )
+            .clicked()
+            {
                 self.history.clear();
             }
-            if ui.button(t("Cancel active action")).clicked() {
+            if enabled_button(
+                ui,
+                self.active_action.is_some(),
+                egui::Button::new(t("Cancel active action")),
+            )
+            .clicked()
+            {
                 self.client.cancel.store(true, Ordering::Release);
+                self.status = t("Cancellation requested");
             }
         });
+        if self.active_action.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(t("Action running…"));
+            });
+        }
+        if self.history.is_empty() {
+            empty_state(
+                ui,
+                "No action results yet",
+                "Run a saved action to see its actual outcome here.",
+            );
+        }
         for row in &self.history {
-            ui.label(row);
+            ui.group(|ui| {
+                ui.label(row);
+            });
         }
     }
+    fn cancel_recording(&mut self) {
+        if self.record_new {
+            if let Some(id) = &self.recording {
+                self.draft.triggers.retain(|trigger| &trigger.id != id);
+            }
+        }
+        self.recording = None;
+        self.record_new = false;
+        win::RECORDING.store(false, Ordering::Release);
+    }
+
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.cancel_recording();
+        self.client.visible.store(false, Ordering::Release);
+        self.shown = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    fn request_quit(&mut self, ctx: &egui::Context) {
+        self.cancel_recording();
+        self.import_confirm = None;
+        if self.quit || self.quit_pending {
+            return;
+        }
+        if needs_quit_confirmation(self.dirty(), self.pending.is_some()) {
+            self.quit_prompt = true;
+            self.client.visible.store(true, Ordering::Release);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        } else {
+            self.quit = true;
+            self.client.stop();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        ctx.request_repaint();
+    }
+
+    fn navigate(&mut self, page: usize) {
+        if self.page != page {
+            self.page = page;
+            self.filter.clear();
+            self.picker_filter.clear();
+        }
+    }
+
+    fn guide(&mut self, ui: &mut Ui) {
+        section(
+            ui,
+            "Getting started",
+            "Set up your desktop, one shortcut at a time.",
+        );
+        let steps = [
+            (
+                0,
+                "01  Create an action",
+                "Select an action type, configure its behavior and record a global shortcut.",
+                "Configure actions",
+            ),
+            (
+                1,
+                "02  Save reusable text",
+                "Create snippets and bind shortcuts to copy the exact content.",
+                "Configure snippets",
+            ),
+            (
+                2,
+                "03  Name your displays",
+                "Identify your monitors and name them for precise window placement.",
+                "Configure displays",
+            ),
+            (
+                3,
+                "04  Personalize DeskImpulse",
+                "Choose a theme, configure startup and optionally connect Chrome.",
+                "Open settings",
+            ),
+            (
+                4,
+                "05  Verify your shortcuts",
+                "Save changes, run an action and inspect the confirmed outcome.",
+                "Open diagnostics",
+            ),
+        ];
+        let step = self.guide_step.min(steps.len() - 1);
+        let (page, heading, body, button) = steps[step];
+        surface(ui, |ui| {
+            ui.label(format!(
+                "{} {} / {}",
+                t("Setup step"),
+                step + 1,
+                steps.len()
+            ));
+            ui.add(
+                egui::ProgressBar::new((step + 1) as f32 / steps.len() as f32)
+                    .desired_width(ui.available_width()),
+            );
+            ui.add_space(8.0);
+            ui.heading(t(heading));
+            ui.label(t(body));
+            if enabled_button(ui, true, primary_button(button)).clicked() {
+                self.navigate(page);
+            }
+            ui.horizontal_wrapped(|ui| {
+                if enabled_button(ui, step > 0, egui::Button::new(t("Previous step"))).clicked() {
+                    self.guide_step -= 1;
+                }
+                if enabled_button(
+                    ui,
+                    step + 1 < steps.len(),
+                    egui::Button::new(t("Next step")),
+                )
+                .clicked()
+                {
+                    self.guide_step += 1;
+                }
+                if step + 1 == steps.len() && action_button(ui, t("Open workspace")).clicked() {
+                    self.navigate(0);
+                }
+            });
+        });
+        let saved_shortcuts = self
+            .saved
+            .triggers
+            .iter()
+            .filter(|trigger| trigger.enabled && matches!(trigger.kind, TriggerKind::Hotkey(_)))
+            .count();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!(
+                "{}: {}",
+                t("Saved actions"),
+                self.saved.actions.len()
+            ));
+            ui.label(format!(
+                "{}: {}",
+                t("Enabled saved shortcuts"),
+                saved_shortcuts
+            ));
+            ui.label(format!(
+                "{}: {}",
+                t("Saved snippets"),
+                self.saved.snippets.len()
+            ));
+        });
+        if self.dirty() {
+            ui.label(t(
+                "Your draft is not saved yet. Save changes to activate the configured shortcuts.",
+            ));
+        }
+        ui.add_space(8.0);
+        ui.heading(t("Explore all action types"));
+        for (i, label) in KINDS.iter().enumerate() {
+            surface(ui, |ui| {
+                ui.strong(t(label));
+                ui.label(t(ACTION_DESCRIPTIONS[i]));
+                if action_button(ui, t("Create this action")).clicked() {
+                    self.new_kind = i;
+                    self.create_action(i);
+                }
+            });
+        }
+    }
+
+    fn about(&mut self, ui: &mut Ui) {
+        section(ui, "About", "Your workspace. One action away.");
+        surface(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.image((self.brand.id(), Vec2::splat(72.0)));
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("DeskImpulse").size(30.0).strong());
+                    ui.label(format!("v{}", env!("CARGO_PKG_VERSION")));
+                    ui.label(t("Windows 10 / 11 · x64 Portable"));
+                });
+            });
+            ui.label(t(
+                "Local-first desktop automation. No account, telemetry or clipboard history.",
+            ));
+            ui.hyperlink_to(t("Star on GitHub"), "https://github.com/lgg/desk-impulse");
+            ui.hyperlink_to(
+                t("Release notes"),
+                "https://github.com/lgg/desk-impulse/releases/latest",
+            );
+            ui.hyperlink_to(
+                t("User guide"),
+                "https://github.com/lgg/desk-impulse/blob/master/docs/USER-GUIDE.md",
+            );
+            ui.hyperlink_to(
+                t("Report an issue"),
+                "https://github.com/lgg/desk-impulse/issues",
+            );
+        });
+        ui.add_space(12.0);
+        ui.label(t("Rust · egui · native Windows integration"));
+    }
+
     fn recorder(&mut self, ctx: &egui::Context) {
         let Some(id) = self.recording.clone() else {
             return;
@@ -2056,43 +2726,37 @@ impl Desktop {
         }
         let mut done = false;
         let mut captured = false;
-        egui::Window::new(t("Record shortcut"))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.label(t("Press a modifier and a key. Escape cancels."));
-                if ui.button(t("Cancel")).clicked() {
+        egui::Modal::new(egui::Id::new("record-shortcut")).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.heading(t("Record shortcut"));
+            ui.label(t("Press a modifier and a key. Escape cancels."));
+            if action_button(ui, t("Cancel")).clicked() {
+                done = true;
+            }
+            if done {
+                return;
+            }
+            if !self.record_ready {
+                if !win::any_record_key() {
+                    self.record_ready = true;
+                }
+            } else if win::escape_pressed() {
+                done = true;
+            } else if let Some(key) = win::record_key() {
+                let duplicate = self.draft.triggers.iter().any(|x| {
+                    x.id != id && x.enabled && matches!(&x.kind,TriggerKind::Hotkey(h) if h==&key)
+                });
+                if duplicate {
+                    self.status = t("Shortcut already assigned");
+                    self.record_ready = false;
+                } else if let Some(trigger) = self.draft.triggers.iter_mut().find(|x| x.id == id) {
+                    trigger.kind = TriggerKind::Hotkey(key);
+                    trigger.enabled = true;
                     done = true;
+                    captured = true;
                 }
-                if done {
-                    return;
-                }
-                if !self.record_ready {
-                    if !win::any_record_key() {
-                        self.record_ready = true;
-                    }
-                } else if win::escape_pressed() {
-                    done = true;
-                } else if let Some(key) = win::record_key() {
-                    let duplicate = self.draft.triggers.iter().any(|x| {
-                        x.id != id
-                            && x.enabled
-                            && matches!(&x.kind,TriggerKind::Hotkey(h) if h==&key)
-                    });
-                    if duplicate {
-                        self.status = t("Shortcut already assigned");
-                        self.record_ready = false;
-                    } else if let Some(trigger) =
-                        self.draft.triggers.iter_mut().find(|x| x.id == id)
-                    {
-                        trigger.kind = TriggerKind::Hotkey(key);
-                        trigger.enabled = true;
-                        done = true;
-                        captured = true;
-                    }
-                }
-            });
+            }
+        });
         if done {
             if self.record_new && !captured {
                 self.draft.triggers.retain(|t| t.id != id);
@@ -2115,38 +2779,14 @@ impl eframe::App for Desktop {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        while let Ok(e) = self.menu_events.try_recv() {
-            if e.id == self.open.id().clone() {
-                self.client.visible.store(true, Ordering::Release);
-            } else if e.id == self.pause.id().clone() {
-                self.submit(Job::Pause(!self.paused));
-            } else if e.id == self.exit.id().clone() {
-                if needs_quit_confirmation(self.dirty(), self.pending.is_some()) {
-                    self.quit_prompt = true;
-                    self.client.visible.store(true, Ordering::Release);
-                } else {
-                    self.quit = true;
-                    self.client.stop();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            }
-        }
-        while let Ok(e) = self.tray_events.try_recv() {
-            if matches!(e, tray_icon::TrayIconEvent::DoubleClick { .. }) {
-                self.client.visible.store(true, Ordering::Release);
-            }
+        if self.quit_requested.swap(false, Ordering::AcqRel) {
+            self.request_quit(ctx);
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.client.visible.store(false, Ordering::Release);
-            if self.record_new {
-                if let Some(id) = &self.recording {
-                    self.draft.triggers.retain(|t| &t.id != id);
-                }
+            if !self.quit_prompt && !self.quit_pending {
+                self.hide_to_tray(ctx);
             }
-            self.recording = None;
-            self.record_new = false;
-            win::RECORDING.store(false, Ordering::Release);
         }
         let visible = self.client.visible.load(Ordering::Acquire);
         if self.shown != visible {
@@ -2161,41 +2801,98 @@ impl eframe::App for Desktop {
             return;
         }
         self.theme(ctx);
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
+            && self.dirty()
+            && self.pending.is_none()
+            && self.recording.is_none()
+            && !self.client.read_only
+            && !self.quit_prompt
+            && self.import_confirm.is_none()
+        {
+            self.submit(Job::Apply(Arc::new(self.draft.clone())));
+        }
         let dirty = self.dirty();
-        let wide = ctx.input(|i| i.screen_rect().width()) > 750.0;
-        let names = ["Actions", "Snippets", "Displays", "Settings", "Diagnostics"];
+        let wide = ctx.input(|i| i.screen_rect().width()) > 820.0;
+        egui::TopBottomPanel::top("titlebar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.image((self.brand.id(), Vec2::splat(24.0)));
+                ui.strong("DeskImpulse");
+                let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                let drag_width = (ui.available_width() - 174.0).max(0.0);
+                let (_, drag) = ui.allocate_exact_size(
+                    Vec2::new(drag_width, 32.0),
+                    egui::Sense::click_and_drag(),
+                );
+                if drag.double_clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                } else if drag.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if action_button(ui, "−")
+                    .on_hover_text(t("Minimize"))
+                    .clicked()
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+                if action_button(ui, if maximized { "❐" } else { "□" })
+                    .on_hover_text(t("Maximize or restore"))
+                    .clicked()
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+                if action_button(ui, "×")
+                    .on_hover_text(t("Hide to tray"))
+                    .clicked()
+                {
+                    self.hide_to_tray(ctx);
+                }
+            });
+        });
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.image((self.brand.id(), Vec2::splat(30.0)));
-                ui.heading(RichText::new("DeskImpulse").size(23.0).strong());
-                ui.label(RichText::new(env!("CARGO_PKG_VERSION")).weak());
+                ui.label(
+                    RichText::new(t(if self.paused {
+                        "Shortcuts paused"
+                    } else {
+                        "Shortcuts active"
+                    }))
+                    .strong(),
+                );
+                ui.separator();
                 if self.client.read_only {
                     ui.label(t("Read-only settings: persistent changes are disabled"));
                 }
-                if ui
-                    .button(t(if self.paused { "Resume" } else { "Pause" }))
-                    .clicked()
+                if enabled_button(
+                    ui,
+                    !self.controls_busy(ControlKind::Pause),
+                    egui::Button::new(t(if self.paused { "Resume" } else { "Pause" })),
+                )
+                .clicked()
                 {
                     self.submit(Job::Pause(!self.paused));
                 }
-                if ui
-                    .add_enabled(
-                        dirty
-                            && self.pending.is_none()
-                            && self.recording.is_none()
-                            && !self.client.read_only,
-                        egui::Button::new(t("Save changes")).fill(ACCENT.gamma_multiply(0.55)),
-                    )
-                    .clicked()
+                if self.pending.is_some() {
+                    ui.spinner();
+                    ui.label(t("Saving or importing…"));
+                }
+                if enabled_button(
+                    ui,
+                    dirty
+                        && self.pending.is_none()
+                        && self.recording.is_none()
+                        && !self.client.read_only,
+                    primary_button("Save changes"),
+                )
+                .clicked()
                 {
                     self.submit(Job::Apply(Arc::new(self.draft.clone())));
                 }
-                if ui
-                    .add_enabled(
-                        dirty && self.pending.is_none() && self.recording.is_none(),
-                        egui::Button::new(t("Discard changes")),
-                    )
-                    .clicked()
+                if enabled_button(
+                    ui,
+                    dirty && self.pending.is_none() && self.recording.is_none(),
+                    egui::Button::new(t("Discard changes")),
+                )
+                .clicked()
                 {
                     self.draft = (*self.saved).clone();
                     self.action_search.invalidate();
@@ -2204,10 +2901,9 @@ impl eframe::App for Desktop {
             });
             if !wide {
                 ui.horizontal_wrapped(|ui| {
-                    for (i, name) in names.iter().enumerate() {
-                        if ui.selectable_label(self.page == i, t(name)).clicked() {
-                            self.page = i;
-                            self.filter.clear();
+                    for (page, name) in NAVIGATION {
+                        if ui.selectable_label(self.page == page, t(name)).clicked() {
+                            self.navigate(page);
                         }
                     }
                 });
@@ -2215,21 +2911,35 @@ impl eframe::App for Desktop {
         });
         if wide {
             egui::SidePanel::left("nav")
-                .default_width(175.0)
+                .default_width(196.0)
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.add_space(18.0);
-                    for (i, name) in names.iter().enumerate() {
-                        if ui.selectable_label(self.page == i, t(name)).clicked() {
-                            self.page = i;
-                            self.filter.clear();
+                    ui.label(RichText::new(t("Workspace")).small().strong());
+                    for (page, name) in NAVIGATION {
+                        let response = ui.add_sized(
+                            [ui.available_width(), 38.0],
+                            egui::Button::new(t(name)).selected(self.page == page),
+                        );
+                        if button_feedback(ui, response).clicked() {
+                            self.navigate(page);
                         }
                     }
                 });
         }
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(&self.status).weak());
+                ui.label(&self.status);
+                if self.window_request.is_some()
+                    || self.tabs_request.is_some()
+                    || !self.controls.is_empty()
+                    || self.active_action.is_some()
+                {
+                    ui.spinner();
+                }
+                for label in self.controls.values() {
+                    ui.label(t(label));
+                }
                 if dirty {
                     ui.label(RichText::new(t("Unsaved")).color(ACCENT));
                 }
@@ -2239,45 +2949,48 @@ impl eframe::App for Desktop {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.set_max_width(850.0);
-                    ui.add_space(14.0);
+                    ui.set_max_width(1120.0);
+                    ui.add_space(18.0);
                     match self.page {
                         0 => self.actions(ui),
                         1 => self.snippets(ui),
                         2 => self.displays(ui),
                         3 => self.settings(ui),
-                        _ => self.diagnostics(ui),
+                        4 => self.diagnostics(ui),
+                        GUIDE_PAGE => self.guide(ui),
+                        _ => self.about(ui),
                     }
                 });
         });
+        if !self.quit_prompt && self.import_confirm.is_none() && self.recording.is_none() {
+            resize_edges(ctx);
+        }
         self.recorder(ctx);
         if let Some((_, confirmed_draft)) = &self.import_confirm {
             let unchanged = confirmed_draft.as_ref() == &self.draft;
             let mut decision = None;
-            egui::Window::new(t("Confirm import"))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.label(t(
-                        "Import replaces unsaved changes. Cancel to save them first.",
-                    ));
-                    if !unchanged {
-                        ui.label(t("Draft changed; cancel and confirm the import again."));
-                    }
-                    if ui
-                        .add_enabled(
-                            unchanged && self.pending.is_none(),
-                            egui::Button::new(t("Discard draft and import")),
-                        )
-                        .clicked()
-                    {
-                        decision = Some(true);
-                    }
-                    if ui.button(t("Cancel")).clicked() {
-                        decision = Some(false);
-                    }
-                });
+            egui::Modal::new(egui::Id::new("confirm-import")).show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.heading(t("Confirm import"));
+                ui.label(t(
+                    "Import replaces unsaved changes. Cancel to save them first.",
+                ));
+                if !unchanged {
+                    ui.label(t("Draft changed; cancel and confirm the import again."));
+                }
+                if enabled_button(
+                    ui,
+                    unchanged && self.pending.is_none(),
+                    egui::Button::new(t("Discard draft and import")),
+                )
+                .clicked()
+                {
+                    decision = Some(true);
+                }
+                if action_button(ui, t("Cancel")).clicked() {
+                    decision = Some(false);
+                }
+            });
             if let Some(confirm) = decision {
                 if let Some((path, draft)) = self.import_confirm.take() {
                     if confirm && draft.as_ref() == &self.draft {
@@ -2286,44 +2999,48 @@ impl eframe::App for Desktop {
                 }
             }
         }
-        if self.quit_prompt {
-            egui::Window::new(t("Confirm exit"))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
-                    if self.pending.is_some() {
-                        ui.label(t("Settings are being saved."));
-                        if ui.button(t("Wait and quit")).clicked() {
+        if self.quit_prompt || self.quit_pending {
+            egui::Modal::new(egui::Id::new("confirm-exit")).show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.heading(t("Confirm exit"));
+                if self.pending.is_some() {
+                    ui.label(t("Settings are being saved."));
+                    if enabled_button(
+                        ui,
+                        !self.quit_pending,
+                        egui::Button::new(t("Wait and quit")),
+                    )
+                    .clicked()
+                    {
+                        self.quit_pending = true;
+                        self.quit_prompt = false;
+                    }
+                } else {
+                    ui.label(t("Unsaved settings will be lost if discarded."));
+                    if enabled_button(
+                        ui,
+                        !self.client.read_only && self.recording.is_none(),
+                        egui::Button::new(t("Save and quit")),
+                    )
+                    .clicked()
+                    {
+                        self.submit(Job::Apply(Arc::new(self.draft.clone())));
+                        if self.pending.is_some() {
                             self.quit_pending = true;
                             self.quit_prompt = false;
                         }
-                    } else {
-                        ui.label(t("Unsaved settings will be lost if discarded."));
-                        if ui
-                            .add_enabled(
-                                !self.client.read_only && self.recording.is_none(),
-                                egui::Button::new(t("Save and quit")),
-                            )
-                            .clicked()
-                        {
-                            self.submit(Job::Apply(Arc::new(self.draft.clone())));
-                            if self.pending.is_some() {
-                                self.quit_pending = true;
-                                self.quit_prompt = false;
-                            }
-                        }
-                        if ui.button(t("Discard and quit")).clicked() {
-                            self.quit = true;
-                            self.client.stop();
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
                     }
-                    if ui.button(t("Cancel")).clicked() {
-                        self.quit_pending = false;
-                        self.quit_prompt = false;
+                    if action_button(ui, t("Discard and quit")).clicked() {
+                        self.quit = true;
+                        self.client.stop();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
-                });
+                }
+                if action_button(ui, t("Cancel")).clicked() {
+                    self.quit_pending = false;
+                    self.quit_prompt = false;
+                }
+            });
         }
     }
 }
@@ -2377,6 +3094,89 @@ fn eligible_rebind(settings: &Settings, displays: &[Display], old: &str, new: &s
         && displays.iter().filter(|d| d.id == new).count() == 1
 }
 
+fn resize_edges(ctx: &egui::Context) {
+    use egui::{CursorIcon, ResizeDirection as D};
+    if ctx.input(|input| input.viewport().maximized.unwrap_or(false)) {
+        return;
+    }
+    let rect = ctx.input(|input| input.screen_rect());
+    let edge = 5.0;
+    let corner = 12.0;
+    let zones = [
+        (
+            D::North,
+            CursorIcon::ResizeVertical,
+            egui::Rect::from_min_max(
+                rect.min + Vec2::new(corner, 0.0),
+                egui::pos2(rect.max.x - corner, rect.min.y + edge),
+            ),
+        ),
+        (
+            D::South,
+            CursorIcon::ResizeVertical,
+            egui::Rect::from_min_max(
+                egui::pos2(rect.min.x + corner, rect.max.y - edge),
+                rect.max - Vec2::new(corner, 0.0),
+            ),
+        ),
+        (
+            D::West,
+            CursorIcon::ResizeHorizontal,
+            egui::Rect::from_min_max(
+                rect.min + Vec2::new(0.0, corner),
+                egui::pos2(rect.min.x + edge, rect.max.y - corner),
+            ),
+        ),
+        (
+            D::East,
+            CursorIcon::ResizeHorizontal,
+            egui::Rect::from_min_max(
+                egui::pos2(rect.max.x - edge, rect.min.y + corner),
+                rect.max - Vec2::new(0.0, corner),
+            ),
+        ),
+        (
+            D::NorthWest,
+            CursorIcon::ResizeNwSe,
+            egui::Rect::from_min_size(rect.min, Vec2::splat(corner)),
+        ),
+        (
+            D::NorthEast,
+            CursorIcon::ResizeNeSw,
+            egui::Rect::from_min_size(
+                egui::pos2(rect.max.x - corner, rect.min.y),
+                Vec2::splat(corner),
+            ),
+        ),
+        (
+            D::SouthWest,
+            CursorIcon::ResizeNeSw,
+            egui::Rect::from_min_size(
+                egui::pos2(rect.min.x, rect.max.y - corner),
+                Vec2::splat(corner),
+            ),
+        ),
+        (
+            D::SouthEast,
+            CursorIcon::ResizeNwSe,
+            egui::Rect::from_min_size(rect.max - Vec2::splat(corner), Vec2::splat(corner)),
+        ),
+    ];
+    for (index, (direction, cursor, zone)) in zones.into_iter().enumerate() {
+        egui::Area::new(egui::Id::new(("resize-edge", index)))
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .fixed_pos(zone.min)
+            .show(ctx, |ui| {
+                let (_, response) = ui.allocate_exact_size(zone.size(), egui::Sense::drag());
+                let response = response.on_hover_cursor(cursor);
+                if response.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+                }
+            });
+    }
+}
+
 fn needs_quit_confirmation(dirty: bool, pending: bool) -> bool {
     dirty || pending
 }
@@ -2390,8 +3190,9 @@ pub fn run(client: Client) -> anyhow::Result<()> {
     });
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1050.0, 750.0])
-            .with_min_inner_size([440.0, 400.0])
+            .with_inner_size([1100.0, 760.0])
+            .with_min_inner_size([600.0, 460.0])
+            .with_decorations(false)
             .with_visible(initial)
             .with_icon(icon),
         ..Default::default()
@@ -2399,7 +3200,20 @@ pub fn run(client: Client) -> anyhow::Result<()> {
     eframe::run_native(
         "DeskImpulse",
         options,
-        Box::new(move |cc| Ok(Box::new(Desktop::new(client, &cc.egui_ctx)?))),
+        Box::new(move |cc| {
+            let RawWindowHandle::Win32(handle) = cc
+                .window_handle()
+                .map_err(|error| anyhow::anyhow!("Settings window handle unavailable: {error:?}"))?
+                .as_raw()
+            else {
+                return Err(anyhow::anyhow!("Expected a Win32 settings window").into());
+            };
+            Ok(Box::new(Desktop::new(
+                client,
+                &cc.egui_ctx,
+                handle.hwnd.get(),
+            )?))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
 }
@@ -2407,6 +3221,76 @@ pub fn run(client: Client) -> anyhow::Result<()> {
 #[cfg(test)]
 mod ui_load_tests {
     use super::*;
+
+    #[test]
+    fn first_launch_and_navigation_are_consistent() {
+        assert_eq!(initial_page(&Settings::default()), GUIDE_PAGE);
+        let mut pages = NAVIGATION.map(|(page, _)| page);
+        pages.sort_unstable();
+        assert_eq!(pages, [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(KINDS.len(), ACTION_DESCRIPTIONS.len());
+    }
+
+    #[test]
+    fn all_action_editors_render_at_multiple_widths_and_themes() {
+        let settings = Settings::default();
+        let icons = std::collections::BTreeMap::new();
+        for dark in [true, false] {
+            for width in [600.0, 1100.0] {
+                for index in 0..KINDS.len() {
+                    let context = egui::Context::default();
+                    context.set_theme(if dark {
+                        egui::Theme::Dark
+                    } else {
+                        egui::Theme::Light
+                    });
+                    context.set_style(dashboard_style(dark));
+                    let mut action = new_action(index, &settings);
+                    let mut query = String::new();
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::new(width, 760.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let output = context.run(input, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            edit_action(
+                                ui,
+                                &mut action,
+                                &settings,
+                                EditorInventory {
+                                    windows: &[],
+                                    displays: &[],
+                                    tabs: &[],
+                                    icons: &icons,
+                                },
+                                &mut query,
+                            );
+                        });
+                    });
+                    assert!(!output.shapes.is_empty(), "editor {index} did not render");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn both_themes_use_readable_text_and_distinct_surfaces() {
+        for dark in [true, false] {
+            let style = dashboard_style(dark);
+            assert_ne!(style.visuals.panel_fill, style.visuals.extreme_bg_color);
+            assert_ne!(
+                style.visuals.widgets.inactive.bg_fill,
+                style.visuals.widgets.hovered.bg_fill
+            );
+            assert!(style.spacing.interact_size.y >= 32.0);
+            let fg = i32::from(style.visuals.widgets.noninteractive.fg_stroke.color.r());
+            let bg = i32::from(style.visuals.panel_fill.r());
+            assert!((fg - bg).abs() >= 170);
+        }
+    }
     #[test]
     fn pages_cover_exact_unicode_bytes_without_splitting_characters() {
         let text = "a🦀\r\nПривет".repeat(10000);
