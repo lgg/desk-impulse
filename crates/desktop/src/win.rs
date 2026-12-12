@@ -1860,7 +1860,12 @@ extern "system" {
 }
 fn rgba_from_icon_backgrounds(black: &[u8], white: &[u8]) -> Vec<u8> {
     let mut rgba = Vec::with_capacity(black.len());
-    for (b, w) in black.as_chunks::<4>().0.iter().zip(white.as_chunks::<4>().0) {
+    for (b, w) in black
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(white.as_chunks::<4>().0)
+    {
         // For ordinary alpha and AND masks, white-minus-black is the
         // transmitted background intensity. Inverting XOR icons are not
         // representable as static alpha; retain their black-background color.
