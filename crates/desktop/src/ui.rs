@@ -1393,7 +1393,7 @@ impl Desktop {
             delete = ui.button(t("Delete")).clicked();
             run = ui
                 .add_enabled(
-                    self.saved.actions.iter().any(|a| a.id == id),
+                    self.saved.actions.iter().any(|a| a.id == id && !a.action.requires_workflow()),
                     egui::Button::new(t("Run saved action")),
                 )
                 .clicked();

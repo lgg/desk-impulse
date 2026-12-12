@@ -114,6 +114,10 @@ pub fn run(
         return Outcome::new(s, "Action interrupted");
     }
     let Action::Workflow { steps } = &action.action else {
+        if action.action.requires_workflow() {
+            return Outcome::new(Status::Failed, "Action requires preceding workflow outputs")
+                .with_diagnostic(DiagnosticCode::WorkflowFailed);
+        }
         return checked_outcome(
             platform.execute(&action.action, settings, ctx, &outputs, &control),
             &control,

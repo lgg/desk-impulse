@@ -541,6 +541,10 @@ impl Action {
                     | Self::Browser { system: false, .. }
             )
     }
+    pub fn requires_workflow(&self) -> bool {
+        !self.output_dependencies().is_empty()
+    }
+
     fn output_dependencies(&self) -> Vec<&str> {
         match self {
             Self::Focus {
@@ -628,6 +632,8 @@ impl Settings {
                 self.actions.iter().any(|a| a.id == t.action),
                 "Missing trigger action"
             );
+            ensure!(!t.enabled || self.actions.iter().any(|a| a.id == t.action && !a.action.requires_workflow()),
+                "Workflow-only action cannot have an enabled standalone shortcut");
             if let TriggerKind::Hotkey(h) = &t.kind {
                 h.validate()?;
                 if t.enabled {
@@ -835,6 +841,31 @@ impl Settings {
                 _ => {}
             }
         }
+        self.validate_output_graph()?;
+        Ok(())
+    }
+
+    fn validate_output_graph(&self) -> Result<()> {
+        // Kahn's algorithm avoids recursion on imported action graphs.
+        let mut remaining: std::collections::BTreeMap<&str, usize> = self.actions.iter()
+            .map(|a| (a.id.as_str(), a.action.output_dependencies().len())).collect();
+        let mut consumers = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+        for action in &self.actions {
+            for source in action.action.output_dependencies() {
+                consumers.entry(source).or_default().push(action.id.as_str());
+            }
+        }
+        let mut ready: Vec<_> = remaining.iter().filter(|(_, n)| **n == 0).map(|(id,_)| *id).collect();
+        let mut visited = 0;
+        while let Some(id) = ready.pop() {
+            visited += 1;
+            for consumer in consumers.get(id).into_iter().flatten() {
+                let count = remaining.get_mut(consumer).ok_or_else(|| anyhow::anyhow!("Missing output dependency"))?;
+                *count -= 1;
+                if *count == 0 { ready.push(consumer); }
+            }
+        }
+        ensure!(visited == self.actions.len(), "Cyclic workflow output dependencies");
         Ok(())
     }
 }
@@ -1222,5 +1253,20 @@ mod workflow_validation_regressions {
             panic!("layout expected")
         };
         assert!(selection.outputs.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod dependency_graph_tests {
+    use super::*;
+    #[test]
+    fn cyclic_dependencies_rejected_but_acyclic_workflow_only_actions_can_be_edited() {
+        let action = |id:&str, target:&str| ActionSpec {id:id.into(),name:id.into(),action:Action::Focus {
+            window:WindowTarget::Output(target.into()),toggle:false,placement:None }};
+        let mut s = Settings {actions:vec![action("one","two"), action("two","one")], ..Settings::default()};
+        assert!(s.validate().is_err());
+        s.actions[1].action = Action::Focus {window:WindowTarget::Foreground,toggle:false,placement:None};
+        assert!(s.validate().is_ok());
+        assert!(s.actions[0].action.requires_workflow());
     }
 }

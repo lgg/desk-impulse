@@ -750,10 +750,16 @@ impl Windows {
                 // Custom argument lists are preserved, but reuse still needs
                 // the same exact package identity as a default launch.
                 let recipe = crate::terminal_recipe::Recipe::resolve(executable, &[]);
-                ensure!(
-                    !crate::terminal::default_recipe(executable, &[]) || recipe.is_some(),
-                    "Windows Terminal alias or registered package could not be verified"
-                );
+                let bare_alias = matches!(executable.to_ascii_lowercase().as_str(), "wt" | "wt.exe");
+                ensure!(!bare_alias || recipe.is_some(),
+                    "Windows Terminal alias could not be verified");
+                // Unpackaged Terminal is a direct launch, not a cooperative
+                // registered recipe. Never guess a host from a bare basename.
+                let direct_terminal = recipe.is_none() && basename(executable) == "windowsterminal.exe";
+                let direct_path = if direct_terminal {
+                    let resolved = win::resolve_executable(executable)?;
+                    resolved.is_absolute().then(|| resolved.to_string_lossy().into_owned())
+                } else { None };
                 ensure!(
                     recipe
                         .as_ref()
@@ -767,6 +773,7 @@ impl Windows {
                         Some(recipe) => {
                             w.elevated == Some(*elevated) && recipe.matches_host(&w.executable)
                         }
+                        None if direct_terminal => direct_path.as_ref().is_some_and(|path| matches(w, path, *elevated)),
                         None => matches(w, executable, *elevated),
                     });
                     if let Some(w) = found {
@@ -826,9 +833,16 @@ impl Windows {
                         Ok(window)
                     }),
                     (None, Some(process)) => {
-                        let expected = recipe
-                            .as_ref()
-                            .map_or(executable.as_str(), |recipe| recipe.host_image());
+                        let actual_image = if direct_terminal {
+                            win::process_image(process.handle())
+                        } else { None };
+                        let expected = recipe.as_ref().map_or_else(
+                            || actual_image.as_deref().or(direct_path.as_deref()).unwrap_or(executable),
+                            |recipe| recipe.host_image());
+                        if direct_terminal {
+                            ensure!(actual_image.as_ref().is_some_and(|image| basename(image) == "windowsterminal.exe"),
+                                "Direct Terminal process image could not be verified");
+                        }
                         correlate(&before, &process, expected, *elevated, c).and_then(|window| {
                             ensure!(
                                 recipe

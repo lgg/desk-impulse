@@ -18,6 +18,18 @@ impl std::fmt::Display for UnsupportedSchema {
     }
 }
 impl std::error::Error for UnsupportedSchema {}
+
+#[derive(Debug)]
+struct IncompatibleSettings(String);
+impl std::fmt::Display for IncompatibleSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Settings are incompatible: {}. Original and backup preserved. Copy both files before repairing invalid fields or workflow references with a compatible version; restart after repair.", self.0)
+    }
+}
+impl std::error::Error for IncompatibleSettings {}
+fn incompatible(error: &anyhow::Error) -> bool {
+    error.is::<UnsupportedSchema>() || error.is::<IncompatibleSettings>()
+}
 fn read_bytes(path: &Path) -> Result<Vec<u8>> {
     use std::io::Read;
     let file = fs::File::open(path)?;
@@ -44,7 +56,7 @@ fn not_found(e: &anyhow::Error) -> bool {
 pub fn load(path: &Path) -> Result<(Settings, bool)> {
     match read(path) {
         Ok(s) => Ok((s, false)),
-        Err(primary) if primary.is::<UnsupportedSchema>() => Err(primary),
+        Err(primary) if incompatible(&primary) => Err(primary),
         Err(primary) => match read(&backup_path(path)) {
             Ok(s) => Ok((s, true)),
             Err(backup) if not_found(&primary) && not_found(&backup) => {
@@ -108,7 +120,7 @@ pub fn save(path: &Path, s: &Settings, replace: impl Fn(&Path, &Path) -> Result<
     let previous = match previous {
         Some(bytes) => match decode(&bytes) {
             Ok(_) => Some(bytes),
-            Err(e) if e.is::<UnsupportedSchema>() => return Err(e),
+            Err(e) if incompatible(&e) => return Err(e),
             Err(_) => None,
         },
         None => None,
@@ -116,7 +128,7 @@ pub fn save(path: &Path, s: &Settings, replace: impl Fn(&Path, &Path) -> Result<
     let b = backup_path(path);
     match read_bytes(&b) {
         Ok(bytes) => match decode(&bytes) {
-            Err(e) if e.is::<UnsupportedSchema>() => return Err(e),
+            Err(e) if incompatible(&e) => return Err(e),
             _ => {}
         },
         Err(e) if not_found(&e) => {}
@@ -170,7 +182,7 @@ pub fn decode(bytes: &[u8]) -> Result<Settings> {
     let version = value
         .get("schema")
         .and_then(|v| v.as_u64())
-        .ok_or_else(|| anyhow::anyhow!("Settings schema required"))?;
+        .ok_or_else(|| IncompatibleSettings("Settings schema required".into()))?;
     if version == 0 {
         let obj = value
             .as_object_mut()
@@ -190,8 +202,11 @@ pub fn decode(bytes: &[u8]) -> Result<Settings> {
             return Err(UnsupportedSchema(version).into());
         }
     }
-    let s: Settings = serde_json::from_value(value).context("Invalid settings fields")?;
-    s.validate()?;
+    // A parseable document with unsupported fields or semantics is not
+    // corruption. Never silently recover an older backup over these bytes.
+    let s: Settings = serde_json::from_value(value)
+        .map_err(|_| IncompatibleSettings("Invalid or unsupported settings fields".into()))?;
+    s.validate().map_err(|error| IncompatibleSettings(error.to_string()))?;
     Ok(s)
 }
 #[cfg(test)]
@@ -398,6 +413,36 @@ mod export_tests {
         assert!(!target.exists());
         assert_eq!(fs::read(backup_path(&target)).unwrap(), future);
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+    use crate::*;
+    #[test]
+    fn formerly_accepted_workflow_never_falls_back_or_overwrites_either_file() {
+        let root = std::env::temp_dir().join(format!("deskimpulse-compat-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.json");
+        let focus = |id: &str, window| ActionSpec { id:id.into(), name:id.into(), action:Action::Focus { window, toggle:false, placement:None } };
+        let step = |id: &str| Step { action:id.into(), condition:Condition::Always, continue_on_error:false, timeout_ms:1000 };
+        let old = Settings { actions: vec![focus("producer", WindowTarget::Foreground), focus("consumer", WindowTarget::Output("producer".into())),
+            ActionSpec { id:"flow".into(), name:"flow".into(), action:Action::Workflow {steps:vec![step("consumer"),step("producer")]} }], ..Settings::default() };
+        let primary = serde_json::to_vec(&old).unwrap();
+        let backup = serde_json::to_vec(&Settings::default()).unwrap();
+        fs::write(&path, &primary).unwrap();
+        fs::write(backup_path(&path), &backup).unwrap();
+        assert!(load(&path).unwrap_err().is::<IncompatibleSettings>());
+        assert!(save(&path, &Settings::default(), |_,_| panic!("must not replace")).unwrap_err().is::<IncompatibleSettings>());
+        assert_eq!(fs::read(&path).unwrap(),primary);
+        assert_eq!(fs::read(backup_path(&path)).unwrap(),backup);
+        fs::write(&path,&backup).unwrap();
+        fs::write(backup_path(&path),&primary).unwrap();
+        assert!(save(&path,&Settings::default(),|_,_|panic!("must not replace backup")).is_err());
+        assert_eq!(fs::read(backup_path(&path)).unwrap(),primary);
         fs::remove_dir_all(root).unwrap();
     }
 }
