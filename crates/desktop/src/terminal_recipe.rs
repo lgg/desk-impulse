@@ -39,7 +39,9 @@ fn same_path(a: &Path, b: &Path) -> bool {
         _ => (std::path::absolute(a), std::path::absolute(b)),
     };
     match pair {
-        (Ok(a), Ok(b)) => a.as_os_str().to_string_lossy()
+        (Ok(a), Ok(b)) => a
+            .as_os_str()
+            .to_string_lossy()
             .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()),
         _ => false,
     }
@@ -54,7 +56,8 @@ fn standard_alias() -> Option<PathBuf> {
     let file = fs::OpenOptions::new()
         .access_mode(0x80)
         .custom_flags(0x0020_0000)
-        .open(&path).ok()?;
+        .open(&path)
+        .ok()?;
     let mut tag = [0u32; 2];
     let ok = unsafe {
         GetFileInformationByHandleEx(file.as_raw_handle(), 9, tag.as_mut_ptr().cast(), 8)
@@ -82,7 +85,10 @@ fn package_string(mut query: impl FnMut(*mut u32, *mut u16) -> u32) -> Option<St
 
 fn package_family_for_image(path: &Path) -> Option<String> {
     if !path.is_absolute()
-        || !path.file_name()?.to_str()?.eq_ignore_ascii_case("WindowsTerminal.exe")
+        || !path
+            .file_name()?
+            .to_str()?
+            .eq_ignore_ascii_case("WindowsTerminal.exe")
     {
         return None;
     }
@@ -93,7 +99,10 @@ fn package_family_for_image(path: &Path) -> Option<String> {
     let family = package_string(|len, output| unsafe {
         PackageFamilyNameFromFullName(full.as_ptr(), len, output)
     })?;
-    if !FAMILIES.iter().any(|known| family.eq_ignore_ascii_case(known)) {
+    if !FAMILIES
+        .iter()
+        .any(|known| family.eq_ignore_ascii_case(known))
+    {
         return None;
     }
     let registered = package_string(|len, output| unsafe {
@@ -127,14 +136,22 @@ impl Recipe {
         if let Some(family) = package_family_for_image(&resolved) {
             return Some(Self {
                 executable: resolved.to_str()?.to_owned(),
-                host: Host::Package { image: resolved, family },
+                host: Host::Package {
+                    image: resolved,
+                    family,
+                },
             });
         }
         let alias = standard_alias()?;
         if (resolved.is_absolute() && same_path(&resolved, &alias))
-            || (!explicit && !resolved.is_absolute() && crate::terminal::default_recipe(executable, args))
+            || (!explicit
+                && !resolved.is_absolute()
+                && crate::terminal::default_recipe(executable, args))
         {
-            return Some(Self { executable: alias.to_str()?.to_owned(), host: Host::Alias });
+            return Some(Self {
+                executable: alias.to_str()?.to_owned(),
+                host: Host::Alias,
+            });
         }
         None
     }
@@ -143,8 +160,11 @@ impl Recipe {
         let path = Path::new(image);
         match &self.host {
             Host::Alias => package_family_for_image(path).is_some(),
-            Host::Package { image, family } => same_path(path, image)
-                && package_family_for_image(path).is_some_and(|actual| actual.eq_ignore_ascii_case(family)),
+            Host::Package { image, family } => {
+                same_path(path, image)
+                    && package_family_for_image(path)
+                        .is_some_and(|actual| actual.eq_ignore_ascii_case(family))
+            }
         }
     }
 
@@ -152,7 +172,8 @@ impl Recipe {
         if elevated {
             return Ok(true);
         }
-        let root = local_appdata().ok_or_else(|| anyhow!("Terminal profile location unavailable"))?;
+        let root =
+            local_appdata().ok_or_else(|| anyhow!("Terminal profile location unavailable"))?;
         let families: Vec<&str> = match &self.host {
             Host::Alias => FAMILIES.to_vec(),
             Host::Package { family, .. } => vec![family.as_str()],
@@ -160,7 +181,10 @@ impl Recipe {
         // The alias can refer to stable or preview. Refuse a known conflicting
         // profile before launching rather than editing the user's settings.
         for family in families {
-            let path = root.join("Packages").join(family).join(r"LocalState\settings.json");
+            let path = root
+                .join("Packages")
+                .join(family)
+                .join(r"LocalState\settings.json");
             if let Some(settings) = read_settings(&path)? {
                 if default_profile_elevates(&settings)? {
                     return Ok(false);
@@ -179,7 +203,10 @@ fn read_settings(path: &Path) -> Result<Option<Value>> {
     };
     let mut bytes = Vec::new();
     file.take(MAX_SETTINGS + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= MAX_SETTINGS, "Terminal settings exceed inspection limit");
+    ensure!(
+        bytes.len() as u64 <= MAX_SETTINGS,
+        "Terminal settings exceed inspection limit"
+    );
     Ok(Some(parse_jsonc(&bytes)?))
 }
 
@@ -246,7 +273,10 @@ fn parse_jsonc(bytes: &[u8]) -> Result<Value> {
             result.push(ch);
             i += 1;
         } else if ch == b',' {
-            let next = clean[i + 1..].iter().copied().find(|b| !b.is_ascii_whitespace());
+            let next = clean[i + 1..]
+                .iter()
+                .copied()
+                .find(|b| !b.is_ascii_whitespace());
             if !matches!(next, Some(b'}' | b']')) {
                 result.push(ch);
             }
@@ -268,17 +298,33 @@ fn elevation(value: Option<&Value>) -> Result<Option<bool>> {
 fn default_profile_elevates(settings: &Value) -> Result<bool> {
     ensure!(settings.is_object(), "Invalid Terminal settings root");
     let profiles = settings.get("profiles");
-    let defaults = elevation(profiles.and_then(|p| p.get("defaults")).and_then(|d| d.get("elevate")))?
-        .unwrap_or(false);
+    let defaults = elevation(
+        profiles
+            .and_then(|p| p.get("defaults"))
+            .and_then(|d| d.get("elevate")),
+    )?
+    .unwrap_or(false);
     let default = settings.get("defaultProfile").and_then(Value::as_str);
-    let list = profiles.and_then(|p| p.get("list").or_else(|| p.as_array().map(|_| p)))
+    let list = profiles
+        .and_then(|p| p.get("list").or_else(|| p.as_array().map(|_| p)))
         .and_then(Value::as_array);
-    let Some(default) = default else { return Ok(defaults); };
-    let Some(list) = list else { return Ok(defaults); };
-    let matches: Vec<_> = list.iter().filter(|profile| {
-        ["guid", "name"].iter().any(|key| profile.get(key).and_then(Value::as_str)
-            .is_some_and(|value| value.eq_ignore_ascii_case(default)))
-    }).collect();
+    let Some(default) = default else {
+        return Ok(defaults);
+    };
+    let Some(list) = list else {
+        return Ok(defaults);
+    };
+    let matches: Vec<_> = list
+        .iter()
+        .filter(|profile| {
+            ["guid", "name"].iter().any(|key| {
+                profile
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| value.eq_ignore_ascii_case(default))
+            })
+        })
+        .collect();
     ensure!(matches.len() <= 1, "Ambiguous Terminal default profile");
     Ok(match matches.first() {
         Some(profile) => elevation(profile.get("elevate"))?.unwrap_or(defaults),
@@ -293,24 +339,43 @@ mod tests {
 
     #[test]
     fn jsonc_preserves_shell_paths_and_literal_comment_markers() {
-        let settings = parse_jsonc(br#"{
+        let settings = parse_jsonc(
+            br#"{
             // settings
             "defaultProfile": "PowerShell",
             "profiles": {"defaults": {"elevate": true,}, "list": [
                 {"name":"PowerShell","elevate":false,"commandline":"https://example.com/a/*b*/",},
             ],},
-        }"#).unwrap();
-        assert_eq!(settings["profiles"]["list"][0]["commandline"], "https://example.com/a/*b*/");
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            settings["profiles"]["list"][0]["commandline"],
+            "https://example.com/a/*b*/"
+        );
         assert!(!default_profile_elevates(&settings).unwrap());
         assert!(parse_jsonc(b"{/*").is_err());
     }
     #[test]
     fn default_profile_conflict_respects_defaults_and_explicit_override() {
-        assert!(default_profile_elevates(&json!({"profiles":{"defaults":{"elevate":true}}})).unwrap());
-        assert!(default_profile_elevates(&json!({"defaultProfile":"{A}","profiles":{"list":[{"guid":"{a}","elevate":true}]}})).unwrap());
-        assert!(!default_profile_elevates(&json!({"defaultProfile":"{A}","profiles":{"list":[{"guid":"{b}","elevate":true}]}})).unwrap());
-        assert!(default_profile_elevates(&json!({"defaultProfile":"a","profiles":{"list":[{"name":"a"},{"name":"A"}]}})).is_err());
-        assert!(default_profile_elevates(&json!({"profiles":{"defaults":{"elevate":"yes"}}})).is_err());
+        assert!(
+            default_profile_elevates(&json!({"profiles":{"defaults":{"elevate":true}}})).unwrap()
+        );
+        assert!(default_profile_elevates(
+            &json!({"defaultProfile":"{A}","profiles":{"list":[{"guid":"{a}","elevate":true}]}})
+        )
+        .unwrap());
+        assert!(!default_profile_elevates(
+            &json!({"defaultProfile":"{A}","profiles":{"list":[{"guid":"{b}","elevate":true}]}})
+        )
+        .unwrap());
+        assert!(default_profile_elevates(
+            &json!({"defaultProfile":"a","profiles":{"list":[{"name":"a"},{"name":"A"}]}})
+        )
+        .is_err());
+        assert!(
+            default_profile_elevates(&json!({"profiles":{"defaults":{"elevate":"yes"}}})).is_err()
+        );
     }
     #[test]
     fn unknown_explicit_path_does_not_get_terminal_arguments() {

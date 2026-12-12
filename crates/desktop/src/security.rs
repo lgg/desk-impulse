@@ -63,9 +63,8 @@ fn authorized_context(a: &Context, b: &Context) -> bool {
 }
 
 fn open_process(pid: u32) -> Result<Owned> {
-    let process = Owned(unsafe {
-        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid)
-    });
+    let process =
+        Owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) });
     ensure!(process.0 != 0, "Process security identity unavailable");
     Ok(process)
 }
@@ -79,7 +78,13 @@ fn token_field(token: Handle, class: u32) -> Result<u32> {
     let mut needed = 0;
     // SAFETY: the OS writes at most the supplied four-byte field.
     let ok = unsafe {
-        GetTokenInformation(token, class, (&mut field as *mut u32).cast(), 4, &mut needed)
+        GetTokenInformation(
+            token,
+            class,
+            (&mut field as *mut u32).cast(),
+            4,
+            &mut needed,
+        )
     };
     ensure!(ok != 0 && needed == 4, "Token field unavailable");
     Ok(field)
@@ -91,13 +96,22 @@ fn token_sid(token: Handle, class: u32) -> Result<Vec<u8>> {
     unsafe {
         GetTokenInformation(token, class, std::ptr::null_mut(), 0, &mut needed);
     }
-    ensure!((16..=65536).contains(&needed), "Invalid token SID buffer size");
+    ensure!(
+        (16..=65536).contains(&needed),
+        "Invalid token SID buffer size"
+    );
     let mut buffer = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
     let capacity = (buffer.len() * std::mem::size_of::<usize>()) as u32;
     // SAFETY: the aligned buffer is writable for capacity bytes. Both supported
     // token structures start with a SID pointer into that buffer.
     let ok = unsafe {
-        GetTokenInformation(token, class, buffer.as_mut_ptr().cast(), capacity, &mut needed)
+        GetTokenInformation(
+            token,
+            class,
+            buffer.as_mut_ptr().cast(),
+            capacity,
+            &mut needed,
+        )
     };
     ensure!(ok != 0 && needed <= capacity, "Token SID unavailable");
     let start = buffer.as_ptr() as usize;
@@ -136,9 +150,18 @@ fn linked_normal_context(token: Handle) -> Result<Context> {
     let size = std::mem::size_of::<Handle>() as u32;
     // SAFETY: TOKEN_LINKED_TOKEN consists of a single returned token handle.
     let ok = unsafe {
-        GetTokenInformation(token, 19, (&mut linked as *mut Handle).cast(), size, &mut needed)
+        GetTokenInformation(
+            token,
+            19,
+            (&mut linked as *mut Handle).cast(),
+            size,
+            &mut needed,
+        )
     };
-    ensure!(ok != 0 && needed == size && linked != 0, "Linked UAC token unavailable");
+    ensure!(
+        ok != 0 && needed == size && linked != 0,
+        "Linked UAC token unavailable"
+    );
     token_context(Owned(linked).0)
 }
 
@@ -161,10 +184,11 @@ fn authentication_id(token: Handle) -> Result<u64> {
     // TOKEN_STATISTICS starts with TokenId and AuthenticationId, both LUIDs.
     let mut stats = [0u64; 8];
     let mut needed = 0;
-    let ok = unsafe {
-        GetTokenInformation(token, 10, stats.as_mut_ptr().cast(), 64, &mut needed)
-    };
-    ensure!(ok != 0 && (16..=64).contains(&needed), "Token logon identity unavailable");
+    let ok = unsafe { GetTokenInformation(token, 10, stats.as_mut_ptr().cast(), 64, &mut needed) };
+    ensure!(
+        ok != 0 && (16..=64).contains(&needed),
+        "Token logon identity unavailable"
+    );
     Ok(stats[1])
 }
 
@@ -226,8 +250,8 @@ pub fn verify_terminal_peer(socket: &desk_impulse::pipe::Stream, elevated: bool)
     let own = open_process(std::process::id())?;
     let peer = open_process(pid)?;
     let expected = std::env::current_exe()?.with_file_name(crate::terminal_protocol::PROBE_NAME);
-    let image = win::process_image(peer.0)
-        .ok_or_else(|| anyhow!("Terminal helper image unavailable"))?;
+    let image =
+        win::process_image(peer.0).ok_or_else(|| anyhow!("Terminal helper image unavailable"))?;
     let primary = context(&peer)?;
     let effective = effective_pipe_context(socket)?;
     ensure!(
@@ -247,7 +271,9 @@ pub fn verify_terminal_peer(socket: &desk_impulse::pipe::Stream, elevated: bool)
 pub fn local_pipe_acl() -> Result<String> {
     let own = context(&open_process(std::process::id())?)?;
     let sid = &own.user;
-    let authority = sid[2..8].iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b));
+    let authority = sid[2..8]
+        .iter()
+        .fold(0u64, |acc, &b| (acc << 8) | u64::from(b));
     let mut text = format!("S-1-{authority}");
     for part in sid[8..].chunks_exact(4) {
         text.push_str(&format!("-{}", u32::from_le_bytes(part.try_into()?)));
@@ -258,20 +284,31 @@ pub fn local_pipe_acl() -> Result<String> {
 }
 
 fn effective_pipe_context(pipe: &desk_impulse::pipe::Stream) -> Result<Context> {
-    ensure!(pipe.is_server(), "Only a server can inspect the client token");
+    ensure!(
+        pipe.is_server(),
+        "Only a server can inspect the client token"
+    );
     // Impersonation must follow a successful read from this exact pipe.
     // The client requested identification-level SQOS.
-    ensure!(unsafe { ImpersonateNamedPipeClient(pipe.handle()) } != 0,
-        "Cannot identify local pipe client");
+    ensure!(
+        unsafe { ImpersonateNamedPipeClient(pipe.handle()) } != 0,
+        "Cannot identify local pipe client"
+    );
     let mut handle = 0;
     let opened = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut handle) };
     // Never return to application logic under a client token.
     if unsafe { RevertToSelf() } == 0 {
         std::process::abort();
     }
-    ensure!(opened != 0 && handle != 0, "Client effective token unavailable");
+    ensure!(
+        opened != 0 && handle != 0,
+        "Client effective token unavailable"
+    );
     let token = Owned(handle);
-    ensure!((1..=3).contains(&token_field(token.0, 9)?), "Anonymous pipe client");
+    ensure!(
+        (1..=3).contains(&token_field(token.0, 9)?),
+        "Anonymous pipe client"
+    );
     token_context(token.0)
 }
 
@@ -371,15 +408,16 @@ mod tests {
         peer.restricted = true;
         assert!(!authorized_probe_context(&own, &peer, true));
     }
-
-
 }
 
 #[cfg(test)]
 mod pipe_identity_tests {
     use super::*;
     use desk_impulse::pipe;
-    use std::{io::{Read, Write}, time::{Duration, Instant}};
+    use std::{
+        io::{Read, Write},
+        time::{Duration, Instant},
+    };
 
     #[test]
     fn actual_pipe_effective_token_and_server_birth_are_verified() {
@@ -407,7 +445,10 @@ mod pipe_identity_tests {
 mod pipe_lifecycle_tests {
     use super::*;
     use desk_impulse::pipe;
-    use std::{io::{Read, Write}, time::{Duration, Instant}};
+    use std::{
+        io::{Read, Write},
+        time::{Duration, Instant},
+    };
 
     #[test]
     fn idle_accept_and_read_cancel_without_destroying_connection() {
@@ -415,13 +456,19 @@ mod pipe_lifecycle_tests {
         let acl = local_pipe_acl().unwrap();
         let mut listener = pipe::Listener::bind(&nonce, acl.clone()).unwrap();
         assert!(pipe::Listener::bind(&nonce, acl).is_err());
-        assert!(listener.accept_for(Duration::from_millis(20)).unwrap().is_none());
+        assert!(listener
+            .accept_for(Duration::from_millis(20))
+            .unwrap()
+            .is_none());
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut client = pipe::connect(&nonce, deadline).unwrap();
         let mut server = listener.accept(deadline).unwrap();
         server.set_read_timeout(Duration::from_millis(20));
         let mut byte = [0];
-        assert_eq!(server.read(&mut byte).unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(
+            server.read(&mut byte).unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
         client.write_all(b"x").unwrap();
         server.set_read_timeout(Duration::from_secs(1));
         server.read_exact(&mut byte).unwrap();

@@ -39,7 +39,13 @@ struct Overlapped {
 }
 impl Overlapped {
     fn new(event: Handle) -> Self {
-        Self { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event }
+        Self {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            event,
+        }
     }
 }
 #[link(name = "kernel32")]
@@ -80,9 +86,19 @@ extern "system" {
         written: *mut u32,
         overlapped: *mut Overlapped,
     ) -> i32;
-    fn CreateEventW(attributes: *const c_void, manual: i32, initial: i32, name: *const u16) -> Handle;
+    fn CreateEventW(
+        attributes: *const c_void,
+        manual: i32,
+        initial: i32,
+        name: *const u16,
+    ) -> Handle;
     fn WaitForSingleObject(handle: Handle, timeout: u32) -> u32;
-    fn GetOverlappedResult(handle: Handle, overlapped: *mut Overlapped, transferred: *mut u32, wait: i32) -> i32;
+    fn GetOverlappedResult(
+        handle: Handle,
+        overlapped: *mut Overlapped,
+        transferred: *mut u32,
+        wait: i32,
+    ) -> i32;
     fn CancelIoEx(handle: Handle, overlapped: *mut Overlapped) -> i32;
     fn CloseHandle(handle: Handle) -> i32;
     fn LocalFree(handle: *mut c_void) -> *mut c_void;
@@ -135,7 +151,10 @@ fn create_instance(name: &[u16], sddl: &str, first: bool) -> Result<Owned> {
     // SAFETY: terminated text and writable descriptor pointer; Win32 owns allocation.
     let ok = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            text.as_ptr(), 1, &mut descriptor, std::ptr::null_mut(),
+            text.as_ptr(),
+            1,
+            &mut descriptor,
+            std::ptr::null_mut(),
         )
     };
     if ok == 0 {
@@ -171,9 +190,7 @@ fn wait_ms(duration: Duration) -> u32 {
 fn complete(handle: Handle, operation: &mut Overlapped, wait: bool) -> io::Result<u32> {
     let mut count = 0;
     // SAFETY: the pending operation and its event/buffer are still alive.
-    let ok = unsafe {
-        GetOverlappedResult(handle, operation, &mut count, i32::from(wait))
-    };
+    let ok = unsafe { GetOverlappedResult(handle, operation, &mut count, i32::from(wait)) };
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -209,13 +226,22 @@ impl Pending {
                 _ => return Err(error),
             }
         };
-        Ok(Self { handle: Some(handle), signal: signal, operation, active })
+        Ok(Self {
+            handle: Some(handle),
+            signal: signal,
+            operation,
+            active,
+        })
     }
     fn ready(&mut self, timeout: Duration) -> io::Result<bool> {
         if !self.active {
             return Ok(true);
         }
-        let handle = self.handle.as_ref().ok_or_else(|| io::Error::other("Pending pipe missing"))?.0;
+        let handle = self
+            .handle
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Pending pipe missing"))?
+            .0;
         // SAFETY: event remains owned while the connection operation is active.
         match unsafe { WaitForSingleObject(self.signal.0, wait_ms(timeout)) } {
             WAIT_TIMEOUT => Ok(false),
@@ -248,14 +274,23 @@ impl Listener {
     pub fn bind(nonce: &str, sddl: String) -> Result<Self> {
         let name = pipe_name(nonce)?;
         let pending = Pending::new(create_instance(&name, &sddl, true)?)?;
-        Ok(Self { name, sddl, pending })
+        Ok(Self {
+            name,
+            sddl,
+            pending,
+        })
     }
 
     pub fn accept_for(&mut self, timeout: Duration) -> Result<Option<Stream>> {
         match self.pending.ready(timeout) {
             Ok(false) => return Ok(None),
             Ok(true) => {}
-            Err(error) if matches!(error.raw_os_error(), Some(BROKEN_PIPE | NO_DATA | NOT_CONNECTED)) => {
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(BROKEN_PIPE | NO_DATA | NOT_CONNECTED)
+                ) =>
+            {
                 self.pending = Pending::new(create_instance(&self.name, &self.sddl, false)?)?;
                 return Ok(None);
             }
@@ -264,7 +299,10 @@ impl Listener {
         // Keep an instance alive while opening the next one: no unowned name gap.
         let next = Pending::new(create_instance(&self.name, &self.sddl, false)?)?;
         let mut accepted = std::mem::replace(&mut self.pending, next);
-        let handle = accepted.handle.take().ok_or_else(|| io::Error::other("Accepted pipe missing"))?;
+        let handle = accepted
+            .handle
+            .take()
+            .ok_or_else(|| io::Error::other("Accepted pipe missing"))?;
         Ok(Some(Stream::new(handle, true)))
     }
 
@@ -324,7 +362,10 @@ impl Stream {
 pub fn connect(nonce: &str, deadline: Instant) -> Result<Stream> {
     let name = pipe_name(nonce)?;
     loop {
-        ensure!(Instant::now() < deadline, "Local pipe connection deadline expired");
+        ensure!(
+            Instant::now() < deadline,
+            "Local pipe connection deadline expired"
+        );
         // Identification-level, dynamic SQOS. Explicit data/attribute rights
         // avoid accidentally granting FILE_CREATE_PIPE_INSTANCE.
         let handle = unsafe {
@@ -391,9 +432,22 @@ impl Read for Stream {
         // SAFETY: perform_io drains the operation before returning, while the
         // caller's writable buffer and the owned handle are still valid.
         match perform_io(self.handle.0, self.read_timeout, |operation| unsafe {
-            ReadFile(self.handle.0, buffer.as_mut_ptr().cast(), size, std::ptr::null_mut(), operation)
+            ReadFile(
+                self.handle.0,
+                buffer.as_mut_ptr().cast(),
+                size,
+                std::ptr::null_mut(),
+                operation,
+            )
         }) {
-            Err(error) if matches!(error.raw_os_error(), Some(BROKEN_PIPE | NO_DATA | NOT_CONNECTED)) => Ok(0),
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(BROKEN_PIPE | NO_DATA | NOT_CONNECTED)
+                ) =>
+            {
+                Ok(0)
+            }
             result => result,
         }
     }
@@ -407,7 +461,13 @@ impl Write for Stream {
         // SAFETY: perform_io drains the operation before returning, while the
         // caller's buffer and the owned handle are still valid.
         perform_io(self.handle.0, self.write_timeout, |operation| unsafe {
-            WriteFile(self.handle.0, buffer.as_ptr().cast(), size, std::ptr::null_mut(), operation)
+            WriteFile(
+                self.handle.0,
+                buffer.as_ptr().cast(),
+                size,
+                std::ptr::null_mut(),
+                operation,
+            )
         })
     }
     fn flush(&mut self) -> io::Result<()> {

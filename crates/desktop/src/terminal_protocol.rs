@@ -36,16 +36,38 @@ pub struct Receipt {
 mod tests {
     use super::*;
     fn tab(title: &str, selected: bool) -> TabObservation {
-        TabObservation { title: title.into(), selected }
+        TabObservation {
+            title: title.into(),
+            selected,
+        }
     }
     #[test]
     fn only_a_selected_first_tab_and_unique_second_probe_are_accepted() {
         let marker = "probe-nonce";
-        assert!(selected_user_tab(&[tab("PowerShell", true), tab(marker, false)], marker));
+        assert!(selected_user_tab(
+            &[tab("PowerShell", true), tab(marker, false)],
+            marker
+        ));
         assert!(!selected_user_tab(&[tab(marker, true)], marker));
-        assert!(!selected_user_tab(&[tab("PowerShell", false), tab(marker, true)], marker));
-        assert!(!selected_user_tab(&[tab(marker, true), tab(marker, false)], marker));
-        assert!(!selected_user_tab(&[tab("PowerShell", true), tab("unrelated", false)], marker));
-        assert!(!selected_user_tab(&[tab("PowerShell", true), tab(marker, false), tab("other", false)], marker));
+        assert!(!selected_user_tab(
+            &[tab("PowerShell", false), tab(marker, true)],
+            marker
+        ));
+        assert!(!selected_user_tab(
+            &[tab(marker, true), tab(marker, false)],
+            marker
+        ));
+        assert!(!selected_user_tab(
+            &[tab("PowerShell", true), tab("unrelated", false)],
+            marker
+        ));
+        assert!(!selected_user_tab(
+            &[
+                tab("PowerShell", true),
+                tab(marker, false),
+                tab("other", false)
+            ],
+            marker
+        ));
     }
 }
