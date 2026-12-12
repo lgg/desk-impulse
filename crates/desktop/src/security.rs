@@ -482,8 +482,11 @@ mod pipe_lifecycle_tests {
 #[cfg(test)]
 mod churn_tests {
     use super::*;
-    use desk_impulse::pipe::{Listener, connect};
-    use std::{io::{Read, Write}, time::{Duration, Instant}};
+    use desk_impulse::pipe::{connect, Listener};
+    use std::{
+        io::{Read, Write},
+        time::{Duration, Instant},
+    };
     #[test]
     fn repeated_disconnected_clients_do_not_stop_listener() {
         let nonce = crate::bridge::token().unwrap();

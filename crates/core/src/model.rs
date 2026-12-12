@@ -517,7 +517,10 @@ fn validate_window_target(target: &WindowTarget, settings: &Settings) -> Result<
             "Select a durable window"
         ),
         WindowTarget::Output(id) => ensure!(
-            settings.actions.iter().any(|a| &a.id == id && a.action.produces_native_window()),
+            settings
+                .actions
+                .iter()
+                .any(|a| &a.id == id && a.action.produces_native_window()),
             "Workflow output must come from a native-window producing action"
         ),
         _ => {}
@@ -529,15 +532,28 @@ impl Action {
         matches!(self, Self::Launch { .. } | Self::Focus { .. })
     }
     fn produces_layout_windows(&self) -> bool {
-        self.produces_native_window() || matches!(self,
-            Self::Arrange { .. } | Self::Transfer { .. } | Self::Swap { .. } | Self::Browser { system: false, .. })
+        self.produces_native_window()
+            || matches!(
+                self,
+                Self::Arrange { .. }
+                    | Self::Transfer { .. }
+                    | Self::Swap { .. }
+                    | Self::Browser { system: false, .. }
+            )
     }
     fn output_dependencies(&self) -> Vec<&str> {
         match self {
-            Self::Focus { window: WindowTarget::Output(id), .. }
-            | Self::Transfer { window: WindowTarget::Output(id), .. } => vec![id],
-            Self::Arrange { selection, .. } if selection.rule == Selection::WorkflowOutputs =>
-                selection.outputs.iter().map(String::as_str).collect(),
+            Self::Focus {
+                window: WindowTarget::Output(id),
+                ..
+            }
+            | Self::Transfer {
+                window: WindowTarget::Output(id),
+                ..
+            } => vec![id],
+            Self::Arrange { selection, .. } if selection.rule == Selection::WorkflowOutputs => {
+                selection.outputs.iter().map(String::as_str).collect()
+            }
             _ => vec![],
         }
     }
@@ -729,7 +745,9 @@ impl Settings {
                                 && selection
                                     .outputs
                                     .iter()
-                                    .all(|id| self.actions.iter().any(|a| &a.id == id && a.action.produces_layout_windows()))),
+                                    .all(|id| self.actions.iter().any(
+                                        |a| &a.id == id && a.action.produces_layout_windows()
+                                    ))),
                         "Workflow layout requires valid outputs"
                     );
                     ensure!(
@@ -803,8 +821,14 @@ impl Settings {
                         if let Condition::WindowExists(WindowTarget::Output(id)) = &step.condition {
                             ensure!(preceding.contains(id.as_str()), "Workflow condition references an output without a preceding producer");
                         }
-                        ensure!(target.action.output_dependencies().iter().all(|id| preceding.contains(id)),
-                            "Workflow action references an output without a preceding producer");
+                        ensure!(
+                            target
+                                .action
+                                .output_dependencies()
+                                .iter()
+                                .all(|id| preceding.contains(id)),
+                            "Workflow action references an output without a preceding producer"
+                        );
                         preceding.insert(step.action.as_str());
                     }
                 }
@@ -1117,36 +1141,86 @@ mod deletion_dependency_tests {
 mod workflow_validation_regressions {
     use super::*;
     fn action(id: &str, action: Action) -> ActionSpec {
-        ActionSpec { id: id.into(), name: id.into(), action }
+        ActionSpec {
+            id: id.into(),
+            name: id.into(),
+            action,
+        }
     }
     fn step(id: &str) -> Step {
-        Step { action: id.into(), condition: Condition::Always, continue_on_error: false, timeout_ms: 1000 }
+        Step {
+            action: id.into(),
+            condition: Condition::Always,
+            continue_on_error: false,
+            timeout_ms: 1000,
+        }
     }
     #[test]
     fn workflow_requires_earlier_compatible_producer() {
-        let mut s = Settings { actions: vec![
-            action("producer", Action::Focus { window: WindowTarget::Foreground, toggle: false, placement: None }),
-            action("consumer", Action::Focus { window: WindowTarget::Output("producer".into()), toggle: false, placement: None }),
-            action("flow", Action::Workflow { steps: vec![step("consumer"), step("producer")] }),
-        ], ..Settings::default() };
+        let mut s = Settings {
+            actions: vec![
+                action(
+                    "producer",
+                    Action::Focus {
+                        window: WindowTarget::Foreground,
+                        toggle: false,
+                        placement: None,
+                    },
+                ),
+                action(
+                    "consumer",
+                    Action::Focus {
+                        window: WindowTarget::Output("producer".into()),
+                        toggle: false,
+                        placement: None,
+                    },
+                ),
+                action(
+                    "flow",
+                    Action::Workflow {
+                        steps: vec![step("consumer"), step("producer")],
+                    },
+                ),
+            ],
+            ..Settings::default()
+        };
         assert!(s.validate().is_err());
-        s.actions[2].action = Action::Workflow { steps: vec![step("producer"), step("consumer")] };
+        s.actions[2].action = Action::Workflow {
+            steps: vec![step("producer"), step("consumer")],
+        };
         assert!(s.validate().is_ok());
         s.actions[0].action = Action::Undo;
         assert!(s.validate().is_err());
     }
     #[test]
     fn inactive_layout_refs_do_not_prevent_deletion() {
-        let mut s = Settings { actions: vec![
-            action("producer", Action::Undo),
-            action("layout", Action::Arrange {
-                selection: WindowSelection { rule: Selection::Recent, count: 1, executable_filter: String::new(), include_minimized: false, outputs: vec!["producer".into()] },
-                display: DisplayTarget::Primary, layout: Layout::Auto, gap: 0, padding: 0,
-            }),
-        ], ..Settings::default() };
+        let mut s = Settings {
+            actions: vec![
+                action("producer", Action::Undo),
+                action(
+                    "layout",
+                    Action::Arrange {
+                        selection: WindowSelection {
+                            rule: Selection::Recent,
+                            count: 1,
+                            executable_filter: String::new(),
+                            include_minimized: false,
+                            outputs: vec!["producer".into()],
+                        },
+                        display: DisplayTarget::Primary,
+                        layout: Layout::Auto,
+                        gap: 0,
+                        padding: 0,
+                    },
+                ),
+            ],
+            ..Settings::default()
+        };
         assert!(s.validate().is_ok());
         s.remove_action("producer").unwrap();
-        let Action::Arrange { selection, .. } = &s.actions[0].action else { panic!("layout expected") };
+        let Action::Arrange { selection, .. } = &s.actions[0].action else {
+            panic!("layout expected")
+        };
         assert!(selection.outputs.is_empty());
     }
 }

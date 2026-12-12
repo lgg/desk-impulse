@@ -219,7 +219,9 @@ impl Pending {
         let retry_until = Instant::now() + Duration::from_millis(100);
         let active = loop {
             let connected = unsafe { ConnectNamedPipe(handle.0, operation.as_mut()) };
-            if connected != 0 { break false; }
+            if connected != 0 {
+                break false;
+            }
             let error = io::Error::last_os_error();
             match error.raw_os_error() {
                 Some(IO_PENDING) => break true,
@@ -228,9 +230,16 @@ impl Pending {
                     let disconnected = unsafe { DisconnectNamedPipe(handle.0) };
                     if disconnected == 0 {
                         let error = io::Error::last_os_error();
-                        if !matches!(error.raw_os_error(), Some(NOT_CONNECTED | NO_DATA | BROKEN_PIPE)) { return Err(error); }
+                        if !matches!(
+                            error.raw_os_error(),
+                            Some(NOT_CONNECTED | NO_DATA | BROKEN_PIPE)
+                        ) {
+                            return Err(error);
+                        }
                     }
-                    if Instant::now() >= retry_until { return Err(io::Error::from_raw_os_error(NO_DATA)); }
+                    if Instant::now() >= retry_until {
+                        return Err(io::Error::from_raw_os_error(NO_DATA));
+                    }
                     operation = Box::new(Overlapped::new(signal.0));
                 }
                 _ => return Err(error),
@@ -303,7 +312,11 @@ impl Listener {
             {
                 match Pending::new(create_instance(&self.name, &self.sddl, false)?) {
                     Ok(next) => self.pending = next,
-                    Err(error) if matches!(error.raw_os_error(), Some(NO_DATA | BROKEN_PIPE | NOT_CONNECTED)) => {},
+                    Err(error)
+                        if matches!(
+                            error.raw_os_error(),
+                            Some(NO_DATA | BROKEN_PIPE | NOT_CONNECTED)
+                        ) => {}
                     Err(error) => return Err(error.into()),
                 }
                 return Ok(None);
@@ -313,7 +326,14 @@ impl Listener {
         // Keep an instance alive while opening the next one: no unowned name gap.
         let next = match Pending::new(create_instance(&self.name, &self.sddl, false)?) {
             Ok(next) => next,
-            Err(error) if matches!(error.raw_os_error(), Some(NO_DATA | BROKEN_PIPE | NOT_CONNECTED)) => return Ok(None),
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(NO_DATA | BROKEN_PIPE | NOT_CONNECTED)
+                ) =>
+            {
+                return Ok(None)
+            }
             Err(error) => return Err(error.into()),
         };
         let mut accepted = std::mem::replace(&mut self.pending, next);
@@ -500,7 +520,10 @@ mod early_disconnect_tests {
     use super::*;
     #[test]
     fn client_closes_before_connect_named_pipe_is_armed() {
-        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let nonce = format!("{:032x}{:032x}", unique, std::process::id());
         let name = pipe_name(&nonce).unwrap();
         // Test-only isolated endpoint: the runner's authenticated account
@@ -510,7 +533,11 @@ mod early_disconnect_tests {
         let deadline = Instant::now() + Duration::from_secs(3);
         drop(connect(&nonce, deadline).unwrap());
         let pending = Pending::new(handle).unwrap();
-        let mut listener = Listener { name, sddl: sddl.into(), pending };
+        let mut listener = Listener {
+            name,
+            sddl: sddl.into(),
+            pending,
+        };
         let mut client = connect(&nonce, deadline).unwrap();
         let mut server = listener.accept(deadline).unwrap();
         client.write_all(b"ok").unwrap();
