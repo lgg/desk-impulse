@@ -142,6 +142,12 @@ fn named(displays: &[Display], id: &str) -> Result<Display> {
     ensure!(ds.next().is_none(), "Display identity is ambiguous");
     Ok(d.clone())
 }
+fn captured_target(displays: &[Display], captured: Option<&Display>) -> Result<Display> {
+    let captured = captured.ok_or_else(|| anyhow!("Captured display unavailable or changed"))?;
+    let current = named(displays, &captured.id)?;
+    ensure!(&current == captured, "Captured display changed before action");
+    Ok(current)
+}
 fn target(
     displays: &[Display],
     t: &DisplayTarget,
@@ -150,20 +156,8 @@ fn target(
 ) -> Result<Display> {
     match t {
         DisplayTarget::Named(id) => named(displays, id),
-        DisplayTarget::Cursor => named(
-            displays,
-            &ctx.cursor_display
-                .as_ref()
-                .ok_or_else(|| anyhow!("Cursor display missing"))?
-                .id,
-        ),
-        DisplayTarget::Foreground => named(
-            displays,
-            &ctx.foreground_display
-                .as_ref()
-                .ok_or_else(|| anyhow!("Foreground display missing"))?
-                .id,
-        ),
+        DisplayTarget::Cursor => captured_target(displays, ctx.cursor_display.as_ref()),
+        DisplayTarget::Foreground => captured_target(displays, ctx.foreground_display.as_ref()),
         DisplayTarget::Existing => named(
             displays,
             &w.ok_or_else(|| anyhow!("Existing window required"))?
@@ -758,7 +752,7 @@ impl Windows {
                 let effect = win::focus(&w.id, *toggle, c)?;
                 if effect == win::FocusEffect::RestoredWithoutActivation {
                     interrupted(c)?;
-                    return Ok(focus_partial(&w, DiagnosticCode::WindowFailed));
+                    return Ok(focus_partial(&w, DiagnosticCode::WindowRestoredFocusUnverified));
                 }
                 if let Some(p) = existing_placement(placement.as_ref(), effect) {
                     if move_near(&w, p, ctx, c).is_err() {
@@ -813,7 +807,7 @@ impl Windows {
                         let effect = win::focus(&w.id, *mode == LaunchMode::Toggle, c)?;
                         if effect == win::FocusEffect::RestoredWithoutActivation {
                             interrupted(c)?;
-                            return Ok(focus_partial(w, DiagnosticCode::LaunchFocusUnverified));
+                            return Ok(focus_partial(w, DiagnosticCode::WindowRestoredFocusUnverified));
                         }
                         if let Some(p) = existing_placement(placement.as_ref(), effect) {
                             if move_near(w, p, ctx, c).is_err() {

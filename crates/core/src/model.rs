@@ -317,6 +317,7 @@ pub enum DiagnosticCode {
     WorkflowSkipped,
     WindowPlacementUnverified,
     LaunchFocusUnverified,
+    WindowRestoredFocusUnverified,
 }
 impl DiagnosticCode {
     fn public_message(self) -> &'static str {
@@ -358,6 +359,7 @@ impl DiagnosticCode {
             Self::WindowPlacementUnverified => {
                 "Window selected or launched; placement could not be verified"
             }
+            Self::WindowRestoredFocusUnverified => "Window restored; foreground activation could not be verified",
             Self::LaunchFocusUnverified => {
                 "Application launched; foreground activation could not be verified"
             }

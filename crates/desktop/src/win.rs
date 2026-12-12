@@ -603,6 +603,10 @@ fn complete_displays(completed: bool, list: Vec<Display>) -> Result<Vec<Display>
     );
     Ok(list)
 }
+static DISPLAY_SNAPSHOT: OnceLock<std::sync::RwLock<Option<std::sync::Arc<Vec<Display>>>>> = OnceLock::new();
+fn display_snapshot() -> Option<std::sync::Arc<Vec<Display>>> {
+    DISPLAY_SNAPSHOT.get_or_init(Default::default).try_read().ok()?.clone()
+}
 pub fn displays() -> Result<Vec<Display>> {
     struct Scan {
         paths: PhysicalPaths,
@@ -630,7 +634,11 @@ pub fn displays() -> Result<Vec<Display>> {
         before == physical_paths().ok(),
         "Active display paths changed during enumeration"
     );
-    complete_displays(completed != 0, scan.displays)
+    let complete = complete_displays(completed != 0, scan.displays)?;
+    if let Ok(mut cached) = DISPLAY_SNAPSHOT.get_or_init(Default::default).write() {
+        *cached = Some(std::sync::Arc::new(complete.clone()));
+    }
+    Ok(complete)
 }
 fn display_of_with(hwnd: Hwnd, paths: &PhysicalPaths) -> Option<Display> {
     if hwnd == 0 {
@@ -1963,9 +1971,29 @@ pub fn seed_foreground() {
     foreground_event(0, 3, unsafe { GetForegroundWindow() }, 0, 0, 0, 0);
 }
 
+fn captured_display(monitor: Handle, topology: &[Display]) -> Option<Display> {
+    if monitor == 0 { return None; }
+    let mut info: MonitorInfo = unsafe { std::mem::zeroed() };
+    info.size = std::mem::size_of::<MonitorInfo>() as u32;
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 { return None; }
+    let label = string(&info.device);
+    let mut matched = topology.iter().filter(|d| d.label == label
+        && d.area == Rect::from(info.monitor) && d.work == Rect::from(info.work)
+        && d.primary == (info.flags & 1 != 0) && !d.id.starts_with("session:"));
+    let chosen = matched.next()?;
+    matched.next().is_none().then(|| chosen.clone())
+}
+fn confirmed_capture(captured: Option<Display>, topology: Option<&[Display]>, current: &[Display]) -> Option<Display> {
+    let captured = captured?;
+    let topology = topology?;
+    (crate::backend::same_display_topology(topology, current)
+        && current.iter().filter(|d| *d == &captured).count() == 1).then_some(captured)
+}
 pub struct UiInvocation {
     cursor: [i32; 2],
-    cursor_monitor: Handle,
+    topology: Option<std::sync::Arc<Vec<Display>>>,
+    cursor_display: Option<Display>,
+    foreground_display: Option<Display>,
     foreground: Option<WindowId>,
     timestamp_ms: u64,
     source: String,
@@ -1998,11 +2026,20 @@ pub fn capture_invocation(source: &str) -> UiInvocation {
                 pid == unsafe { GetCurrentProcessId() } || id.handle == hwnd as u64 && id.pid == pid
             })
     };
+    let topology = display_snapshot();
+    let cursor_monitor = cursor_monitor_with(point, cursor_available, |point| unsafe {
+        MonitorFromPoint(point, 2)
+    });
+    let cursor_display = topology.as_ref().and_then(|d| captured_display(cursor_monitor, d));
+    let foreground_display = topology.as_ref().and_then(|d| {
+        let id = foreground.as_ref()?;
+        captured_display(unsafe { MonitorFromWindow(id.handle as Hwnd, 0) }, d)
+    });
     UiInvocation {
         cursor: [point.x, point.y],
-        cursor_monitor: cursor_monitor_with(point, cursor_available, |point| unsafe {
-            MonitorFromPoint(point, 2)
-        }),
+        topology,
+        cursor_display,
+        foreground_display,
         foreground,
         timestamp_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2023,15 +2060,14 @@ fn resolve_ui_invocation_with(
         return None;
     }
     let foreground = seed.foreground.take().filter(valid);
-    let paths = physical_paths().unwrap_or_default();
-    let foreground_display = foreground
-        .as_ref()
-        .and_then(|id| display_of_with(id.handle as Hwnd, &paths));
-    let cursor_display = if seed.cursor_monitor == 0 {
-        None
-    } else {
-        monitor_info(seed.cursor_monitor, &paths)
-    };
+    // Resolve only against the captured display; never query the foreground
+    // window's current monitor after queueing. Refresh the cache for the next invocation.
+    let current = displays().unwrap_or_default();
+    let topology = seed.topology.as_ref().map(|d| d.as_slice());
+    let foreground_display = if foreground.is_some() {
+        confirmed_capture(seed.foreground_display.clone(), topology, &current)
+    } else { None };
+    let cursor_display = confirmed_capture(seed.cursor_display.clone(), topology, &current);
     if expired(&seed) {
         return None;
     }
@@ -2434,7 +2470,9 @@ mod generation_bound_tests {
     fn invocation_seed(captured: std::time::Instant) -> UiInvocation {
         UiInvocation {
             cursor: [12, 34],
-            cursor_monitor: 0,
+            topology: None,
+            cursor_display: None,
+            foreground_display: None,
             foreground: None,
             timestamp_ms: 42,
             source: "ui".into(),
@@ -2620,5 +2658,19 @@ mod focus_denial_regressions {
         for (restored, live, state) in [(false,true,true),(true,false,true),(true,true,false)] {
             assert!(focus_denied_effect(restored, live, state).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod captured_display_regressions {
+    use super::*;
+    #[test]
+    fn captured_monitor_is_retained_and_changed_topology_is_rejected() {
+        let a = Display { id:"a".into(), ..Default::default() };
+        let b = Display { id:"b".into(), ..Default::default() };
+        let before = vec![a.clone(), b.clone()];
+        assert_eq!(confirmed_capture(Some(a.clone()), Some(&before), &[b.clone(), a.clone()]), Some(a.clone()));
+        assert!(confirmed_capture(Some(a.clone()), Some(&before), &[b]).is_none());
+        assert!(confirmed_capture(Some(a), None, &before).is_none());
     }
 }

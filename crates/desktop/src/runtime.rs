@@ -1584,6 +1584,8 @@ pub fn main() -> Result<()> {
                 }
             })?,
     );
+    // Populate the nonblocking hotkey capture cache before accepting shortcuts.
+    let _ = win::displays();
     let hot = Arc::new(start_hotkeys(
         action_tx.clone(),
         event_tx.clone(),
