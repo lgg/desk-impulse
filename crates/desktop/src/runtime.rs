@@ -1281,9 +1281,30 @@ fn action_inventory(s: &Settings) -> Value {
 }
 
 const INVENTORY_CHUNK: usize = 128 * 1024;
-fn inventory_page(s: &Settings, offset: usize, revision: u64) -> Result<Value> {
-    let data = serde_json::to_string(&action_inventory(s))?;
-    ensure!(data.len() as u64 <= config::MAX_CONFIG, "Action inventory exceeds configuration limit");
+
+#[derive(Default)]
+struct ActionInventoryCache {
+    snapshot: Option<(u64, Arc<str>)>,
+}
+impl ActionInventoryCache {
+    fn snapshot(&mut self, settings: &Settings, revision: u64) -> Result<Arc<str>> {
+        if let Some((cached, data)) = &self.snapshot {
+            if *cached == revision {
+                return Ok(data.clone());
+            }
+        }
+        let data = serde_json::to_string(&action_inventory(settings))?;
+        ensure!(
+            data.len() as u64 <= config::MAX_CONFIG,
+            "Action inventory exceeds configuration limit"
+        );
+        let data: Arc<str> = data.into();
+        self.snapshot = Some((revision, data.clone()));
+        Ok(data)
+    }
+}
+
+fn inventory_page(data: &str, offset: usize, revision: u64) -> Result<Value> {
     ensure!(offset < data.len() && data.is_char_boundary(offset), "Invalid inventory offset");
     let mut end = offset.saturating_add(INVENTORY_CHUNK).min(data.len());
     while !data.is_char_boundary(end) {
@@ -1300,7 +1321,8 @@ fn local_server(
     events: EventBus,
     shutdown: Arc<AtomicBool>,
 ) -> Result<(PathBuf, bridge::Endpoint, JoinHandle<()>)> {
-    let endpoint = bridge::Endpoint::new("desktop".into())?;
+    let mut endpoint = bridge::Endpoint::new("desktop".into())?;
+    endpoint.enable_paged_inventory();
     let mut listener =
         desk_impulse::pipe::Listener::bind(&endpoint.token, crate::security::local_pipe_acl()?)?;
     let path = endpoint_path()?;
@@ -1310,6 +1332,7 @@ fn local_server(
         .spawn(move || {
             let clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let inventory_cache = Arc::new(Mutex::new(ActionInventoryCache::default()));
             let mut workers = Vec::<JoinHandle<()>>::new();
             while !shutdown.load(Ordering::Acquire) {
                 let mut index = 0;
@@ -1349,6 +1372,7 @@ fn local_server(
                 let slots = clients.clone();
                 let runs = runs.clone();
                 let closing = shutdown.clone();
+                let inventory_cache = inventory_cache.clone();
                 let worker =
                     std::thread::Builder::new()
                         .name("ipc-client".into())
@@ -1394,7 +1418,11 @@ fn local_server(
                                     let offset = body["offset"].as_u64().and_then(|v| usize::try_from(v).ok()).ok_or_else(|| anyhow!("Inventory offset required"))?;
                                     ensure!((offset == 0 && body["revision"].is_null()) || body["revision"].as_u64() == Some(current), "Settings changed during inventory");
                                     let s = settings.read().map_err(|_| anyhow!("Settings unavailable"))?.clone();
-                                    let page = inventory_page(&s, offset, current)?;
+                                    let data = inventory_cache
+                                        .lock()
+                                        .map_err(|_| anyhow!("Inventory cache unavailable"))?
+                                        .snapshot(&s, current)?;
+                                    let page = inventory_page(&data, offset, current)?;
                                     ensure!(revision_valid(revision.load(Ordering::Acquire), current), "Settings changed during inventory");
                                     Ok(page)
                                 }
@@ -1556,21 +1584,18 @@ fn remote(body: Value) -> Result<Value> {
     } else {
         Duration::from_secs(3)
     };
-    if body["op"] != "list" {
+    if body["op"] != "list" || !e.supports_paged_inventory() {
         return bridge::send(&e, body, timeout);
     }
     let mut offset = 0usize;
     let mut revision = None;
     let mut data = String::new();
     loop {
-        let page = match bridge::send(&e, json!({"op":"list_page","offset":offset,"revision":revision}), timeout) {
-            Ok(page) => page,
-            // Legacy servers support only the original read-only list operation.
-            Err(error) if offset == 0 && error.to_string() == "Browser rejected action: Unsupported command" => {
-                return bridge::send(&e, body, timeout);
-            }
-            Err(error) => return Err(error),
-        };
+        let page = bridge::send(
+            &e,
+            json!({"op":"list_page","offset":offset,"revision":revision}),
+            timeout,
+        )?;
         let current = page["revision"].as_u64().ok_or_else(|| anyhow!("Invalid inventory revision"))?;
         ensure!(current & 1 == 0 && revision.is_none_or(|old| old == current), "Inventory revision changed");
         ensure!(page["offset"].as_u64() == Some(offset as u64), "Inventory offset changed");
@@ -2533,10 +2558,13 @@ mod inventory_page_tests {
     fn large_unicode_inventory_is_lossless_and_every_page_fits() {
         let mut settings = Settings::default();
         settings.actions.push(ActionSpec { id: "large".into(), name: "🦀\\\"".repeat(300000), action: Action::Undo });
+        let mut cache = ActionInventoryCache::default();
+        let data = cache.snapshot(&settings, 2).unwrap();
+        assert!(Arc::ptr_eq(&data, &cache.snapshot(&settings, 2).unwrap()));
         let mut offset = 0usize;
         let mut rebuilt = String::new();
         loop {
-            let page = inventory_page(&settings, offset, 2).unwrap();
+            let page = inventory_page(&data, offset, 2).unwrap();
             let reply = json!({"token":"0".repeat(64),"ok":true,"result":page});
             assert!(serde_json::to_vec(&reply).unwrap().len() < bridge::MAX);
             rebuilt.push_str(page["chunk"].as_str().unwrap());

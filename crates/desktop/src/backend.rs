@@ -1292,7 +1292,6 @@ impl Windows {
                             tab = placed;
                         }
                         Err(_) => {
-                            interrupted(c)?;
                             return Ok(Outcome::new(
                                 Status::Partial,
                                 "Browser placement not verified",

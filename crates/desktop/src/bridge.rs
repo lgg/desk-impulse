@@ -85,6 +85,14 @@ impl Endpoint {
             paged_inventory: false,
         })
     }
+    pub fn enable_paged_inventory(&mut self) {
+        self.paged_inventory = true;
+    }
+
+    pub fn supports_paged_inventory(&self) -> bool {
+        self.paged_inventory
+    }
+
     fn valid_descriptor(&self) -> bool {
         self.pid != 0
             && ((self.protocol == PIPE_PROTOCOL && self.port == 0)
@@ -258,17 +266,30 @@ fn send_inner(
         }));
     let mut socket = pipe::connect(&e.token, connect_deadline)?;
     crate::security::verify_pipe_server(&socket, (e.pid, e.started))?;
+    let tracked = body["tracked_mutation"] == true;
     let request = json!({"token":e.token,"body":body});
-    write_socket_frame(&mut socket, &request, deadline, control)?;
-    let reply = read_socket_frame(&mut socket, deadline, control, MAX)?;
-    ensure!(
-        reply["token"].as_str() == Some(e.token.as_str()),
-        "Invalid bridge authentication"
-    );
-    finish_response(reply, || {
-        let ack_deadline = deadline.min(Instant::now() + Duration::from_millis(50));
-        write_socket_frame(&mut socket, &json!({"ack": e.token}), ack_deadline, control)
-    })
+    // Serialization and authentication are preflight; after starting the
+    // write, a lost response cannot establish that no external mutation ran.
+    if tracked {
+        bounded_json(&request, MAX - 1)?;
+    }
+    let result = (|| {
+        write_socket_frame(&mut socket, &request, deadline, control)?;
+        let reply = read_socket_frame(&mut socket, deadline, control, MAX)?;
+        ensure!(
+            reply["token"].as_str() == Some(e.token.as_str()),
+            "Invalid bridge authentication"
+        );
+        finish_response(reply, || {
+            let ack_deadline = deadline.min(Instant::now() + Duration::from_millis(50));
+            write_socket_frame(&mut socket, &json!({"ack": e.token}), ack_deadline, control)
+        })
+    })();
+    if tracked {
+        result.map_err(|_| BrowserMutationUnknown.into())
+    } else {
+        result
+    }
 }
 fn finish_response(reply: Value, acknowledge: impl FnOnce() -> Result<()>) -> Result<Value> {
     ensure!(reply["ok"].is_boolean(), "Invalid bridge response");
@@ -336,6 +357,7 @@ fn inventory(es: &[Endpoint], profile: Option<&str>, c: &Control<'_>) -> Result<
         complete: true,
     };
     let mut total = 0usize;
+    let mut total_bytes = 0usize;
     for e in es.iter().filter(|e| profile.is_none_or(|p| p == e.profile)) {
         c.check().map_err(|s| anyhow!("{s:?}"))?;
         match browser_inventory(e, c) {
@@ -347,8 +369,23 @@ fn inventory(es: &[Endpoint], profile: Option<&str>, c: &Control<'_>) -> Result<
                         && t.window >= 0),
                     "Invalid browser inventory identity"
                 );
+                let mut identities = std::collections::HashSet::new();
+                let session = tabs.first().map(|tab| tab.session.as_str());
+                for tab in &tabs {
+                    ensure!(
+                        Some(tab.session.as_str()) == session
+                            && identities.insert(tab.tab),
+                        "Browser inventory has inconsistent session or duplicate tab identity"
+                    );
+                    total_bytes = total_bytes.saturating_add(
+                        tab.profile.len() + tab.session.len() + tab.url.len() + 128,
+                    );
+                }
                 total = total.saturating_add(tabs.len());
-                ensure!(total <= 4096, "Browser inventory exceeds supported size");
+                ensure!(
+                    total <= 4096 && total_bytes <= 32 * 1024 * 1024,
+                    "Browser inventory exceeds supported size"
+                );
                 found.profiles.push((e.clone(), tabs));
             }
             Err(_) => found.complete = false,
@@ -401,12 +438,16 @@ impl std::error::Error for BrowserMutationUnknown {}
 fn send_mutation(endpoint: &Endpoint, mut body: Value, c: &Control<'_>) -> Result<TabId> {
     c.check().map_err(|status| anyhow!("{status:?}"))?;
     body["tracked_mutation"] = json!(true);
-    let response = send_control(endpoint, body, c).map_err(|_| BrowserMutationUnknown)?;
+    decode_mutation(send_control(endpoint, body, c)?)
+}
+
+fn decode_mutation(response: Value) -> Result<TabId> {
     let value = match response["phase"].as_str() {
         Some("observed") => response["tab"].clone(),
         Some("rejected") => bail!("Browser mutation rejected before issuance"),
         Some(_) => return Err(BrowserMutationUnknown.into()),
-        None => response,
+        None if response.get("phase").is_none() => response,
+        None => return Err(BrowserMutationUnknown.into()),
     };
     serde_json::from_value(value).map_err(|_| BrowserMutationUnknown.into())
 }
@@ -529,20 +570,20 @@ pub struct BrowserPlacement<'a> {
     pub center: bool,
 }
 pub fn place(e: &Endpoint, tab: &TabId, p: BrowserPlacement<'_>, c: &Control<'_>) -> Result<TabId> {
-    let result: TabId = serde_json::from_value(send_control(
+    let result = send_mutation(
         e,
         json!({"op":"place","tab":tab.tab,"window":tab.window,"url":tab.url,"session":tab.session,"placement":p}),
         c,
-    )?)?;
-    ensure!(
-        result.profile == tab.profile
-            && result.session == tab.session
-            && result.tab == tab.tab
-            && result.window == tab.window
-            && exact_url(&result.url, &tab.url)
-            && result.focused,
-        "Browser placement identity changed"
-    );
+    )?;
+    if !(result.profile == tab.profile
+        && result.session == tab.session
+        && result.tab == tab.tab
+        && result.window == tab.window
+        && exact_url(&result.url, &tab.url)
+        && result.focused)
+    {
+        return Err(BrowserMutationUnknown.into());
+    }
     Ok(result)
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1848,5 +1889,39 @@ mod registration_transaction_regressions {
         )
         .is_err());
         assert_eq!(*log.borrow(), vec!["replace", "publish", "rollback"]);
+    }
+}
+
+#[cfg(test)]
+mod mutation_phase_tests {
+    use super::*;
+
+    #[test]
+    fn preflight_rejection_is_distinct_from_unknown_or_malformed_receipt() {
+        let rejected = decode_mutation(json!({"phase":"rejected"})).unwrap_err();
+        assert!(!rejected.is::<BrowserMutationUnknown>());
+        for response in [
+            json!({"phase":"unknown"}),
+            json!({"phase":null}),
+            json!({"phase":"observed","tab":{}}),
+            json!({"phase":"unexpected"}),
+        ] {
+            assert!(decode_mutation(response).unwrap_err().is::<BrowserMutationUnknown>());
+        }
+        let tab = json!({"profile":"profile","session":"session","window":3,"tab":1,"url":"https://example.com/"});
+        assert_eq!(decode_mutation(tab.clone()).unwrap().tab, 1);
+        assert_eq!(decode_mutation(json!({"phase":"observed","tab":tab})).unwrap().window, 3);
+    }
+
+    #[test]
+    fn response_wait_observes_client_disconnect_before_deadline() {
+        let (_tx, rx) = mpsc::channel();
+        let mut probes = 0;
+        let error = matching_response(&rx, "request", Instant::now() + Duration::from_secs(2), || {
+            probes += 1;
+            bail!("client disconnected")
+        }).unwrap_err();
+        assert_eq!(probes, 1);
+        assert_eq!(error.to_string(), "client disconnected");
     }
 }

@@ -477,3 +477,40 @@ test("paged browser inventory preserves large Unicode snapshots",async()=>{
   assert.ok(pages>1&&pages<100);
   assert.deepEqual(JSON.parse(rebuilt),tabs.map(t=>({profile:null,session:null,window:t.windowId,tab:t.id,url:t.url})));
 });
+
+test("tracked busy request is rejected without a delayed mutation",async()=>{
+  const {calls}=setup();
+  let release;
+  chrome.tabs.query=()=>new Promise(resolve=>{release=resolve;});
+  const first=dispatch({op:"list"});
+  assert.deepEqual(await dispatch({op:"new_tab",url:"https://example.com/",tracked_mutation:true}),{phase:"rejected"});
+  release([]);
+  assert.deepEqual(await first,[]);
+  assert.equal(calls.length,0);
+});
+test("inventory continuation refuses wrong offset or superseded snapshot",async()=>{
+  setup();
+  chrome.tabs.query=async()=>[{id:1,windowId:3,url:"https://example.com/?q="+"a".repeat(200000)}];
+  const first=await execute({op:"list_page",snapshot:null,offset:0});
+  assert.equal(first.done,false);
+  await assert.rejects(execute({op:"list_page",snapshot:first.snapshot,offset:first.next+1}),/expired or changed/);
+  const next=await execute({op:"list_page",snapshot:first.snapshot,offset:first.next});
+  assert.equal(next.offset,first.next);
+  const replacement=await execute({op:"list_page",snapshot:null,offset:0});
+  assert.ok(replacement.snapshot!==first.snapshot);
+  await assert.rejects(execute({op:"list_page",snapshot:first.snapshot,offset:next.next}),/expired or changed/);
+});
+test("cancel after issued mutation returns unknown and does not issue focus",async()=>{
+  const {calls}=setup();
+  let connected=true;
+  const create=chrome.tabs.create;
+  chrome.tabs.create=async options=>{
+    const result=await create(options);
+    connected=false;
+    return result;
+  };
+  const out=await productionDispatch({op:"new_tab",url:"https://example.com/",tracked_mutation:true,expires_at_ms:Date.now()+1000},()=>connected);
+  assert.deepEqual(out,{phase:"unknown"});
+  assert.equal(calls.length,1);
+  assert.equal(await dispatch({op:"ping"}),true);
+});

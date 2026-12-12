@@ -153,7 +153,7 @@ async function place(m) {
   if (!latest.active || !latestWindow.focused || latestWindow.type && latestWindow.type!=="normal") throw Error("Browser tab no longer active");
   let bounds=placementBounds(m.placement,displays,activeBounds(latestWindow));
   if (latestWindow.state!=="normal") {
-    checkDeadline(m);
+    issue(m);
     await chrome.windows.update(m.window,{state:"normal"});
     displays=await chrome.system.display.getInfo();
     latestWindow=await chrome.windows.get(m.window);
@@ -165,7 +165,7 @@ async function place(m) {
   const planned=unique(displays.filter(d=>inside(requested,rect(d.workArea))),"Placement work area not unique");
   const plannedNative=unique(m.placement.displays.filter(d=>matchesDisplay(d,planned)),"Display coordinate mapping is not unique");
   const plannedWork=rect(planned.workArea);
-  checkDeadline(m);
+  issue(m);
   await chrome.windows.update(m.window,bounds);
   const afterDisplays=await chrome.system.display.getInfo();
   const confirmed=mappedDisplay(m.placement.displays,afterDisplays,plannedNative.id);
@@ -355,7 +355,10 @@ function reconnectNow() {
   void connect();
 }
 async function dispatch(m,isCurrent=()=>true) {
-  if (busy) throw Error("Previous browser operation is still running");
+  if (busy) {
+    if (m.tracked_mutation===true) return {phase:"rejected"};
+    throw Error("Previous browser operation is still running");
+  }
   busy=true;
   const request={...m,[connectionGuard]:isCurrent};
   try {
