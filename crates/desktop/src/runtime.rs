@@ -1565,7 +1565,7 @@ pub fn main() -> Result<()> {
         }
         return Ok(());
     }
-    win::dpi_init();
+    win::dpi_init()?;
     // HKCU Run and the user's settings are shared across interactive sessions.
     // Allow one writer per Windows account, regardless of session/logon LUID.
     let name = format!(

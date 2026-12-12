@@ -21,7 +21,7 @@ enum UndoEntry {
 }
 struct NativeUndo {
     original: Window,
-    applied: Window,
+    applied: Option<Window>,
 }
 fn same_native_state(a: &Window, b: &Window) -> bool {
     a.id == b.id
@@ -37,7 +37,7 @@ fn native_transition(
     expected: &Window,
     mut observe: impl FnMut(&WindowId) -> Option<Window>,
     mutate: impl FnOnce(&Window) -> (bool, bool),
-) -> Option<(bool, Window)> {
+) -> Option<Option<(bool, Window)>> {
     let before = observe(&expected.id)?;
     if !same_native_state(expected, &before) {
         return None;
@@ -46,20 +46,21 @@ fn native_transition(
     if !issued {
         return None;
     }
-    let after = observe(&expected.id)?;
-    (after.id == before.id).then_some((matched, after))
+    Some(observe(&expected.id)
+        .filter(|after| after.id == before.id)
+        .map(|after| (matched, after)))
 }
 impl NativeUndo {
     fn from_change(original: Window, applied: Window) -> Option<Self> {
         if original.id != applied.id || same_native_state(&original, &applied) {
             return None;
         }
-        Some(Self { original, applied })
+        Some(Self { original, applied: Some(applied) })
     }
     fn observe_restore(&mut self, matched: bool, actual: Window) -> (bool, bool) {
-        let progress = !same_native_state(&actual, &self.applied);
+        let progress = self.applied.as_ref().is_some_and(|applied| !same_native_state(&actual, applied));
         let complete = matched && same_native_state(&actual, &self.original);
-        self.applied = actual;
+        self.applied = Some(actual);
         (complete, progress)
     }
 }
@@ -86,8 +87,11 @@ fn native_move(
         let matched = placed.is_ok() && (!preserve || win::restore_state(before, c).is_ok());
         (matched, issued)
     });
-    let Some((matched, actual)) = result else {
+    let Some(observation) = result else {
         return (false, None);
+    };
+    let Some((matched, actual)) = observation else {
+        return (false, Some(NativeUndo { original: original.clone(), applied: None }));
     };
     let expected_state = if preserve {
         actual.minimized == original.minimized && actual.maximized == original.maximized
@@ -154,13 +158,11 @@ impl BrowserUndo {
         let Ok(endpoint) = bridge::layout_endpoint(&self.tab, c) else {
             return (false, false);
         };
-        if self.applied.is_none() {
-            let Ok(snapshot) = bridge::layout_snapshot(&endpoint, &self.tab, displays, c) else {
-                return (false, false);
-            };
-            if self.reconcile(&snapshot) {
-                return (true, false);
-            }
+        let Ok(snapshot) = bridge::layout_snapshot(&endpoint, &self.tab, displays, c) else {
+            return (false, false);
+        };
+        if self.reconcile(&snapshot) {
+            return (true, false);
         }
         let Some(expected) = self.applied else {
             return (false, false);
@@ -619,16 +621,21 @@ impl Windows {
             .check()
             .err()
             .unwrap_or(layout_status(verified.len().max(undo.len()), fail));
-        let changed = undo.len();
+        let unknown = undo.iter().filter(|entry| matches!(entry, UndoEntry::Native(entry) if entry.applied.is_none())).count();
+        let changed = undo.len().saturating_sub(unknown);
         self.commit_undo(displays, undo);
-        Outcome::new(
+        let mut outcome = Outcome::new(
             status,
             format!(
                 "{} verified; {changed} changed; {fail} failed",
                 verified.len()
             ),
         )
-        .with_output(Output::Windows(verified))
+        .with_output(Output::Windows(verified));
+        if unknown > 0 {
+            outcome = outcome.with_diagnostic(DiagnosticCode::LayoutOutcomeUnknown);
+        }
+        outcome
     }
     fn arrange_outputs(
         &mut self,
@@ -734,6 +741,9 @@ impl Windows {
                         failed += 1;
                     }
                     if let Some(entry) = entry {
+                        if entry.applied.is_none() {
+                            unknown += 1;
+                        }
                         undo.push(UndoEntry::Native(Box::new(entry)));
                     }
                 }
@@ -1141,20 +1151,8 @@ impl Windows {
                         let target_id = match &p.display {
                             DisplayTarget::Existing => None,
                             DisplayTarget::Named(id) => Some(id.clone()),
-                            DisplayTarget::Cursor => Some(
-                                ctx.cursor_display
-                                    .as_ref()
-                                    .ok_or_else(|| anyhow!("Cursor display missing"))?
-                                    .id
-                                    .clone(),
-                            ),
-                            DisplayTarget::Foreground => Some(
-                                ctx.foreground_display
-                                    .as_ref()
-                                    .ok_or_else(|| anyhow!("Foreground display missing"))?
-                                    .id
-                                    .clone(),
-                            ),
+                            DisplayTarget::Cursor => Some(captured_target(&ds, ctx.cursor_display.as_ref())?.id),
+                            DisplayTarget::Foreground => Some(captured_target(&ds, ctx.foreground_display.as_ref())?.id),
                             DisplayTarget::Primary => Some(
                                 ds.iter()
                                     .find(|d| d.primary)
@@ -1261,7 +1259,12 @@ impl Windows {
                 );
                 ensure!(src.id != dst.id, "Window already on target display");
                 let ws = if *group {
-                    win::windows()?
+                    let snapshot = win::windows()?;
+                    ensure!(
+                        snapshot.iter().any(|current| current.id == w.id && current.display == src.id),
+                        "Group anchor moved or disappeared before selection"
+                    );
+                    snapshot
                         .into_iter()
                         .filter(|x| x.display == src.id && (*include_minimized || !x.minimized))
                         .collect()
@@ -1332,8 +1335,13 @@ impl Windows {
                     }
                     let (complete, progress) = match &mut entry {
                         UndoEntry::Native(entry) => {
-                            let result =
-                                native_transition(&entry.applied, native_observation, |before| {
+                            let already_restored = native_observation(&entry.original.id)
+                                .is_some_and(|actual| same_native_state(&actual, &entry.original));
+                            if already_restored {
+                                (true, false)
+                            } else if let Some(expected) = entry.applied.clone() {
+                                let result =
+                                native_transition(&expected, native_observation, |before| {
                                     let (placed, issued) = win::place_tracked(
                                         &before.id,
                                         entry.original.rect,
@@ -1344,8 +1352,14 @@ impl Windows {
                                         && win::restore_state(&entry.original, c).is_ok();
                                     (matched, issued)
                                 });
-                            if let Some((matched, actual)) = result {
-                                entry.observe_restore(matched, actual)
+                                match result {
+                                    Some(Some((matched, actual))) => entry.observe_restore(matched, actual),
+                                    Some(None) => {
+                                        entry.applied = None;
+                                        (false, false)
+                                    }
+                                    None => (false, false),
+                                }
                             } else {
                                 (false, false)
                             }
@@ -1366,7 +1380,10 @@ impl Windows {
                 remaining.reverse();
                 let count = remaining.len();
                 let unknown = remaining.iter().filter(|entry|
-                    matches!(entry, UndoEntry::Browser(entry) if entry.applied.is_none())).count();
+                    match entry {
+                        UndoEntry::Browser(entry) => entry.applied.is_none(),
+                        UndoEntry::Native(entry) => entry.applied.is_none(),
+                    }).count();
                 batch.entries = remaining;
                 if count == 0 {
                     self.undo = None;
@@ -1803,7 +1820,7 @@ mod native_undo_tests {
     fn unchanged_failed_move_does_not_create_undo() {
         let before = window(0);
         let (matched, after) =
-            native_transition(&before, |_| Some(before.clone()), |_| (false, true)).unwrap();
+            native_transition(&before, |_| Some(before.clone()), |_| (false, true)).unwrap().unwrap();
         assert!(!matched);
         assert!(NativeUndo::from_change(before, after).is_none());
     }
@@ -1813,11 +1830,11 @@ mod native_undo_tests {
         let actual = window(40);
         let mut observations = [before.clone(), actual.clone()].into_iter();
         let (matched, after) =
-            native_transition(&before, |_| observations.next(), |_| (false, true)).unwrap();
+            native_transition(&before, |_| observations.next(), |_| (false, true)).unwrap().unwrap();
         assert!(!matched);
         let entry = NativeUndo::from_change(before.clone(), after).unwrap();
         assert!(same_native_state(&entry.original, &before));
-        assert!(same_native_state(&entry.applied, &actual));
+        assert!(same_native_state(entry.applied.as_ref().unwrap(), &actual));
     }
     #[test]
     fn changed_or_reused_window_is_not_mutated_by_undo() {
@@ -1849,7 +1866,7 @@ mod native_undo_tests {
         let batch = platform.undo.as_ref().unwrap();
         assert_eq!(batch.entries.len(), 1);
         assert!(
-            matches!(&batch.entries[0], UndoEntry::Native(entry) if entry.applied.rect.x == 20)
+            matches!(&batch.entries[0], UndoEntry::Native(entry) if entry.applied.as_ref().unwrap().rect.x == 20)
         );
     }
     #[test]
@@ -1869,7 +1886,7 @@ mod native_undo_tests {
         assert_eq!(observations.next().unwrap().rect.x, 30);
     }
     #[test]
-    fn lost_or_reused_post_mutation_identity_is_not_recorded() {
+    fn lost_or_reused_post_mutation_identity_retains_uncertainty() {
         let before = window(0);
         let mut observations = [
             Some(before.clone()),
@@ -1883,22 +1900,20 @@ mod native_undo_tests {
         ]
         .into_iter();
         assert!(
-            native_transition(&before, |_| observations.next().flatten(), |_| (true, true))
-                .is_none()
+            matches!(native_transition(&before, |_| observations.next().flatten(), |_| (true, true)), Some(None))
         );
         let mut observations = [Some(before.clone()), None].into_iter();
         assert!(
-            native_transition(&before, |_| observations.next().flatten(), |_| (true, true))
-                .is_none()
+            matches!(native_transition(&before, |_| observations.next().flatten(), |_| (true, true)), Some(None))
         );
     }
     #[test]
     fn partial_native_restore_updates_retry_guard() {
         let mut entry = NativeUndo::from_change(window(0), window(40)).unwrap();
         assert_eq!(entry.observe_restore(false, window(20)), (false, true));
-        assert_eq!(entry.applied.rect.x, 20);
+        assert_eq!(entry.applied.as_ref().unwrap().rect.x, 20);
         assert!(native_transition(
-            &entry.applied,
+            entry.applied.as_ref().unwrap(),
             |_| Some(window(40)),
             |_| panic!("stale guard must not mutate")
         )

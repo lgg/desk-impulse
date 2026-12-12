@@ -109,6 +109,8 @@ extern "system" {
     ) -> Bool;
     fn GetCursorPos(point: *mut Point) -> Bool;
     fn SetProcessDpiAwarenessContext(context: Handle) -> Bool;
+    fn GetThreadDpiAwarenessContext() -> Handle;
+    fn AreDpiAwarenessContextsEqual(a: Handle, b: Handle) -> Bool;
     pub fn RegisterHotKey(hwnd: Hwnd, id: i32, mods: u32, key: u32) -> Bool;
     pub fn UnregisterHotKey(hwnd: Hwnd, id: i32) -> Bool;
     pub fn PeekMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32, remove: u32) -> Bool;
@@ -200,10 +202,13 @@ pub fn alert(title: &str, message: &str) {
         MessageBoxW(0, wide(message).as_ptr(), wide(title).as_ptr(), 0x10);
     }
 }
-pub fn dpi_init() {
+pub fn dpi_init() -> Result<()> {
     unsafe {
         SetProcessDpiAwarenessContext(-4);
+        ensure!(AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), -4) != 0,
+            "Per-monitor DPI awareness v2 unavailable");
     }
+    Ok(())
 }
 pub struct Owned(pub Handle);
 impl Drop for Owned {
@@ -267,6 +272,7 @@ fn process(pid: u32) -> Option<(u64, String, Option<bool>)> {
         Some(((u64::from(c.hi) << 32) | u64::from(c.lo), exe, elevated))
     }
 }
+static IDENTITY_LOST: AtomicBool = AtomicBool::new(false);
 static GENERATIONS: OnceLock<Mutex<std::collections::HashMap<Hwnd, u64>>> = OnceLock::new();
 static GENERATION: OnceLock<std::sync::atomic::AtomicU64> = OnceLock::new();
 const MAX_GENERATIONS: usize = 16384;
@@ -443,6 +449,9 @@ pub fn process_birth(handle: Handle) -> Option<u64> {
     Some((u64::from(c.hi) << 32) | u64::from(c.lo))
 }
 pub fn identity(hwnd: Hwnd) -> Option<WindowId> {
+    if IDENTITY_LOST.load(Ordering::Acquire) {
+        return None;
+    }
     unsafe {
         if hwnd == 0 || IsWindow(hwnd) == 0 {
             return None;
@@ -453,6 +462,9 @@ pub fn identity(hwnd: Hwnd) -> Option<WindowId> {
         let generation = generation(hwnd);
         let mut current_pid = 0;
         if GetWindowThreadProcessId(hwnd, &mut current_pid) == 0 || current_pid != pid {
+            return None;
+        }
+        if IDENTITY_LOST.load(Ordering::Acquire) {
             return None;
         }
         Some(WindowId {
@@ -757,6 +769,9 @@ pub fn window(hwnd: Hwnd) -> Option<Window> {
     window_cached(hwnd, &mut ScanCache::default())
 }
 fn window_cached(hwnd: Hwnd, cache: &mut ScanCache) -> Option<Window> {
+    if IDENTITY_LOST.load(Ordering::Acquire) {
+        return None;
+    }
     unsafe {
         if hwnd == 0 || hwnd == GetShellWindow() || IsWindowVisible(hwnd) == 0 {
             return None;
@@ -805,6 +820,9 @@ fn window_cached(hwnd: Hwnd, cache: &mut ScanCache) -> Option<Window> {
         let observed_generation = generation(hwnd);
         let mut current_pid = 0;
         if GetWindowThreadProcessId(hwnd, &mut current_pid) == 0 || current_pid != pid {
+            return None;
+        }
+        if IDENTITY_LOST.load(Ordering::Acquire) {
             return None;
         }
         Some(Window {
@@ -930,6 +948,13 @@ impl Hook {
 }
 impl Drop for Hook {
     fn drop(&mut self) {
+        IDENTITY_LOST.store(true, Ordering::Release);
+        if let Ok(mut generations) = GENERATIONS.get_or_init(Default::default).lock() {
+            generations.clear();
+        }
+        if let Ok(mut history) = HISTORY.get_or_init(Default::default).lock() {
+            history.clear();
+        }
         for h in self.0 {
             unsafe {
                 UnhookWinEvent(h);
@@ -1639,11 +1664,19 @@ pub fn identify_displays(expected: &[Display]) -> Result<()> {
             )
         };
         if h != 0 {
-            unsafe {
+            let positioned = unsafe {
                 SendMessageW(h, 0x30, font as usize, 1);
-                SetWindowPos(h, -1, x, y, 180, 110, 0x10 | 0x40);
+                let mut actual = R::default();
+                SetWindowPos(h, -1, x, y, 180, 110, 0x10 | 0x40) != 0
+                    && IsWindowVisible(h) != 0
+                    && GetWindowRect(h, &mut actual) != 0
+                    && Rect::from(actual) == (Rect { x, y, w: 180, h: 110 })
             };
-            overlays.push(h);
+            if positioned {
+                overlays.push(h);
+            } else {
+                unsafe { DestroyWindow(h); }
+            }
         }
     }
     let end = std::time::Instant::now() + Duration::from_secs(2);
