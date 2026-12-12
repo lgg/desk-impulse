@@ -1026,8 +1026,14 @@ impl Desktop {
         let paused = client.paused;
         let shown = client.visible.load(Ordering::Acquire);
         let inventory_state = if shown {
-            if client.submit(Job::Scan) { InventoryState::Pending } else { InventoryState::Failed }
-        } else { InventoryState::Unloaded };
+            if client.submit(Job::Scan) {
+                InventoryState::Pending
+            } else {
+                InventoryState::Failed
+            }
+        } else {
+            InventoryState::Unloaded
+        };
         Ok(Self {
             saved: client.initial.clone(),
             pending: None,
@@ -1117,8 +1123,12 @@ impl Desktop {
             return;
         }
         if !self.client.submit(job) {
-            if scan { self.inventory_state = InventoryState::Failed; }
-            if tabs { self.tabs_state = InventoryState::Failed; }
+            if scan {
+                self.inventory_state = InventoryState::Failed;
+            }
+            if tabs {
+                self.tabs_state = InventoryState::Failed;
+            }
             self.status = t("Action queue is full");
         } else {
             if pending.is_some() {
@@ -1225,7 +1235,10 @@ impl Desktop {
                     self.history.truncate(100);
                 }
                 Event::Inventory(request, w, d, icons) => {
-                    if !inventory_reply_matches(request, self.pending_rebind.as_ref().map(|p| p.0)) { continue; }
+                    if !inventory_reply_matches(request, self.pending_rebind.as_ref().map(|p| p.0))
+                    {
+                        continue;
+                    }
                     self.inventory_state = InventoryState::Ready;
                     self.windows = w;
                     self.displays = d;
@@ -1256,7 +1269,10 @@ impl Desktop {
                     }
                 }
                 Event::InventoryFailed(request, message) => {
-                    if !inventory_reply_matches(request, self.pending_rebind.as_ref().map(|p| p.0)) { continue; }
+                    if !inventory_reply_matches(request, self.pending_rebind.as_ref().map(|p| p.0))
+                    {
+                        continue;
+                    }
                     self.invalidate_windows();
                     self.inventory_state = InventoryState::Failed;
                     self.status = t(&message);
@@ -1314,8 +1330,12 @@ impl Desktop {
                 self.submit(Job::Tabs);
             }
         });
-        if let Some(message) = self.inventory_state.hint() { ui.label(t(message)); }
-        if let Some(message) = self.tabs_state.hint() { ui.label(format!("{}: {}", t("Browser tabs"), t(message))); }
+        if let Some(message) = self.inventory_state.hint() {
+            ui.label(t(message));
+        }
+        if let Some(message) = self.tabs_state.hint() {
+            ui.label(format!("{}: {}", t("Browser tabs"), t(message)));
+        }
         text_field(ui, "Search actions", &mut self.filter);
         let needle = self.filter.to_lowercase();
         let filtered: Vec<_> = self

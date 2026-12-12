@@ -1006,7 +1006,10 @@ impl Windows {
                             },
                             c,
                         )?;
-                        ensure!(same_display_topology(&ds, &win::displays()?), "Native display topology changed during Chrome placement");
+                        ensure!(
+                            same_display_topology(&ds, &win::displays()?),
+                            "Native display topology changed during Chrome placement"
+                        );
                         Ok(placed)
                     })();
                     match result {

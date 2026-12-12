@@ -968,7 +968,10 @@ fn inventory_worker(
             break;
         }
         let bit = inventory_bit(&job);
-        let request = match &job { Job::ScanRebind(id) => Some(*id), _ => None };
+        let request = match &job {
+            Job::ScanRebind(id) => Some(*id),
+            _ => None,
+        };
         let failure = match &job {
             Job::Scan | Job::ScanRebind(_) => "Window inventory failed",
             Job::Identify => "Display identification failed",
@@ -2316,6 +2319,9 @@ mod inventory_failure_tests {
             inventory_failure(4, None, "failed"),
             Event::TabsFailed(_)
         ));
-        assert!(matches!(inventory_failure(2, None, "failed"), Event::Status(_)));
+        assert!(matches!(
+            inventory_failure(2, None, "failed"),
+            Event::Status(_)
+        ));
     }
 }
