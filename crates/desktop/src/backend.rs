@@ -1469,10 +1469,13 @@ impl Platform for Windows {
         };
         let mut outcome = match self.perform(action, settings, ctx, outputs, control) {
             Ok(o) => o,
-            Err(e) => Outcome::new(
-                control.check().err().unwrap_or(Status::Failed),
-                e.to_string(),
-            ),
+            Err(e) => {
+                let mut out = Outcome::new(control.check().err().unwrap_or(Status::Failed), e.to_string());
+                if e.is::<bridge::BrowserMutationUnknown>() {
+                    out = out.with_diagnostic(DiagnosticCode::BrowserOutcomeUnknown);
+                }
+                out
+            },
         };
         if matches!(outcome.status, Status::Partial | Status::Failed)
             && outcome.diagnostic.is_none()

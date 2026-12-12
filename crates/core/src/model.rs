@@ -321,6 +321,7 @@ pub enum DiagnosticCode {
     ClipboardClearedCloseFailed,
     LaunchFailed,
     BrowserFailed,
+    BrowserOutcomeUnknown,
     CommandFailed,
     CommandUnverified,
     LayoutFailed,
@@ -361,6 +362,7 @@ impl DiagnosticCode {
             Self::BrowserFailed => {
                 "Browser action failed; check extension, profile and permissions"
             }
+            Self::BrowserOutcomeUnknown => "Browser mutation may have occurred; verify the tab or window before repeating",
             Self::CommandFailed => "Command failed; check executable and permissions",
             Self::CommandUnverified => {
                 "Windows accepted command; process completion could not be verified"

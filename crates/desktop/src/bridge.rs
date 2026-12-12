@@ -19,7 +19,7 @@ use std::{
     sync::mpsc,
     time::{Duration, Instant},
 };
-const MAX: usize = 1024 * 1024;
+pub(crate) const MAX: usize = 1024 * 1024;
 const PIPE_PROTOCOL: u8 = 2;
 #[link(name = "bcrypt")]
 extern "system" {
@@ -64,6 +64,8 @@ pub struct Endpoint {
     pub profile: String,
     pub pid: u32,
     pub started: u64,
+    #[serde(default)]
+    paged_inventory: bool,
 }
 fn legacy_port_absent(port: &u16) -> bool {
     *port == 0
@@ -80,6 +82,7 @@ impl Endpoint {
             profile,
             pid,
             started,
+            paged_inventory: false,
         })
     }
     fn valid_descriptor(&self) -> bool {
@@ -302,6 +305,31 @@ struct Inventory {
     profiles: Vec<(Endpoint, Vec<TabId>)>,
     complete: bool,
 }
+fn browser_inventory(endpoint: &Endpoint, c: &Control<'_>) -> Result<Vec<TabId>> {
+    if !endpoint.paged_inventory {
+        return Ok(serde_json::from_value(send_control(endpoint, json!({"op":"list"}), c)?)?);
+    }
+    let mut snapshot: Option<String> = None;
+    let mut offset = 0usize;
+    let mut data = String::new();
+    loop {
+        let page = send_control(endpoint, json!({"op":"list_page","snapshot":snapshot,"offset":offset}), c)?;
+        let id = page["snapshot"].as_str().filter(|s| safe_id(s)).ok_or_else(|| anyhow!("Invalid inventory snapshot ID"))?;
+        ensure!(snapshot.as_deref().is_none_or(|previous| previous == id), "Inventory snapshot changed");
+        ensure!(page["offset"].as_u64() == Some(offset as u64), "Inventory page offset changed");
+        let chunk = page["chunk"].as_str().ok_or_else(|| anyhow!("Invalid inventory page"))?;
+        let length = chunk.encode_utf16().count();
+        ensure!(length > 0 && length <= 65536 && data.len().saturating_add(chunk.len()) <= 32 * 1024 * 1024, "Inventory page or aggregate exceeds limits");
+        offset += length;
+        ensure!(page["next"].as_u64() == Some(offset as u64), "Invalid inventory continuation");
+        data.push_str(chunk);
+        match page["done"].as_bool() {
+            Some(true) => return Ok(serde_json::from_str(&data)?),
+            Some(false) => snapshot = Some(id.to_owned()),
+            None => bail!("Invalid inventory completion flag"),
+        }
+    }
+}
 fn inventory(es: &[Endpoint], profile: Option<&str>, c: &Control<'_>) -> Result<Inventory> {
     let mut found = Inventory {
         profiles: Vec::new(),
@@ -310,9 +338,8 @@ fn inventory(es: &[Endpoint], profile: Option<&str>, c: &Control<'_>) -> Result<
     let mut total = 0usize;
     for e in es.iter().filter(|e| profile.is_none_or(|p| p == e.profile)) {
         c.check().map_err(|s| anyhow!("{s:?}"))?;
-        match send_control(e, json!({"op":"list"}), c) {
-            Ok(v) => {
-                let tabs: Vec<TabId> = serde_json::from_value(v)?;
+        match browser_inventory(e, c) {
+            Ok(tabs) => {
                 ensure!(
                     tabs.iter().all(|t| t.profile == e.profile
                         && safe_id(&t.session)
@@ -361,6 +388,27 @@ pub fn action(
     ensure!(valid_web_url(url), "Invalid browser URL");
     let es = endpoints()?;
     action_from_endpoints(&es, url, profile, mode, fallback, selected, c)
+}
+#[derive(Debug)]
+pub struct BrowserMutationUnknown;
+impl std::fmt::Display for BrowserMutationUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Browser mutation may have occurred; verify before repeating")
+    }
+}
+impl std::error::Error for BrowserMutationUnknown {}
+
+fn send_mutation(endpoint: &Endpoint, mut body: Value, c: &Control<'_>) -> Result<TabId> {
+    c.check().map_err(|status| anyhow!("{status:?}"))?;
+    body["tracked_mutation"] = json!(true);
+    let response = send_control(endpoint, body, c).map_err(|_| BrowserMutationUnknown)?;
+    let value = match response["phase"].as_str() {
+        Some("observed") => response["tab"].clone(),
+        Some("rejected") => bail!("Browser mutation rejected before issuance"),
+        Some(_) => return Err(BrowserMutationUnknown.into()),
+        None => response,
+    };
+    serde_json::from_value(value).map_err(|_| BrowserMutationUnknown.into())
 }
 fn action_from_endpoints(
     es: &[Endpoint],
@@ -413,11 +461,11 @@ fn action_from_endpoints(
             );
         }
         if let Some(&(e, t)) = candidates.first() {
-            let result: TabId = serde_json::from_value(send_control(
+            let result = send_mutation(
                 e,
                 json!({"op":"focus","tab":t.tab,"window":t.window,"url":t.url,"session":t.session}),
                 c,
-            )?)?;
+            )?;
             ensure!(
                 result.profile == t.profile
                     && result.session == t.session
@@ -463,7 +511,7 @@ fn action_from_endpoints(
         BrowserMode::ReplaceTab => "replace",
         _ => bail!("Unsupported browser operation"),
     };
-    let result: TabId = serde_json::from_value(send_control(e, json!({"op":op,"url":url}), c)?)?;
+    let result = send_mutation(e, json!({"op":op,"url":url}), c)?;
     ensure!(
         result.profile == e.profile
             && safe_id(&result.session)
@@ -683,10 +731,21 @@ fn request_deadline(body: &Value, now: u64) -> Result<Duration> {
         .ok_or_else(|| anyhow!("Browser request deadline invalid or expired"))?;
     Ok(Duration::from_millis(remaining))
 }
-fn matching_response(rx: &mpsc::Receiver<Value>, id: &str, deadline: Instant) -> Result<Value> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    ensure!(!remaining.is_zero(), "Browser response timed out");
-    let value = rx.recv_timeout(remaining)?;
+fn matching_response(
+    rx: &mpsc::Receiver<Value>,
+    id: &str,
+    deadline: Instant,
+    mut check_client: impl FnMut() -> Result<()>,
+) -> Result<Value> {
+    let value = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "Browser response timed out");
+        match rx.recv_timeout(remaining.min(Duration::from_millis(25))) {
+            Ok(value) => break value,
+            Err(mpsc::RecvTimeoutError::Timeout) => check_client()?,
+            Err(error) => return Err(error.into()),
+        }
+    };
     ensure!(Instant::now() < deadline, "Browser response timed out");
     ensure!(
         value["request"] == id && value["ok"].is_boolean(),
@@ -996,7 +1055,8 @@ pub fn native_host(origin: &str) -> Result<()> {
         hello["op"] == "hello" && safe_id(&profile),
         "Invalid browser handshake"
     );
-    let endpoint = Endpoint::new(profile.clone())?;
+    let mut endpoint = Endpoint::new(profile.clone())?;
+    endpoint.paged_inventory = hello["paged_inventory"].as_bool() == Some(true);
     let mut listener = pipe::Listener::bind(&endpoint.token, crate::security::local_pipe_acl()?)?;
     ensure!(
         !disconnected.load(std::sync::atomic::Ordering::Acquire),
@@ -1084,6 +1144,7 @@ pub fn native_host(origin: &str) -> Result<()> {
             op,
             "ping"
                 | "list"
+                | "list_page"
                 | "focus"
                 | "new_tab"
                 | "new_window"
@@ -1120,17 +1181,24 @@ pub fn native_host(origin: &str) -> Result<()> {
                 continue;
             }
         };
-        let deadline = Instant::now() + remaining.min(Duration::from_secs(10));
+        let deadline = Instant::now() + remaining;
         let id = token()?;
         let mut request = body.clone();
         request["request"] = Value::String(id.clone());
         send_native(request)?;
-        let (response, failed) = match matching_response(&rx, &id, deadline) {
+        let (response, failed) = match matching_response(&rx, &id, deadline, || {
+            socket.set_read_timeout(Duration::from_millis(10));
+            let mut probe = [0u8; 1];
+            match socket.read(&mut probe) {
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(()),
+                _ => bail!("Browser request client disconnected or sent unexpected data"),
+            }
+        }) {
             Ok(v) if !disconnected.load(std::sync::atomic::Ordering::Acquire) => (v, false),
-            _ => (
-                json!({"ok":false,"error":"Browser response missing, expired or invalid"}),
-                true,
-            ),
+            _ => {
+                let _ = send_native(json!({"op":"cancel","request":id}));
+                (json!({"ok":false,"error":"Browser response missing, expired or invalid"}), true)
+            }
         };
         let reply = json!({"token":endpoint.token,"ok":response["ok"],"result":response["result"],"error":response["error"]});
         let _ = reply_and_ack(&mut socket, &reply, &endpoint.token);
@@ -1435,18 +1503,18 @@ mod response_contract_tests {
         let (tx, rx) = mpsc::channel();
         tx.send(json!({"request":"old","ok":true})).unwrap();
         assert!(
-            matching_response(&rx, "current", Instant::now() + Duration::from_secs(1)).is_err()
+            matching_response(&rx, "current", Instant::now() + Duration::from_secs(1), || Ok(())).is_err()
         );
         tx.send(json!({"request":"current","ok":true})).unwrap();
-        assert!(matching_response(&rx, "current", Instant::now()).is_err());
-        assert!(matching_response(&rx, "current", Instant::now() + Duration::from_secs(1)).is_ok());
+        assert!(matching_response(&rx, "current", Instant::now(), || Ok(())).is_err());
+        assert!(matching_response(&rx, "current", Instant::now() + Duration::from_secs(1), || Ok(())).is_ok());
     }
     #[test]
     fn malformed_reply_is_not_a_valid_completion() {
         let (tx, rx) = mpsc::channel();
         tx.send(json!({"request":"current","ok":"true"})).unwrap();
         assert!(
-            matching_response(&rx, "current", Instant::now() + Duration::from_secs(1)).is_err()
+            matching_response(&rx, "current", Instant::now() + Duration::from_secs(1), || Ok(())).is_err()
         );
     }
 }
