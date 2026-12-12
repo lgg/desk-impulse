@@ -62,7 +62,7 @@ fn action_button(ui: &mut Ui, label: impl Into<egui::WidgetText>) -> egui::Respo
 
 fn button_feedback(ui: &Ui, response: egui::Response) -> egui::Response {
     let emphasis = ui.ctx().animate_bool_with_time(
-        response.id,
+        response.id.with("feedback"),
         response.enabled() && (response.hovered() || response.has_focus()),
         0.14,
     );
@@ -114,7 +114,6 @@ fn inventory_button(ui: &mut Ui, label: &str, pending: bool) -> bool {
 }
 
 fn dashboard_style(dark: bool) -> egui::Style {
-    let mut style = egui::Style::default();
     let mut v = if dark {
         egui::Visuals::dark()
     } else {
@@ -173,8 +172,11 @@ fn dashboard_style(dark: bool) -> egui::Style {
     } else {
         Color32::from_rgb(36, 76, 158)
     };
-    style.visuals = v;
-    style.animation_time = 0.16;
+    let mut style = egui::Style {
+        visuals: v,
+        animation_time: 0.16,
+        ..Default::default()
+    };
     style.spacing.item_spacing = Vec2::new(10.0, 10.0);
     style.spacing.button_padding = Vec2::new(13.0, 8.0);
     style.spacing.interact_size = Vec2::new(44.0, 34.0);
@@ -2105,33 +2107,35 @@ impl Desktop {
             let r = self
                 .displays
                 .iter()
-                .map(|d| d.area.x + d.area.w)
+                .map(|d| d.area.x.saturating_add(d.area.w))
                 .max()
                 .unwrap_or(1);
             let b = self
                 .displays
                 .iter()
-                .map(|d| d.area.y + d.area.h)
+                .map(|d| d.area.y.saturating_add(d.area.h))
                 .max()
                 .unwrap_or(1);
-            let scale = (ui.available_width().min(550.0) / (r - l).max(1) as f32)
-                .min(200.0 / (b - top).max(1) as f32);
+            let scale = (ui.available_width().min(550.0) / r.saturating_sub(l).max(1) as f32)
+                .min(200.0 / b.saturating_sub(top).max(1) as f32);
             let (rect, _) = ui.allocate_exact_size(
-                Vec2::new((r - l) as f32 * scale, (b - top) as f32 * scale),
+                Vec2::new(r.saturating_sub(l) as f32 * scale, b.saturating_sub(top) as f32 * scale),
                 egui::Sense::hover(),
             );
             for (i, d) in self.displays.iter().enumerate() {
                 let rr = egui::Rect::from_min_size(
                     rect.min
                         + Vec2::new(
-                            (d.area.x - l) as f32 * scale,
-                            (d.area.y - top) as f32 * scale,
+                            d.area.x.saturating_sub(l) as f32 * scale,
+                            d.area.y.saturating_sub(top) as f32 * scale,
                         ),
                     Vec2::new(d.area.w as f32 * scale, d.area.h as f32 * scale),
                 )
                 .shrink(3.0);
+                if !rr.is_positive() { continue; }
                 ui.painter()
                     .rect_filled(rr, 10.0, ui.visuals().selection.bg_fill);
+                ui.painter().rect_stroke(rr, 10.0, ui.visuals().widgets.inactive.bg_stroke, egui::StrokeKind::Inside);
                 ui.painter().text(
                     rr.center(),
                     egui::Align2::CENTER_CENTER,
@@ -2142,12 +2146,12 @@ impl Desktop {
             }
         }
         for (i, d) in self.displays.iter().enumerate() {
-            ui.group(|ui|{ui.strong(format!("{} · {} × {} · {} DPI",i+1,d.area.w,d.area.h,d.dpi));ui.label(&d.label);
+            ui.push_id(&d.id, |ui| surface(ui, |ui| { ui.strong(format!("{} · {} × {} · {} DPI",i+1,d.area.w,d.area.h,d.dpi));ui.label(&d.label);
             if d.id.starts_with("session:"){ui.label(t("Display identity is ambiguous; naming is disabled until a stable device ID is available."));return;}
             let mut name=self.draft.display_names.get(&d.id).cloned().unwrap_or_default();
             ui.add(egui::TextEdit::singleline(&mut name).hint_text(t("Custom display name")).desired_width(f32::INFINITY));
             if name.trim().is_empty(){self.draft.display_names.remove(&d.id);}else{self.draft.display_names.insert(d.id.clone(),name);}
-        });
+        }));
         }
         let missing: Vec<_> = self
             .draft
@@ -2191,6 +2195,7 @@ impl Desktop {
             "Settings",
             "Local-first. No accounts, telemetry or clipboard history.",
         );
+        surface(ui, |ui| {
         combo(
             ui,
             "theme",
@@ -2222,7 +2227,8 @@ impl Desktop {
             ui.ctx().copy_text(self.client.path.display().to_string());
             self.status = t("Configuration path copied");
         }
-        ui.separator();
+        });
+        surface(ui, |ui| {
         ui.heading(t("Chrome companion"));
         ui.label(t("Optional integration for exact tab matching and browser window controls."));
         ui.label(t("1. Open chrome://extensions in Chrome and enable Developer mode."));
@@ -2270,7 +2276,8 @@ impl Desktop {
                 self.refresh_tabs();
             }
         });
-        ui.separator();
+        });
+        surface(ui, |ui| {
         ui.heading(t("Import / export"));
         ui.label(t(
             "Exports include private snippet text and action parameters. Keep them private.",
@@ -2312,6 +2319,7 @@ impl Desktop {
                     Arc::new(self.draft.clone()),
                 ));
             }
+        });
         });
         ui.separator();
         if action_button(ui, t("About DeskImpulse")).clicked() {
@@ -2369,6 +2377,7 @@ impl Desktop {
 
     fn request_quit(&mut self, ctx: &egui::Context) {
         self.cancel_recording();
+        self.import_confirm = None;
         if self.quit || self.quit_pending {
             return;
         }
@@ -2488,11 +2497,9 @@ impl Desktop {
         }
         let mut done = false;
         let mut captured = false;
-        egui::Window::new(t("Record shortcut"))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
+        egui::Modal::new(egui::Id::new("record-shortcut")).show(ctx, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.heading(t("Record shortcut"));
                 ui.label(t("Press a modifier and a key. Escape cancels."));
                 if action_button(ui, t("Cancel")).clicked() {
                     done = true;
@@ -2656,7 +2663,8 @@ impl eframe::App for Desktop {
                     ui.add_space(18.0);
                     ui.label(RichText::new(t("Workspace")).small().strong());
                     for (page, name) in NAVIGATION {
-                        if ui.add_sized([ui.available_width(), 38.0], egui::Button::new(t(name)).selected(self.page == page)).clicked() {
+                        let response = ui.add_sized([ui.available_width(), 38.0], egui::Button::new(t(name)).selected(self.page == page));
+                        if button_feedback(ui, response).clicked() {
                             self.navigate(page);
                         }
                     }
@@ -2700,11 +2708,9 @@ impl eframe::App for Desktop {
         if let Some((_, confirmed_draft)) = &self.import_confirm {
             let unchanged = confirmed_draft.as_ref() == &self.draft;
             let mut decision = None;
-            egui::Window::new(t("Confirm import"))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
+            egui::Modal::new(egui::Id::new("confirm-import")).show(ctx, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.heading(t("Confirm import"));
                     ui.label(t(
                         "Import replaces unsaved changes. Cancel to save them first.",
                     ));
@@ -2731,15 +2737,13 @@ impl eframe::App for Desktop {
                 }
             }
         }
-        if self.quit_prompt {
-            egui::Window::new(t("Confirm exit"))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
+        if self.quit_prompt || self.quit_pending {
+            egui::Modal::new(egui::Id::new("confirm-exit")).show(ctx, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.heading(t("Confirm exit"));
                     if self.pending.is_some() {
                         ui.label(t("Settings are being saved."));
-                        if action_button(ui, t("Wait and quit")).clicked() {
+                        if enabled_button(ui, !self.quit_pending, egui::Button::new(t("Wait and quit"))).clicked() {
                             self.quit_pending = true;
                             self.quit_prompt = false;
                         }
@@ -2908,6 +2912,7 @@ mod ui_load_tests {
             for width in [600.0, 1100.0] {
                 for index in 0..KINDS.len() {
                     let context = egui::Context::default();
+                    context.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
                     context.set_style(dashboard_style(dark));
                     let mut action = new_action(index, &settings);
                     let mut query = String::new();

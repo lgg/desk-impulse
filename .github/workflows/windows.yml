@@ -91,6 +91,9 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Rustfmt could not generate a correction' }
             git diff --binary --output=dist/coverage/rustfmt.patch
             if ($LASTEXITCODE -ne 0) { throw 'Could not retain formatting correction' }
+            Write-Output "RUSTFMT_PATCH_BEGIN"
+            Get-Content dist/coverage/rustfmt.patch
+            Write-Output "RUSTFMT_PATCH_END"
             git restore --worktree -- crates
             if ($LASTEXITCODE -ne 0) { throw 'Could not restore original source for validation' }
             git diff --exit-code
@@ -98,7 +101,7 @@ jobs:
             throw 'Formatting check failed; exact correction saved in diagnostic artifact'
           }
       - name: Validate source and execute tests
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && steps.reuse.outputs.matched != 'true' }}
+        if: steps.reuse.outputs.matched != 'true'
         shell: pwsh
         run: |
           $meta = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
