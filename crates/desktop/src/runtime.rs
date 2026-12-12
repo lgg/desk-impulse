@@ -834,12 +834,20 @@ fn startup_transaction(
         }
         commit()
     })();
-    if result.is_err() && changed && !read().is_ok_and(|actual| actual == previous) {
-        let restored = write(previous.as_deref())
-            .and_then(|_| read())
-            .is_ok_and(|actual| actual == previous);
-        if !restored {
-            return Err(HotkeyFailure::StartupRollback.into());
+    if result.is_err() && changed {
+        match read() {
+            Ok(actual) if actual == previous => {}
+            Ok(actual) if actual == desired => {
+                let restored = write(previous.as_deref())
+                    .and_then(|_| read())
+                    .is_ok_and(|actual| actual == previous);
+                if !restored {
+                    return Err(HotkeyFailure::StartupRollback.into());
+                }
+            }
+            // An unrelated registry writer may have changed the value while
+            // settings were being saved. Never overwrite an unowned value.
+            _ => return Err(HotkeyFailure::StartupRollback.into()),
         }
     }
     result
@@ -2428,6 +2436,32 @@ mod startup_transaction_regression {
             Some(HotkeyFailure::StartupRollback)
         ));
         assert_eq!(writes.get(), 2);
+    }
+
+    #[test]
+    fn failed_save_does_not_overwrite_unrelated_registry_edit() {
+        let registry = RefCell::new(Some(OsString::from("old")));
+        let external = Some(OsString::from("external edit"));
+        let writes = Cell::new(0);
+        let result = startup_transaction(
+            None,
+            || Ok(registry.borrow().clone()),
+            |value| {
+                writes.set(writes.get() + 1);
+                registry.replace(value.map(|s| s.to_os_string()));
+                Ok(())
+            },
+            || {
+                registry.replace(external.clone());
+                bail!("external settings change")
+            },
+        );
+        assert!(matches!(
+            result.unwrap_err().downcast_ref::<HotkeyFailure>(),
+            Some(HotkeyFailure::StartupRollback)
+        ));
+        assert_eq!(writes.get(), 1);
+        assert_eq!(*registry.borrow(), external);
     }
 
     #[test]

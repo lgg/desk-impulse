@@ -208,5 +208,6 @@
   "Export valid draft": "Export valid draft",
   "Saved; external triggers are unsupported and inactive": "Saved; external triggers are unsupported and inactive",
   "Saved external triggers are unsupported and inactive": "Saved external triggers are unsupported and inactive",
-  "Draft exported; keep the private file and restart to reload external settings": "Draft exported; keep the private file and restart to reload external settings"
+  "Draft exported; keep the private file and restart to reload external settings": "Draft exported; keep the private file and restart to reload external settings",
+  "Finish or cancel shortcut recording first": "Finish or cancel shortcut recording first"
 }

@@ -503,35 +503,43 @@ impl NameSearch {
 fn preview_name(name: &str) -> String {
     let mut chars = name.chars();
     let mut result: String = chars.by_ref().take(100).collect();
-    if chars.next().is_some() { result.push('…'); }
+    if chars.next().is_some() {
+        result.push('…');
+    }
     result
 }
 fn args_editor(ui: &mut Ui, args: &mut Vec<String>) {
     ui.label(t("Arguments · one field per argument"));
     let mut remove = None;
     let row_height = ui.spacing().interact_size.y;
-    egui::ScrollArea::vertical().id_salt("argument_rows").max_height(240.0)
+    egui::ScrollArea::vertical()
+        .id_salt("argument_rows")
+        .max_height(240.0)
         .show_rows(ui, row_height, args.len(), |ui, range| {
-    for i in range {
-        let arg = &mut args[i];
-        ui.push_id(i, |ui| { ui.horizontal(|ui| {
-            if arg.len() > 4 * 32767 || arg.encode_utf16().count() >= 32767 {
-                ui.label(t("Oversized argument retained; remove or replace it before running"));
-                if ui.small_button(t("Clear")).clicked() {
-                    arg.clear();
-                }
-            } else {
-                ui.add(
-                    egui::TextEdit::singleline(arg)
-                        .desired_width((ui.available_width() - 42.0).max(80.0)),
-                );
+            for i in range {
+                let arg = &mut args[i];
+                ui.push_id(i, |ui| {
+                    ui.horizontal(|ui| {
+                        if arg.len() > 4 * 32767 || arg.encode_utf16().count() >= 32767 {
+                            ui.label(t(
+                                "Oversized argument retained; remove or replace it before running",
+                            ));
+                            if ui.small_button(t("Clear")).clicked() {
+                                arg.clear();
+                            }
+                        } else {
+                            ui.add(
+                                egui::TextEdit::singleline(arg)
+                                    .desired_width((ui.available_width() - 42.0).max(80.0)),
+                            );
+                        }
+                        if ui.small_button("−").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                });
             }
-            if ui.small_button("−").clicked() {
-                remove = Some(i);
-            }
-        }); });
-    }
-    });
+        });
     if let Some(i) = remove {
         args.remove(i);
     }
@@ -1270,6 +1278,10 @@ impl Desktop {
     }
 
     fn submit(&mut self, job: Job) {
+        if self.recording.is_some() && matches!(&job, Job::Apply(_) | Job::Import(_) | Job::ExportDraft(..)) {
+            self.status = t("Finish or cancel shortcut recording first");
+            return;
+        }
         if self.client.read_only && crate::runtime::writes_settings(&job) {
             self.status = t("Read-only settings: persistent changes are disabled");
             return;
@@ -2132,7 +2144,10 @@ impl eframe::App for Desktop {
                 }
                 if ui
                     .add_enabled(
-                        dirty && self.pending.is_none() && !self.client.read_only,
+                        dirty
+                            && self.pending.is_none()
+                            && self.recording.is_none()
+                            && !self.client.read_only,
                         egui::Button::new(t("Save changes")).fill(ACCENT.gamma_multiply(0.55)),
                     )
                     .clicked()
@@ -2141,7 +2156,7 @@ impl eframe::App for Desktop {
                 }
                 if ui
                     .add_enabled(
-                        dirty && self.pending.is_none(),
+                        dirty && self.pending.is_none() && self.recording.is_none(),
                         egui::Button::new(t("Discard changes")),
                     )
                     .clicked()

@@ -1549,8 +1549,14 @@ impl Platform for Windows {
         let mut outcome = match self.perform(action, settings, ctx, outputs, control) {
             Ok(o) => o,
             Err(e) => {
-                let mut out = Outcome::new(control.check().err().unwrap_or(Status::Failed), e.to_string());
-                if e.is::<bridge::BrowserMutationUnknown>() {
+                let uncertain = e.is::<bridge::BrowserMutationUnknown>();
+                let status = control.check().err().unwrap_or(if uncertain {
+                    Status::Partial
+                } else {
+                    Status::Failed
+                });
+                let mut out = Outcome::new(status, e.to_string());
+                if uncertain {
                     out = out.with_diagnostic(DiagnosticCode::BrowserOutcomeUnknown);
                 }
                 out
