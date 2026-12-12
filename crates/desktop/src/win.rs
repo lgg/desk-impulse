@@ -1902,33 +1902,42 @@ pub fn window_icon(executable: &str) -> Option<Vec<u8>> {
 }
 
 #[repr(C)]
+#[derive(Default, PartialEq, Eq)]
 struct FileIdentityInfo {
-    attributes: u32,
-    created: FileTime,
-    accessed: FileTime,
-    written: FileTime,
-    volume: u32,
-    size_high: u32,
-    size_low: u32,
-    links: u32,
-    index_high: u32,
-    index_low: u32,
+    volume: u64,
+    identifier: [u8; 16],
 }
 #[link(name = "kernel32")]
 extern "system" {
-    fn GetFileInformationByHandle(file: Handle, info: *mut FileIdentityInfo) -> Bool;
+    fn GetFileInformationByHandleEx(
+        file: Handle,
+        class: i32,
+        info: *mut c_void,
+        size: u32,
+    ) -> Bool;
 }
-fn file_identity(path: &Path) -> Option<(u32, u64)> {
-    use std::os::windows::io::AsRawHandle;
-    let file = std::fs::File::open(path).ok()?;
-    // SAFETY: this live file handle and writable repr(C) buffer remain valid
-    // for the synchronous query.
-    let mut info: FileIdentityInfo = unsafe { std::mem::zeroed() };
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as Handle, &mut info) } == 0 {
-        return None;
-    }
-    let index = (u64::from(info.index_high) << 32) | u64::from(info.index_low);
-    (index != 0).then_some((info.volume, index))
+fn file_identity(path: &Path) -> Option<FileIdentityInfo> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_ID_INFO_CLASS: i32 = 18;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(7)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let mut info = FileIdentityInfo::default();
+    // SAFETY: the live file handle and writable FILE_ID_INFO buffer remain
+    // valid for the synchronous query; backup semantics also permits directory handles.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as Handle,
+            FILE_ID_INFO_CLASS,
+            (&mut info as *mut FileIdentityInfo).cast(),
+            std::mem::size_of::<FileIdentityInfo>() as u32,
+        )
+    };
+    (ok != 0 && info.identifier != [0; 16]).then_some(info)
 }
 pub fn same_file_path(a: &Path, b: &Path) -> bool {
     if !a.is_absolute() || !b.is_absolute() || a.to_str().is_none() || b.to_str().is_none() {
