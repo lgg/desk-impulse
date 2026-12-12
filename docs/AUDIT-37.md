@@ -40,3 +40,31 @@ Baseline: `bad466013de571ca2ee8d7c0c9b30a5dbb4c63bb`. All 34 issue items remain 
 | A57 | Full Run command UTF-16 limit | Boundary tests |
 
 Do not merge until the code is complete, formatted, and the final strict gate succeeds. Physical Windows acceptance is separate (#29). Do not publish a release under this audit request.
+
+## Continuation checkpoint
+
+The follow-up implementation adds revision-aware import confirmation, a normalized
+search cache, lossless draft export, explicit inactive external triggers, bounded
+paged inventory snapshots, request-phase decoding, stronger native identity and
+Undo evidence, monitor/overlay prerequisite tests, preset-choice tests, fatal-exit
+tests, and deduplicated dependency validation without rewriting stored output
+references. Release reconciliation now has isolated failure-path tests.
+
+Observed in a standalone JavaScript fixture harness: all 43 browser scenarios and
+all 5 release-reconciliation scenarios passed. The harness executes the fetched
+JavaScript with mocked Chrome and Node interfaces; this is not a native Node
+coverage run, Windows integration test, or release publication.
+
+The Windows gate is configured to collect Rust line coverage, JavaScript coverage,
+RustSec output, and a locked Windows dependency tree, while retaining strict format
+and Clippy checks. The `paste` dependency is known to have a maintenance advisory
+(RUSTSEC-2024-0436); upgrading its AccessKit/eframe parents requires compatibility
+testing. Accessibility is not disabled and advisory checks are not suppressed.
+The pinned supported toolchain is not a demonstrated minimum Rust version.
+
+Remaining gate prerequisites: real rustfmt, locked Rust compilation and regression
+tests, inspection of current target dependency audit results, and remaining native
+and UI integration scenarios from the table. No actual coverage percentages have
+been measured. Neither a CI run nor a merge nor a release was initiated at this
+checkpoint. The issue remains open; a passing isolated JavaScript harness does not
+close the Rust/Windows findings.

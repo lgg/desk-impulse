@@ -600,10 +600,24 @@ impl Action {
             )
     }
     pub fn requires_workflow(&self) -> bool {
-        !self.output_dependencies().is_empty()
+        match self {
+            Self::Focus {
+                window: WindowTarget::Output(_),
+                ..
+            }
+            | Self::Transfer {
+                window: WindowTarget::Output(_),
+                ..
+            } => true,
+            Self::Arrange { selection, .. } => {
+                selection.rule == Selection::WorkflowOutputs && !selection.outputs.is_empty()
+            }
+            _ => false,
+        }
     }
 
-    fn output_dependencies(&self) -> Vec<&str> {
+    // Only the dependency graph is deduplicated. Persisted output order is unchanged.
+    fn output_dependencies(&self) -> HashSet<&str> {
         match self {
             Self::Focus {
                 window: WindowTarget::Output(id),
@@ -612,11 +626,11 @@ impl Action {
             | Self::Transfer {
                 window: WindowTarget::Output(id),
                 ..
-            } => vec![id],
+            } => HashSet::from([id.as_str()]),
             Self::Arrange { selection, .. } if selection.rule == Selection::WorkflowOutputs => {
                 selection.outputs.iter().map(String::as_str).collect()
             }
-            _ => vec![],
+            _ => HashSet::new(),
         }
     }
     pub fn references_action(&self, id: &str) -> bool {
@@ -736,6 +750,12 @@ impl Settings {
                 "Duplicate or empty display name"
             );
         }
+        let layout_producers: HashSet<_> = self
+            .actions
+            .iter()
+            .filter(|a| a.action.produces_layout_windows())
+            .map(|a| a.id.as_str())
+            .collect();
         for a in &self.actions {
             match &a.action {
                 Action::Launch { placement, .. }
@@ -826,9 +846,7 @@ impl Settings {
                                 && selection
                                     .outputs
                                     .iter()
-                                    .all(|id| self.actions.iter().any(
-                                        |a| &a.id == id && a.action.produces_layout_windows()
-                                    ))),
+                                    .all(|id| layout_producers.contains(id.as_str()))),
                         "Workflow layout requires valid outputs"
                     );
                     ensure!(
@@ -925,14 +943,12 @@ impl Settings {
 
     fn validate_output_graph(&self) -> Result<()> {
         // Kahn's algorithm avoids recursion on imported action graphs.
-        let mut remaining: std::collections::BTreeMap<&str, usize> = self
-            .actions
-            .iter()
-            .map(|a| (a.id.as_str(), a.action.output_dependencies().len()))
-            .collect();
-        let mut consumers = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+        let mut remaining = BTreeMap::<&str, usize>::new();
+        let mut consumers = BTreeMap::<&str, Vec<&str>>::new();
         for action in &self.actions {
-            for source in action.action.output_dependencies() {
+            let dependencies = action.action.output_dependencies();
+            remaining.insert(action.id.as_str(), dependencies.len());
+            for source in dependencies {
                 consumers
                     .entry(source)
                     .or_default()
@@ -1484,5 +1500,50 @@ mod external_trigger_compatibility_tests {
         assert!(decoded.has_enabled_external_triggers());
         settings.triggers[0].enabled = false;
         assert!(!settings.has_enabled_external_triggers());
+    }
+}
+
+#[cfg(test)]
+mod large_output_graph_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_output_references_preserve_settings_but_use_one_graph_edge() {
+        let settings = Settings {
+            actions: vec![
+                ActionSpec {
+                    id: "producer".into(),
+                    name: "Producer".into(),
+                    action: Action::Focus {
+                        window: WindowTarget::Foreground,
+                        toggle: false,
+                        placement: None,
+                    },
+                },
+                ActionSpec {
+                    id: "consumer".into(),
+                    name: "Consumer".into(),
+                    action: Action::Arrange {
+                        selection: WindowSelection {
+                            rule: Selection::WorkflowOutputs,
+                            count: 1,
+                            executable_filter: String::new(),
+                            include_minimized: false,
+                            outputs: vec!["producer".into(); 100_000],
+                        },
+                        display: DisplayTarget::Primary,
+                        layout: Layout::Auto,
+                        gap: 0,
+                        padding: 0,
+                    },
+                },
+            ],
+            ..Settings::default()
+        };
+        assert!(settings.actions[1].action.requires_workflow());
+        assert_eq!(settings.actions[1].action.output_dependencies().len(), 1);
+        assert!(settings.validate().is_ok());
+        let bytes = serde_json::to_vec(&settings).unwrap();
+        assert_eq!(crate::config::decode(&bytes).unwrap(), settings);
     }
 }
