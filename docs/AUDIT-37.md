@@ -68,3 +68,46 @@ and UI integration scenarios from the table. No actual coverage percentages have
 been measured. Neither a CI run nor a merge nor a release was initiated at this
 checkpoint. The issue remains open; a passing isolated JavaScript harness does not
 close the Rust/Windows findings.
+
+## Follow-up — remaining diagnostics and final gate
+
+Changes after `22c5d67` exercise continued workflow failures and cancellation
+without losing earlier safe effects (A26/A45); distinguish uncertain browser
+mutations from known rejection (A29); preserve unrelated Windows Run registry
+edits during failed settings transactions (A31/A57); prevent persisting a
+placeholder shortcut during recording (A33); exercise the real CLI page producer
+and consumer with Unicode, bad offsets, revisions and a global deadline (A27);
+and test case-sensitive and unrepresentable image identity (A54).
+
+Dependency preflight: the tracked lockfile contains 446 package records.
+The RustSec advisory-db tree contains 76 advisories whose package name occurs in
+that lockfile; name matches are not vulnerability counts. The targeted
+version comparison verified that locked anyhow 1.0.105, serde_json 1.0.157,
+url 2.5.9, bytes 1.12.2, event-listener 5.4.2, memmap2 0.9.12,
+rand 0.8.8, tokio 1.54.1 and webbrowser 1.2.8 satisfy the inspected fixes,
+and arrayref 0.3.9 is outside the inspected compromised version.
+This is not a comprehensive execution of RustSec.
+
+The lockfile contains quick-xml 0.30.0 (via zbus_xml 4.0.0), affected
+by RUSTSEC-2026-0194 and RUSTSEC-2026-0195; quick-xml 0.41.0
+satisfies both fixes. The D-Bus dependency chain suggests a non-Windows
+path, but the actual Windows resolution must confirm it. Do not ignore
+these advisories globally. The gate retains the scanner report and a
+separate classification based on Cargo's locked target-filtered metadata,
+including build and dev dependencies. A vulnerability, unsoundness or yanked
+dependency in the reachable target graph blocks validation. Maintenance
+warnings are retained for review; they are not described as fixed.
+
+In addition to paste (RUSTSEC-2024-0436), rustybuzz (RUSTSEC-2026-0206)
+and ttf-parser (RUSTSEC-2026-0192) have unmaintained advisories with no
+patched versions. The current build chain includes resvg/usvg and the
+AccessKit UI dependency. Do not remove accessibility or change the rendering
+stack merely to conceal warnings; parent upgrades need a separately verified
+locked dependency resolution and native regression testing.
+
+Four new audit-classification fixture scenarios passed in an isolated
+JavaScript harness. It is not a real cargo-audit run. The previously passing
+43 browser and 5 release scenarios were not rerun here. The candidate still
+requires actual rustfmt, Clippy, locked Rust tests, measured coverage and the
+Windows build. The native toolchain is unavailable in the current environment,
+and no CI, merge or publication was initiated.
