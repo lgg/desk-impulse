@@ -68,6 +68,7 @@ jobs:
           if (Test-Path dist) { Remove-Item dist -Recurse -Force -ErrorAction Stop }
           "matched=false" >> $env:GITHUB_OUTPUT
       - name: Install Rust toolchain components
+        id: toolchain
         if: steps.reuse.outputs.matched != 'true'
         shell: pwsh
         run: |
@@ -78,12 +79,28 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo install cargo-audit --version 0.23.0 --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Validate source and execute tests
+      - name: Verify formatting and retain exact formatter patch on failure
         if: steps.reuse.outputs.matched != 'true'
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force dist/coverage | Out-Null
           cargo fmt --all -- --check
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $formatStatus = $LASTEXITCODE
+          if ($formatStatus -ne 0) {
+            cargo fmt --all
+            if ($LASTEXITCODE -ne 0) { throw 'Rustfmt could not generate a correction' }
+            git diff --binary --output=dist/coverage/rustfmt.patch
+            if ($LASTEXITCODE -ne 0) { throw 'Could not retain formatting correction' }
+            git restore --worktree -- crates
+            if ($LASTEXITCODE -ne 0) { throw 'Could not restore original source for validation' }
+            git diff --exit-code
+            if ($LASTEXITCODE -ne 0) { throw 'Source was modified outside the expected Rust files' }
+            throw 'Formatting check failed; exact correction saved in diagnostic artifact'
+          }
+      - name: Validate source and execute tests
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && steps.reuse.outputs.matched != 'true' }}
+        shell: pwsh
+        run: |
           $meta = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $versions = @($meta.packages | ForEach-Object { $_.version } | Sort-Object -Unique)
