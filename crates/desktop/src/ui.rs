@@ -1,6 +1,6 @@
 use crate::{
     locale::t,
-    runtime::{Client, Event, Job},
+    runtime::{Client, ControlKind, Event, Job},
     win,
 };
 use desk_impulse_core::{
@@ -104,7 +104,7 @@ fn inventory_button(ui: &mut Ui, label: &str, pending: bool) -> bool {
         if pending {
             ui.spinner();
         }
-        ui.add_enabled(
+        enabled_button(ui, 
             !pending,
             egui::Button::new(t(if pending { "Refreshing…" } else { label })),
         )
@@ -264,6 +264,18 @@ fn new_action(kind: usize, s: &Settings) -> Action {
         _ => Action::Undo,
     }
 }
+const ACTION_DESCRIPTIONS: [&str; 10] = [
+    "Launch or focus an application. Configure arguments, elevation and placement.",
+    "Focus, position or toggle a specific window.",
+    "Open websites or find existing tabs. Exact tab controls need the Chrome companion.",
+    "Arrange recent or visible windows in columns, rows or a grid.",
+    "Move a window or a group of windows to another display.",
+    "Swap window groups between two named displays.",
+    "Copy a saved snippet to the clipboard.",
+    "Run an executable with explicit arguments and optional elevation.",
+    "Chain actions with conditions and controlled error handling.",
+    "Restore the last supported layout or display transfer.",
+];
 const KINDS: [&str; 10] = [
     "Application",
     "Window",
@@ -334,8 +346,7 @@ fn snippet_editor(ui: &mut Ui, id: &str, text: &mut Arc<String>, offset: &mut us
     ui.label(t("Exact text"));
     if text.len() > SNIPPET_PAGE_BYTES || *offset > 0 {
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(range.start > 0, egui::Button::new(t("Previous text page")))
+            if enabled_button(ui, range.start > 0, egui::Button::new(t("Previous text page")))
                 .clicked()
             {
                 navigation = -1;
@@ -347,8 +358,7 @@ fn snippet_editor(ui: &mut Ui, id: &str, text: &mut Arc<String>, offset: &mut us
                 text.len(),
                 t("bytes")
             ));
-            if ui
-                .add_enabled(
+            if enabled_button(ui, 
                     range.end < text.len(),
                     egui::Button::new(t("Next text page")),
                 )
@@ -1139,10 +1149,10 @@ fn edit_action(
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
                             ui.strong(format!("{} {}", t("Step"), i + 1));
-                            if action_button(ui, "↑").clicked() && i > 0 {
+                            if enabled_button(ui, i > 0, egui::Button::new("↑")).on_hover_text(t("Move step up")).clicked() {
                                 move_step = Some((i, i - 1));
                             }
-                            if action_button(ui, "↓").clicked() && i + 1 < len {
+                            if enabled_button(ui, i + 1 < len, egui::Button::new("↓")).on_hover_text(t("Move step down")).clicked() {
                                 move_step = Some((i, i + 1));
                             }
                             if action_button(ui, "−").clicked() {
@@ -1246,6 +1256,10 @@ struct Desktop {
     draft: Settings,
     saved: Arc<Settings>,
     pending: Option<PendingSettings>,
+    controls: std::collections::BTreeMap<ControlKind, &'static str>,
+    active_action: Option<String>,
+    hwnd: win::Hwnd,
+    guide_step: usize,
     import_confirm: Option<(PathBuf, Arc<Settings>)>,
     action_search: NameSearch,
     snippet_search: NameSearch,
@@ -1369,6 +1383,10 @@ impl Desktop {
         Ok(Self {
             saved: client.initial.clone(),
             pending: None,
+            controls: Default::default(),
+            active_action: None,
+            hwnd,
+            guide_step: 0,
             import_confirm: None,
             action_search: NameSearch::default(),
             snippet_search: NameSearch::default(),
@@ -1483,6 +1501,11 @@ impl Desktop {
             self.status = t("Read-only settings: persistent changes are disabled");
             return;
         }
+        let control = job.control_kind();
+        if control.is_some_and(|kind| self.controls.contains_key(&kind)) {
+            self.status = t("Operation already in progress");
+            return;
+        }
         let pending = match &job {
             Job::Apply(s) => Some(PendingSettings::Save(s.clone())),
             Job::Import(_) => Some(PendingSettings::Import(Arc::new(self.draft.clone()))),
@@ -1497,6 +1520,9 @@ impl Desktop {
         } else {
             if pending.is_some() {
                 self.pending = pending;
+            }
+            if let Some(kind) = control {
+                self.controls.insert(kind, kind.pending_label());
             }
             self.status = t("Working…");
         }
@@ -1557,7 +1583,22 @@ impl Desktop {
                     self.quit_pending = false;
                     self.status = s;
                 }
+                Event::ControlFinished(kind, success, message) => {
+                    self.controls.remove(&kind);
+                    if success && kind == ControlKind::Chrome {
+                        self.tabs.clear();
+                        self.tabs_state = InventoryState::Unloaded;
+                    }
+                    self.status = t(&message);
+                }
+                Event::ActionStarted(id) => {
+                    self.active_action = Some(id);
+                    self.status = t("Action running…");
+                }
                 Event::Outcome(id, out) => {
+                    if self.active_action.as_ref() == Some(&id) {
+                        self.active_action = None;
+                    }
                     let name = self
                         .saved
                         .actions
@@ -1634,6 +1675,7 @@ impl Desktop {
                 }
                 Event::StartupVerified(verified) => self.startup_verified = Some(verified),
                 Event::IdentifyFailed => {
+                    self.controls.remove(&ControlKind::Identify);
                     self.refresh_windows();
                     self.status = t("Display identification failed; refresh required");
                 }
@@ -1648,6 +1690,37 @@ impl Desktop {
             }
         }
     }
+    fn create_action(&mut self, action_kind: usize) {
+        let id = fresh();
+        let action = new_action(action_kind, &self.draft);
+        self.action_search.invalidate();
+        self.draft.actions.push(ActionSpec {
+            id: id.clone(),
+            name: t(KINDS[action_kind]),
+            action,
+        });
+        self.action = Some(id);
+        self.navigate(0);
+        self.filter.clear();
+        self.picker_filter.clear();
+        self.status = t("Action created; configure it and save changes");
+    }
+
+    fn controls_busy(&self, kind: ControlKind) -> bool {
+        self.controls.contains_key(&kind)
+    }
+
+    fn browse_json(&mut self, save: bool) {
+        match win::choose_json_file(self.hwnd, save) {
+            Ok(Some(path)) => match path.into_os_string().into_string() {
+                Ok(path) => self.path = path,
+                Err(_) => self.status = t("Selected path cannot be represented as text"),
+            },
+            Ok(None) => {}
+            Err(error) => self.status = error.to_string(),
+        }
+    }
+
     fn actions(&mut self, ui: &mut Ui) {
         section(
             ui,
@@ -1662,21 +1735,13 @@ impl Desktop {
                         ui.selectable_value(&mut self.new_kind, i, t(k));
                     }
                 });
-            if ui.add(primary_button("New action")).clicked() {
-                let id = fresh();
-                let action = new_action(self.new_kind, &self.draft);
-                self.action_search.invalidate();
-                self.draft.actions.push(ActionSpec {
-                    id: id.clone(),
-                    name: t(KINDS[self.new_kind]),
-                    action,
-                });
-                self.action = Some(id);
+            if enabled_button(ui, true, primary_button("New action")).clicked() {
+                self.create_action(self.new_kind);
             }
             if inventory_button(ui, "Refresh windows", self.window_request.is_some()) {
                 self.refresh_windows();
             }
-            if inventory_button(ui, "Refresh tabs", self.tabs_request.is_some()) {
+            if inventory_button(ui, "Refresh tabs", self.tabs_request.is_some() || self.controls_busy(ControlKind::Chrome)) {
                 self.refresh_tabs();
             }
         });
@@ -1686,6 +1751,7 @@ impl Desktop {
         if let Some(message) = self.tabs_state.hint() {
             ui.label(format!("{}: {}", t("Browser tabs"), t(message)));
         }
+        ui.label(t(ACTION_DESCRIPTIONS[self.new_kind]));
         ui.label(t("Choose a type, create an action, configure it, record a shortcut, then save."));
         if self.draft.actions.is_empty() {
             empty_state(
@@ -1703,6 +1769,9 @@ impl Desktop {
             &self.filter,
             self.draft.actions.iter().map(|a| a.name.as_str()),
         );
+        if filtered.is_empty() {
+            empty_state(ui, "No matching actions", "Change or clear the search to find other actions.");
+        }
         let mut first = std::collections::HashMap::new();
         for trigger in self
             .draft
@@ -1748,12 +1817,15 @@ impl Desktop {
             return;
         };
         let Some(index) = self.draft.actions.iter().position(|a| a.id == id) else {
+            self.action = None;
+            empty_state(ui, "Select an action", "Choose an item above to edit its behavior and shortcuts.");
             return;
         };
         ui.separator();
         let mut duplicate = false;
         let mut delete = false;
         let mut run = false;
+        ui.heading(t("1 · Action details"));
         ui.label(t("Action name"));
         if ui
             .add(
@@ -1771,16 +1843,18 @@ impl Desktop {
         ui.horizontal_wrapped(|ui| {
             duplicate = action_button(ui, t("Duplicate")).clicked();
             delete = action_button(ui, t("Delete")).clicked();
-            run = ui
-                .add_enabled(
+            run = enabled_button(ui, 
                     self.saved
                         .actions
                         .iter()
-                        .any(|a| a.id == id && !a.action.requires_workflow()),
+                        .any(|a| a.id == id && !a.action.requires_workflow()) && self.active_action.is_none(),
                     egui::Button::new(t("Run saved action")),
                 )
                 .clicked();
         });
+        ui.label(t("Run saved action uses the saved version, not unsaved edits."));
+        ui.heading(t("2 · Configure behavior"));
+        ui.label(t(ACTION_DESCRIPTIONS[kind(&edited)]));
         edit_action(
             ui,
             &mut edited,
@@ -1795,7 +1869,7 @@ impl Desktop {
         );
         self.draft.actions[index].action = edited;
         ui.separator();
-        ui.heading(t("Global shortcuts"));
+        ui.heading(t("3 · Global shortcuts"));
         ui.label(t("Record a shortcut, enable it, then save changes. Use Pause to temporarily disable all shortcuts."));
         let mut remove = None;
         let mut rec = None;
@@ -1820,7 +1894,7 @@ impl Desktop {
         if let Some(x) = remove {
             self.draft.triggers.retain(|t| t.id != x);
         }
-        if action_button(ui, t("Record shortcut")).clicked() {
+        if enabled_button(ui, self.recording.is_none(), primary_button("Record shortcut")).clicked() {
             let trigger_id = fresh();
             self.draft.triggers.push(TriggerSpec {
                 id: trigger_id.clone(),
@@ -1867,7 +1941,7 @@ impl Desktop {
             "Snippets",
             "Copy exact text, code or multiline content without opening a launcher.",
         );
-        if ui.add(primary_button("New snippet")).clicked() {
+        if enabled_button(ui, true, primary_button("New snippet")).clicked() {
             let id = fresh();
             self.snippet_search.invalidate();
             self.draft.snippets.push(Snippet {
@@ -1877,6 +1951,8 @@ impl Desktop {
             });
             self.snippet = Some(id);
             self.snippet_page = 0;
+            self.filter.clear();
+            self.status = t("Snippet created; enter its text and save changes");
         }
         if self.draft.snippets.is_empty() {
             empty_state(
@@ -1891,6 +1967,9 @@ impl Desktop {
             &self.filter,
             self.draft.snippets.iter().map(|s| s.name.as_str()),
         );
+        if filtered.is_empty() {
+            empty_state(ui, "No matching snippets", "Change or clear the search to find other snippets.");
+        }
         let row_height = ui
             .text_style_height(&egui::TextStyle::Body)
             .max(ui.spacing().interact_size.y);
@@ -1917,6 +1996,8 @@ impl Desktop {
             return;
         };
         let Some(i) = self.draft.snippets.iter().position(|s| s.id == id) else {
+            self.snippet = None;
+            empty_state(ui, "Select a snippet", "Choose a snippet above to edit its name, exact text and shortcut.");
             return;
         };
         ui.separator();
@@ -1938,6 +2019,7 @@ impl Desktop {
         ) {
             self.status = t("Snippet exceeds 4 MiB or contains NUL; edit not applied");
         }
+        ui.label(t("Bind shortcut creates or opens a copy-snippet action. Save the action and shortcut to activate it."));
         let (mut dup, mut del, mut bind) = (false, false, false);
         ui.horizontal_wrapped(|ui| {
             dup = action_button(ui, t("Duplicate")).clicked();
@@ -1997,12 +2079,11 @@ impl Desktop {
             "Name physical displays and use their identity in shortcuts.",
         );
         ui.horizontal(|ui| {
-            if inventory_button(ui, "Refresh displays", self.window_request.is_some()) {
+            if inventory_button(ui, "Refresh displays", self.window_request.is_some() || self.controls_busy(ControlKind::Identify)) {
                 self.refresh_windows();
             }
-            if ui
-                .add_enabled(
-                    self.inventory_state == InventoryState::Ready && !self.displays.is_empty(),
+            if enabled_button(ui, 
+                    self.inventory_state == InventoryState::Ready && !self.displays.is_empty() && !self.controls_busy(ControlKind::Identify),
                     egui::Button::new(t("Identify displays")),
                 )
                 .clicked()
@@ -2092,8 +2173,7 @@ impl Desktop {
                             ui.selectable_value(value, d.id.clone(), &d.label);
                         }
                     });
-                if ui
-                    .add_enabled(
+                if enabled_button(ui, 
                         eligible_rebind(&self.draft, &self.displays, &id, value),
                         egui::Button::new(t("Rebind display and dependent actions")),
                     )
@@ -2127,8 +2207,7 @@ impl Desktop {
             ui.label(t(
                 "Saved autostart and the Windows Run entry do not match or could not be verified.",
             ));
-            if ui
-                .add_enabled(
+            if enabled_button(ui, 
                     self.pending.is_none() && !self.dirty() && !self.client.read_only,
                     egui::Button::new(t("Repair saved autostart")),
                 )
@@ -2139,11 +2218,28 @@ impl Desktop {
         }
         ui.label(t("Configuration location"));
         ui.monospace(self.client.path.display().to_string());
+        if action_button(ui, t("Copy configuration path")).clicked() {
+            ui.ctx().copy_text(self.client.path.display().to_string());
+            self.status = t("Configuration path copied");
+        }
         ui.separator();
         ui.heading(t("Chrome companion"));
         ui.label(t("Optional integration for exact tab matching and browser window controls."));
         ui.label(t("1. Open chrome://extensions in Chrome and enable Developer mode."));
+        if action_button(ui, t("Copy Chrome extensions address")).clicked() {
+            ui.ctx().copy_text("chrome://extensions".into());
+            self.status = t("Address copied");
+        }
         ui.label(t("2. Choose Load unpacked and select browser/chrome next to DeskImpulse.exe."));
+        if action_button(ui, t("Copy extension folder path")).clicked() {
+            match std::env::current_exe().ok().and_then(|path| path.parent().map(|dir| dir.join("browser/chrome"))) {
+                Some(path) if path.is_dir() => {
+                    ui.ctx().copy_text(path.display().to_string());
+                    self.status = t("Extension folder path copied");
+                }
+                _ => self.status = t("Extension folder is missing; extract the entire portable ZIP"),
+            }
+        }
         ui.label(t("3. Copy the extension ID below, register the host, then reload the extension."));
         ui.label(t("4. Refresh tabs to verify the connection. Unregister the host to disable the integration."));
         if let Some(message) = self.tabs_state.hint() {
@@ -2153,9 +2249,8 @@ impl Desktop {
         }
         text_field(ui, "Extension ID", &mut self.extension_id);
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    !self.client.read_only && self.extension_id.len() == 32
+            if enabled_button(ui, 
+                    !self.client.read_only && !self.controls_busy(ControlKind::Chrome) && self.tabs_request.is_none() && self.extension_id.len() == 32
                         && self.extension_id.bytes().all(|b| (b'a'..=b'p').contains(&b)),
                     egui::Button::new(t("Register native host")),
                 )
@@ -2163,16 +2258,15 @@ impl Desktop {
             {
                 self.submit(Job::Register(self.extension_id.clone()));
             }
-            if ui
-                .add_enabled(
-                    !self.client.read_only,
+            if enabled_button(ui, 
+                    !self.client.read_only && !self.controls_busy(ControlKind::Chrome) && self.tabs_request.is_none(),
                     egui::Button::new(t("Unregister native host")),
                 )
                 .clicked()
             {
                 self.submit(Job::Unregister);
             }
-            if inventory_button(ui, "Refresh tabs", self.tabs_request.is_some()) {
+            if inventory_button(ui, "Refresh tabs", self.tabs_request.is_some() || self.controls_busy(ControlKind::Chrome)) {
                 self.refresh_tabs();
             }
         });
@@ -2181,11 +2275,19 @@ impl Desktop {
         ui.label(t(
             "Exports include private snippet text and action parameters. Keep them private.",
         ));
+        ui.label(t("Exports always create a new file; existing files are never overwritten."));
         text_field(ui, "JSON file path", &mut self.path);
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    !self.client.read_only && self.pending.is_none() && !self.path.trim().is_empty(),
+            if action_button(ui, t("Browse import file")).clicked() {
+                self.browse_json(false);
+            }
+            if action_button(ui, t("Choose export destination")).clicked() {
+                self.browse_json(true);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            if enabled_button(ui, 
+                    !self.client.read_only && self.pending.is_none() && !self.controls_busy(ControlKind::Export) && !self.path.trim().is_empty(),
                     egui::Button::new(t("Import")),
                 )
                 .clicked()
@@ -2198,11 +2300,10 @@ impl Desktop {
                     self.submit(Job::Import(path));
                 }
             }
-            if ui.add_enabled(!self.path.trim().is_empty(), egui::Button::new(t("Export"))).clicked() {
+            if enabled_button(ui, !self.path.trim().is_empty() && !self.controls_busy(ControlKind::Export), egui::Button::new(t("Export"))).clicked() {
                 self.submit(Job::Export(PathBuf::from(&self.path)));
             }
-            if ui
-                .add_enabled(self.dirty() && !self.path.trim().is_empty(), egui::Button::new(t("Export valid draft")))
+            if enabled_button(ui, self.dirty() && !self.path.trim().is_empty() && !self.controls_busy(ControlKind::Export), egui::Button::new(t("Export valid draft")))
                 .clicked()
                 && !self.path.trim().is_empty()
             {
@@ -2227,14 +2328,20 @@ impl Desktop {
             "Recent action outcomes. No snippet contents, URL history or captured keystrokes.",
         );
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(!self.history.is_empty(), egui::Button::new(t("Clear results"))).clicked() {
+            if enabled_button(ui, !self.history.is_empty(), egui::Button::new(t("Clear results"))).clicked() {
                 self.history.clear();
             }
-            if action_button(ui, t("Cancel active action")).clicked() {
+            if enabled_button(ui, self.active_action.is_some(), egui::Button::new(t("Cancel active action"))).clicked() {
                 self.client.cancel.store(true, Ordering::Release);
                 self.status = t("Cancellation requested");
             }
         });
+        if self.active_action.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(t("Action running…"));
+            });
+        }
         if self.history.is_empty() {
             empty_state(ui, "No action results yet", "Run a saved action to see its actual outcome here.");
         }
@@ -2296,37 +2403,47 @@ impl Desktop {
             (3, "04  Personalize DeskImpulse", "Choose a theme, configure startup and optionally connect Chrome.", "Open settings"),
             (4, "05  Verify your shortcuts", "Save changes, run an action and inspect the confirmed outcome.", "Open diagnostics"),
         ];
-        for (page, heading, body, button) in steps {
-            surface(ui, |ui| {
-                ui.set_min_width((ui.available_width() - 12.0).max(0.0));
-                ui.heading(t(heading));
-                ui.label(t(body));
-                if action_button(ui, t(button)).clicked() {
-                    self.navigate(page);
+        let step = self.guide_step.min(steps.len() - 1);
+        let (page, heading, body, button) = steps[step];
+        surface(ui, |ui| {
+            ui.label(format!("{} {} / {}", t("Setup step"), step + 1, steps.len()));
+            ui.add(egui::ProgressBar::new((step + 1) as f32 / steps.len() as f32).desired_width(ui.available_width()));
+            ui.add_space(8.0);
+            ui.heading(t(heading));
+            ui.label(t(body));
+            if enabled_button(ui, true, primary_button(button)).clicked() {
+                self.navigate(page);
+            }
+            ui.horizontal_wrapped(|ui| {
+                if enabled_button(ui, step > 0, egui::Button::new(t("Previous step"))).clicked() {
+                    self.guide_step -= 1;
+                }
+                if enabled_button(ui, step + 1 < steps.len(), egui::Button::new(t("Next step"))).clicked() {
+                    self.guide_step += 1;
+                }
+                if step + 1 == steps.len() && action_button(ui, t("Open workspace")).clicked() {
+                    self.navigate(0);
                 }
             });
+        });
+        let saved_shortcuts = self.saved.triggers.iter().filter(|trigger| trigger.enabled && matches!(trigger.kind, TriggerKind::Hotkey(_))).count();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("{}: {}", t("Saved actions"), self.saved.actions.len()));
+            ui.label(format!("{}: {}", t("Enabled saved shortcuts"), saved_shortcuts));
+            ui.label(format!("{}: {}", t("Saved snippets"), self.saved.snippets.len()));
+        });
+        if self.dirty() {
+            ui.label(t("Your draft is not saved yet. Save changes to activate the configured shortcuts."));
         }
         ui.add_space(8.0);
         ui.heading(t("Explore all action types"));
-        let descriptions = [
-            "Launch or focus an application. Configure arguments, elevation and placement.",
-            "Focus, position or toggle a specific window.",
-            "Open websites or find existing tabs. Exact tab controls need the Chrome companion.",
-            "Arrange recent or visible windows in columns, rows or a grid.",
-            "Move a window or a group of windows to another display.",
-            "Swap window groups between two named displays.",
-            "Copy a saved snippet to the clipboard.",
-            "Run an executable with explicit arguments and optional elevation.",
-            "Chain actions with conditions and controlled error handling.",
-            "Restore the last supported layout or display transfer.",
-        ];
         for (i, label) in KINDS.iter().enumerate() {
             surface(ui, |ui| {
                 ui.strong(t(label));
-                ui.label(t(descriptions[i]));
-                if action_button(ui, t("Configure this type")).clicked() {
+                ui.label(t(ACTION_DESCRIPTIONS[i]));
+                if action_button(ui, t("Create this action")).clicked() {
                     self.new_kind = i;
-                    self.navigate(0);
+                    self.create_action(i);
                 }
             });
         }
@@ -2465,7 +2582,7 @@ impl eframe::App for Desktop {
                 ui.image((self.brand.id(), Vec2::splat(24.0)));
                 ui.strong("DeskImpulse");
                 let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                let drag_width = (ui.available_width() - 160.0).max(0.0);
+                let drag_width = (ui.available_width() - 174.0).max(0.0);
                 let (_, drag) = ui.allocate_exact_size(Vec2::new(drag_width, 32.0), egui::Sense::click_and_drag());
                 if drag.double_clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
@@ -2490,7 +2607,7 @@ impl eframe::App for Desktop {
                 if self.client.read_only {
                     ui.label(t("Read-only settings: persistent changes are disabled"));
                 }
-                if action_button(ui, t(if self.paused { "Resume" } else { "Pause" }))
+                if enabled_button(ui, !self.controls_busy(ControlKind::Pause), egui::Button::new(t(if self.paused { "Resume" } else { "Pause" })))
                     .clicked()
                 {
                     self.submit(Job::Pause(!self.paused));
@@ -2499,8 +2616,7 @@ impl eframe::App for Desktop {
                     ui.spinner();
                     ui.label(t("Saving or importing…"));
                 }
-                if ui
-                    .add_enabled(
+                if enabled_button(ui, 
                         dirty
                             && self.pending.is_none()
                             && self.recording.is_none()
@@ -2511,8 +2627,7 @@ impl eframe::App for Desktop {
                 {
                     self.submit(Job::Apply(Arc::new(self.draft.clone())));
                 }
-                if ui
-                    .add_enabled(
+                if enabled_button(ui, 
                         dirty && self.pending.is_none() && self.recording.is_none(),
                         egui::Button::new(t("Discard changes")),
                     )
@@ -2550,8 +2665,11 @@ impl eframe::App for Desktop {
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(&self.status);
-                if self.window_request.is_some() || self.tabs_request.is_some() {
+                if self.window_request.is_some() || self.tabs_request.is_some() || !self.controls.is_empty() || self.active_action.is_some() {
                     ui.spinner();
+                }
+                for label in self.controls.values() {
+                    ui.label(t(label));
                 }
                 if dirty {
                     ui.label(RichText::new(t("Unsaved")).color(ACCENT));
@@ -2593,8 +2711,7 @@ impl eframe::App for Desktop {
                     if !unchanged {
                         ui.label(t("Draft changed; cancel and confirm the import again."));
                     }
-                    if ui
-                        .add_enabled(
+                    if enabled_button(ui, 
                             unchanged && self.pending.is_none(),
                             egui::Button::new(t("Discard draft and import")),
                         )
@@ -2628,8 +2745,7 @@ impl eframe::App for Desktop {
                         }
                     } else {
                         ui.label(t("Unsaved settings will be lost if discarded."));
-                        if ui
-                            .add_enabled(
+                        if enabled_button(ui, 
                                 !self.client.read_only && self.recording.is_none(),
                                 egui::Button::new(t("Save and quit")),
                             )
@@ -2726,6 +2842,7 @@ fn resize_edges(ctx: &egui::Context) {
     for (index, (direction, cursor, zone)) in zones.into_iter().enumerate() {
         egui::Area::new(egui::Id::new(("resize-edge", index)))
             .order(egui::Order::Foreground)
+            .movable(false)
             .fixed_pos(zone.min)
             .show(ctx, |ui| {
                 let (_, response) = ui.allocate_exact_size(zone.size(), egui::Sense::drag());
@@ -2761,7 +2878,7 @@ pub fn run(client: Client) -> anyhow::Result<()> {
         "DeskImpulse",
         options,
         Box::new(move |cc| {
-            let RawWindowHandle::Win32(handle) = cc.window_handle()?.as_raw() else {
+            let RawWindowHandle::Win32(handle) = cc.window_handle().map_err(|error| anyhow::anyhow!("Settings window handle unavailable: {error:?}"))?.as_raw() else {
                 return Err(anyhow::anyhow!("Expected a Win32 settings window").into());
             };
             Ok(Box::new(Desktop::new(client, &cc.egui_ctx, handle.hwnd.get())?))
@@ -2780,6 +2897,35 @@ mod ui_load_tests {
         let mut pages = NAVIGATION.map(|(page, _)| page);
         pages.sort_unstable();
         assert_eq!(pages, [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(KINDS.len(), ACTION_DESCRIPTIONS.len());
+    }
+
+    #[test]
+    fn all_action_editors_render_at_multiple_widths_and_themes() {
+        let settings = Settings::default();
+        let icons = std::collections::BTreeMap::new();
+        for dark in [true, false] {
+            for width in [600.0, 1100.0] {
+                for index in 0..KINDS.len() {
+                    let context = egui::Context::default();
+                    context.set_style(dashboard_style(dark));
+                    let mut action = new_action(index, &settings);
+                    let mut query = String::new();
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 760.0))),
+                        ..Default::default()
+                    };
+                    let output = context.run(input, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            edit_action(ui, &mut action, &settings, EditorInventory {
+                                windows: &[], displays: &[], tabs: &[], icons: &icons,
+                            }, &mut query);
+                        });
+                    });
+                    assert!(!output.shapes.is_empty(), "editor {index} did not render");
+                }
+            }
+        }
     }
 
     #[test]

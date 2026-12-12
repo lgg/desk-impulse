@@ -73,3 +73,5 @@ If an external settings change prevents a save, use **Export valid draft** to a 
 ## Redesigned settings window (v0.1.15)
 
 Getting started explains each setup step and all action types. Select an action type, configure it, record a shortcut, enable it and save. Use the Snippets, Displays, Settings and Diagnostics pages for their dedicated tasks. The title-bar close button hides the window; Quit in the tray or Settings exits and offers to resolve unsaved changes. About links to GitHub and documentation. Chrome setup is optional; basic system URL opening does not require the extension.
+
+Use Ctrl+S to save the current draft. Native Windows JSON file dialogs support selecting an existing import or a new export destination. Export never replaces an existing file. The Chrome setup provides copyable addresses and folder paths. Running, refreshing and control-operation feedback reflects actual accepted requests and worker results.

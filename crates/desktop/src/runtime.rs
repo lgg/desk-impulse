@@ -35,12 +35,42 @@ pub enum Job {
     Unregister,
     Shutdown,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ControlKind {
+    Pause,
+    Chrome,
+    Export,
+    Identify,
+}
+impl ControlKind {
+    pub fn pending_label(self) -> &'static str {
+        match self {
+            Self::Pause => "Updating shortcut state…",
+            Self::Chrome => "Updating Chrome integration…",
+            Self::Export => "Exporting settings…",
+            Self::Identify => "Identifying displays…",
+        }
+    }
+}
+impl Job {
+    pub fn control_kind(&self) -> Option<ControlKind> {
+        match self {
+            Self::Pause(_) => Some(ControlKind::Pause),
+            Self::Register(_) | Self::Unregister => Some(ControlKind::Chrome),
+            Self::Export(_) | Self::ExportDraft(..) => Some(ControlKind::Export),
+            Self::Identify(_) => Some(ControlKind::Identify),
+            _ => None,
+        }
+    }
+}
 pub enum Event {
     SystemTheme(bool),
     ApplyFailed(String),
     Show,
     Applied(Arc<Settings>),
     Status(String),
+    ControlFinished(ControlKind, bool, String),
+    ActionStarted(String),
     Outcome(String, Outcome),
     Inventory(
         Option<u64>,
@@ -118,6 +148,8 @@ impl EventBus {
                     return Ok(());
                 }
                 pending
+            } else if let Event::ControlFinished(kind, ..) = &event {
+                s.queue.iter().position(|e| matches!(e, Event::ControlFinished(other, ..) if other == kind))
             } else if matches!(&event, Event::Outcome(..)) {
                 if s.queue
                     .iter()
@@ -938,10 +970,13 @@ fn worker(
             break;
         }
         let settings_job = matches!(&job, Job::Apply(_) | Job::Import(_));
+        let control_kind = job.control_kind();
         if read_only && writes_settings(&job) {
             let message = "Read-only settings: persistent changes are disabled".into();
             let _ = events.send(if settings_job {
                 Event::ApplyFailed(message)
+            } else if let Some(kind) = control_kind {
+                Event::ControlFinished(kind, false, message)
             } else {
                 Event::Status(message)
             });
@@ -973,6 +1008,13 @@ fn worker(
         } else {
             None
         };
+        let success_message = match &job {
+            Job::Export(_) => "Settings exported; file contains private snippets and action parameters",
+            Job::ExportDraft(..) => "Draft exported; keep the private file and restart to reload external settings",
+            Job::Register(_) => "Native host registered. Reload the Chrome extension.",
+            Job::Unregister => "Native host unregistered",
+            _ => "Shortcut state updated",
+        };
         let result: Result<()> = (|| {
             match job {
                 Job::Apply(s) => {
@@ -991,17 +1033,10 @@ fn worker(
                         .map_err(|_| anyhow!("Settings lock unavailable"))?
                         .clone();
                     config::export_new(&p, &s, win::atomic_publish_new)?;
-                    let _ = events.send(Event::Status(
-                        "Settings exported; file contains private snippets and action parameters"
-                            .into(),
-                    ));
                 }
                 Job::ExportDraft(p, draft) => {
                     safe_export(&p, &path)?;
                     config::export_new(&p, &draft, win::atomic_publish_new)?;
-                    let _ = events.send(Event::Status(
-                        "Draft exported; keep the private file and restart to reload external settings".into(),
-                    ));
                 }
                 Job::Pause(v) => {
                     let triggers = if v {
@@ -1021,13 +1056,9 @@ fn worker(
                 }
                 Job::Register(id) => {
                     bridge::register(&id)?;
-                    let _ = events.send(Event::Status(
-                        "Native host registered. Reload the Chrome extension.".into(),
-                    ));
                 }
                 Job::Unregister => {
                     bridge::unregister()?;
-                    let _ = events.send(Event::Status("Native host unregistered".into()));
                 }
                 Job::TogglePause => bail!("Toggle request was not normalized"),
                 Job::Shutdown => bail!("Shutdown request outside shutdown"),
@@ -1047,9 +1078,16 @@ fn worker(
         if let Err(e) = result {
             let _ = events.send(if settings_job {
                 Event::ApplyFailed(safe_control_error(&e, failure))
+            } else if let Some(kind) = control_kind {
+                Event::ControlFinished(kind, false, safe_control_error(&e, failure))
             } else {
                 Event::Status(safe_control_error(&e, failure))
             });
+        } else if let Some(kind) = control_kind {
+            let message = if kind == ControlKind::Pause {
+                if effective_paused { "Shortcuts paused" } else { "Shortcuts active" }
+            } else { success_message };
+            let _ = events.send(Event::ControlFinished(kind, true, message.into()));
         }
     }
 }
@@ -1131,7 +1169,7 @@ fn inventory_worker(
             }
             Job::Identify(displays) => {
                 win::identify_displays(&displays)?;
-                Ok(Event::Status("Displays identified".into()))
+                Ok(Event::ControlFinished(ControlKind::Identify, true, "Displays identified".into()))
             }
             Job::Tabs(_) => {
                 let c = Control {
@@ -1267,6 +1305,7 @@ fn action_worker(
                         );
                         return Ok(());
                     }
+                    let _ = events.send(Event::ActionStarted(id.clone()));
                     let out = engine::run(&mut platform, &s, &id, &ctx, &cancel).redacted();
                     if let Some(tx) = response {
                         let _ = tx.send(out.clone());
@@ -1981,6 +2020,15 @@ mod mailbox_tests {
         bus.send(Event::Status("pending".into())).unwrap();
         bus.send(Event::Show).unwrap();
         assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn independent_control_completions_are_not_coalesced_away() {
+        let bus = EventBus::default();
+        bus.send(Event::ControlFinished(ControlKind::Chrome, true, "registered".into())).unwrap();
+        bus.send(Event::ControlFinished(ControlKind::Export, false, "failed".into())).unwrap();
+        assert!(matches!(bus.try_recv(), Ok(Event::ControlFinished(ControlKind::Chrome, true, _))));
+        assert!(matches!(bus.try_recv(), Ok(Event::ControlFinished(ControlKind::Export, false, _))));
     }
     #[test]
     fn event_storm_is_bounded_and_keeps_settings_completion() {

@@ -143,3 +143,5 @@ The ZIP and SHA256 assets are named `DeskImpulse-windows-x64-portable.zip` and `
 - Verify tray Quit from visible, hidden and minimized states; clean exit must remove the process and icon, dirty exit must prompt; Save and quit must await successful persistence, discard and cancel must behave distinctly.
 - Verify accepted/rejected async operations, refresh spinners, disabled states, shortcut recording, Chrome setup, import/export and all links.
 - Check keyboard navigation and readable contrast. Do not equate passing automated tests with visual acceptance.
+
+Automated redesign regressions exercise all ten action editors at narrow/wide sizes and both themes, navigation identities, control-completion coalescing and hidden-window wake delivery. These are not a substitute for inspecting rendered pixels or invoking the actual tray menu on Windows.
