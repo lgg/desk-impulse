@@ -211,7 +211,14 @@ async function layoutOperation(m) {
   if (!sameRect(refreshed.work,work)) throw Error("Layout display changed before mutation");
   if (!sameRect((await normalLayoutWindow(m)).bounds,current)) throw Error("Browser window geometry changed before layout");
   checkDeadline(m);
-  await chrome.windows.update(m.window,{left:desired.x,top:desired.y,width:desired.w,height:desired.h});
+  let updateConfirmed=false;
+  try {
+    await chrome.windows.update(m.window,{left:desired.x,top:desired.y,width:desired.w,height:desired.h});
+    updateConfirmed=true;
+  } catch (error) {
+    if (!p.tracked) throw error;
+    // The browser may have received the update before reporting an error.
+  }
   let mappingConfirmed=false;
   try {
     const confirmed=mappedDisplay(p.displays,await chrome.system.display.getInfo(),p.target);
@@ -220,8 +227,20 @@ async function layoutOperation(m) {
     // The update returned; preserve independently observed geometry even if display verification fails.
     console.warn("DeskImpulse post-layout display verification failed",error.name);
   }
-  const actual=await normalLayoutWindow(m);
-  return {tab:actual.tab,bounds:actual.bounds,matched:mappingConfirmed&&sameRect(actual.bounds,desired)};
+  if (!p.tracked) {
+    const actual=await normalLayoutWindow(m);
+    return {tab:actual.tab,bounds:actual.bounds,matched:mappingConfirmed&&sameRect(actual.bounds,desired)};
+  }
+  // Retry only read-only exact-identity observation; never repeat the mutation.
+  for (let attempt=0;attempt<2;attempt++) {
+    try {
+      const actual=await normalLayoutWindow(m);
+      return {phase:"observed",tab:actual.tab,bounds:actual.bounds,matched:updateConfirmed&&mappingConfirmed&&sameRect(actual.bounds,desired)};
+    } catch (error) {
+      // A stale tab, expired request or unavailable window is not evidence of geometry.
+    }
+  }
+  return {phase:"unknown",tab:observed.tab,desired:updateConfirmed?desired:null};
 }
 async function createdWindowResult(w, m) {
   const url=m.url;
@@ -244,6 +263,10 @@ async function execute(m) {
     checkDeadline(m);
     if(w.id!==m.window || (w.type&&w.type!=="normal") || !["normal","minimized","maximized","fullscreen","locked-fullscreen"].includes(w.state)) throw Error("Browser layout window state unavailable");
     return {tab:asTab(current),state:w.state};
+  }
+  if (m.op==="layout_set_v2" && m.layout?.tracked===true) {
+    try { return await layoutOperation(m); }
+    catch (error) { return {phase:"rejected"}; }
   }
   if (m.op==="layout_snapshot" || m.op==="layout_set_v2") return layoutOperation(m);
   if (m.op === "focus") {

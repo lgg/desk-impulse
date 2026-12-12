@@ -623,19 +623,33 @@ pub struct BrowserLayoutMutation<'a> {
     pub cell: Option<desk_impulse_core::geometry::Rect>,
     pub restore: Option<&'a BrowserLayoutSnapshot>,
 }
+pub enum BrowserLayoutResult {
+    Observed(BrowserLayoutChange),
+    Rejected,
+    Unknown(Option<desk_impulse_core::geometry::Rect>),
+}
 pub fn layout_set(
     endpoint: &Endpoint,
     tab: &TabId,
     mutation: BrowserLayoutMutation<'_>,
     c: &Control<'_>,
-) -> Result<BrowserLayoutChange> {
-    let mut result: BrowserLayoutChange = serde_json::from_value(layout_request(
-        endpoint,
-        tab,
-        "layout_set_v2",
-        serde_json::to_value(&mutation)?,
-        c,
-    )?)?;
+) -> Result<BrowserLayoutResult> {
+    let mut payload = serde_json::to_value(&mutation)?;
+    payload["tracked"] = json!(true);
+    let response = layout_request(endpoint, tab, "layout_set_v2", payload, c)?;
+    match response["phase"].as_str() {
+        Some("rejected") => return Ok(BrowserLayoutResult::Rejected),
+        Some("unknown") => {
+            let observed: TabId = serde_json::from_value(response["tab"].clone())?;
+            ensure!(layout_identity_matches(&observed, tab), "Browser layout identity changed");
+            let desired: Option<desk_impulse_core::geometry::Rect> = serde_json::from_value(response["desired"].clone())?;
+            ensure!(desired.is_none_or(|r| r.valid()), "Invalid planned browser geometry");
+            return Ok(BrowserLayoutResult::Unknown(desired));
+        }
+        None | Some("observed") => {},
+        _ => bail!("Unknown layout response phase"),
+    }
+    let mut result: BrowserLayoutChange = serde_json::from_value(response)?;
     ensure!(
         layout_identity_matches(&result.tab, tab) && result.bounds.valid(),
         "Invalid browser layout result"
@@ -646,7 +660,7 @@ pub fn layout_set(
     {
         result.matched = false;
     }
-    Ok(result)
+    Ok(BrowserLayoutResult::Observed(result))
 }
 fn request_deadline(body: &Value, now: u64) -> Result<Duration> {
     let expires = body["expires_at_ms"]

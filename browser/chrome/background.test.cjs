@@ -377,3 +377,49 @@ test("deadline expires after a browser mutation without reporting success",async
   await assert.rejects(execute({op:"new_window",url:"https://example.com/"}),/expired/);
   assert.deepEqual(calls,[["created",4]]);
 });
+
+test("tracked layout retries observation without issuing a second mutation",async()=>{
+  const {calls}=setup();
+  chrome.system={display:{getInfo:async()=>[display]}};
+  const req={session:null,tab:1,window:3,url:"https://example.com/?x=1#one"};
+  const original=await execute({...req,op:"layout_snapshot",layout:{displays:[native]}});
+  const get=chrome.windows.get;
+  let failed=false;
+  chrome.windows.get=async id=>{if(calls.length&&!failed){failed=true;throw Error("transient read");}return get(id);};
+  const cell={x:200,y:100,w:800,h:600};
+  const result=await execute({...req,op:"layout_set_v2",layout:{tracked:true,displays:[native],target:"monitor",expected:original.bounds,cell,restore:null}});
+  assert.equal(result.phase,"observed");
+  assert.deepEqual(result.bounds,cell);
+  assert.equal(calls.length,1);
+});
+test("tracked layout distinguishes preflight rejection and unobservable issued mutation",async()=>{
+  const {calls}=setup();
+  chrome.system={display:{getInfo:async()=>[display]}};
+  const req={session:null,tab:1,window:3,url:"https://example.com/?x=1#one"};
+  const original=await execute({...req,op:"layout_snapshot",layout:{displays:[native]}});
+  const cell={x:200,y:100,w:800,h:600};
+  const layout={tracked:true,displays:[native],target:"monitor",expected:original.bounds,cell,restore:null};
+  assert.deepEqual(await execute({...req,op:"layout_set_v2",layout:{...layout,expected:{...original.bounds,x:99}}}),{phase:"rejected"});
+  assert.equal(calls.length,0);
+  const get=chrome.windows.get;
+  chrome.windows.get=async id=>{if(calls.length)throw Error("post update read failed");return get(id);};
+  const result=await execute({...req,op:"layout_set_v2",layout});
+  assert.equal(result.phase,"unknown");
+  assert.deepEqual(result.desired,cell);
+  assert.equal(calls.length,1);
+  chrome.windows.get=get;
+  const observed=await execute({...req,op:"layout_snapshot",layout:{displays:[native]}});
+  assert.deepEqual(observed.bounds,cell);
+});
+test("tracked layout never claims geometry after exact tab identity changes",async()=>{
+  const {calls}=setup();
+  chrome.system={display:{getInfo:async()=>[display]}};
+  const req={session:null,tab:1,window:3,url:"https://example.com/?x=1#one"};
+  const original=await execute({...req,op:"layout_snapshot",layout:{displays:[native]}});
+  const get=chrome.tabs.get;
+  chrome.tabs.get=async id=>calls.length?{...await get(id),url:"https://example.org/"}:get(id);
+  const result=await execute({...req,op:"layout_set_v2",layout:{tracked:true,displays:[native],target:"monitor",expected:original.bounds,cell:{x:200,y:100,w:800,h:600},restore:null}});
+  assert.equal(result.phase,"unknown");
+  assert.equal(result.bounds,undefined);
+  assert.equal(calls.length,1);
+});

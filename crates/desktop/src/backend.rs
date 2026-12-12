@@ -104,7 +104,10 @@ fn native_move(
 struct BrowserUndo {
     tab: TabId,
     original: bridge::BrowserLayoutSnapshot,
-    applied: Rect,
+    applied: Option<Rect>,
+    // A known planned or previous guard may be reacquired by exact observation.
+    // Unknown transport outcomes have no authorization to move arbitrary bounds.
+    retry_guard: Option<Rect>,
 }
 impl BrowserUndo {
     fn from_change(
@@ -118,8 +121,50 @@ impl BrowserUndo {
         Some(Self {
             tab,
             original,
-            applied: change.bounds,
+            applied: Some(change.bounds),
+            retry_guard: None,
         })
+    }
+    fn unknown(tab: TabId, original: bridge::BrowserLayoutSnapshot, retry_guard: Option<Rect>) -> Self {
+        Self { tab, original, applied: None, retry_guard }
+    }
+    fn reconcile(&mut self, snapshot: &bridge::BrowserLayoutSnapshot) -> bool {
+        if snapshot.bounds == self.original.bounds && snapshot.display == self.original.display
+            && snapshot.work == self.original.work {
+            return true;
+        }
+        if self.retry_guard == Some(snapshot.bounds) {
+            self.applied = Some(snapshot.bounds);
+            self.retry_guard = None;
+        }
+        false
+    }
+    fn restore(&mut self, displays: &[Display], c: &Control<'_>) -> (bool, bool) {
+        let Ok(endpoint) = bridge::layout_endpoint(&self.tab, c) else { return (false, false); };
+        if self.applied.is_none() {
+            let Ok(snapshot) = bridge::layout_snapshot(&endpoint, &self.tab, displays, c) else { return (false, false); };
+            if self.reconcile(&snapshot) { return (true, false); }
+        }
+        let Some(expected) = self.applied else { return (false, false); };
+        match bridge::layout_set(
+            &endpoint, &self.tab,
+            bridge::BrowserLayoutMutation {
+                displays, target: &self.original.display, expected,
+                cell: None, restore: Some(&self.original),
+            }, c,
+        ) {
+            Ok(bridge::BrowserLayoutResult::Observed(actual)) => {
+                let progress = actual.bounds != expected;
+                self.applied = Some(actual.bounds);
+                (actual.matched, progress)
+            }
+            Ok(bridge::BrowserLayoutResult::Rejected) => (false, false),
+            Ok(bridge::BrowserLayoutResult::Unknown(_)) | Err(_) => {
+                self.applied = None;
+                self.retry_guard = Some(expected);
+                (false, false)
+            }
+        }
     }
 }
 enum PreparedLayout {
@@ -648,6 +693,7 @@ impl Windows {
         let mut undo = Vec::new();
         let mut verified = Vec::new();
         let mut failed = 0;
+        let mut unknown = 0;
         for (window, cell) in prepared.into_iter().zip(cells) {
             if c.check().is_err() {
                 break;
@@ -687,7 +733,7 @@ impl Windows {
                         c,
                     );
                     match result {
-                        Ok(applied) => {
+                        Ok(bridge::BrowserLayoutResult::Observed(applied)) => {
                             if applied.matched
                                 && win::displays().is_ok_and(|current| same_display_topology(&displays, &current))
                             {
@@ -699,7 +745,23 @@ impl Windows {
                                 undo.push(UndoEntry::Browser(Box::new(entry)));
                             }
                         }
-                        Err(_) => failed += 1,
+                        Ok(bridge::BrowserLayoutResult::Rejected) => failed += 1,
+                        uncertain => {
+                            let guard = match uncertain {
+                                Ok(bridge::BrowserLayoutResult::Unknown(guard)) => guard,
+                                _ => None,
+                            };
+                            let mut entry = BrowserUndo::unknown(tab, original, guard);
+                            // A fresh exact snapshot is safe; another mutation is not.
+                            let resolved = bridge::layout_snapshot(&endpoint, &entry.tab, &displays, c)
+                                .ok().filter(|_| win::displays().is_ok_and(|current| same_display_topology(&displays, &current)))
+                                .is_some_and(|snapshot| entry.reconcile(&snapshot));
+                            if !resolved {
+                                if entry.applied.is_none() { unknown += 1; }
+                                undo.push(UndoEntry::Browser(Box::new(entry)));
+                            }
+                            failed += 1;
+                        }
                     }
                 }
             }
@@ -713,16 +775,19 @@ impl Windows {
                 Status::Success
             }
         });
-        let changed = undo.len();
+        let changed = undo.len().saturating_sub(unknown);
         self.commit_undo(displays, undo);
-        Ok(Outcome::new(
+        let mut outcome = Outcome::new(
             status,
             format!(
-                "{} verified; {changed} changed; {failed} failed",
+                "{} verified; {changed} changed; {failed} failed; {unknown} unverified effects retained for Undo",
                 verified.len()
             ),
-        )
-        .with_output(Output::Layout(verified)))
+        ).with_output(Output::Layout(verified));
+        if unknown > 0 {
+            outcome = outcome.with_diagnostic(DiagnosticCode::LayoutOutcomeUnknown);
+        }
+        Ok(outcome)
     }
     fn perform(
         &mut self,
@@ -1229,31 +1294,7 @@ impl Windows {
                                 (false, false)
                             }
                         }
-                        UndoEntry::Browser(entry) => {
-                            let result = (|| -> Result<bridge::BrowserLayoutChange> {
-                                interrupted(c)?;
-                                let endpoint = bridge::layout_endpoint(&entry.tab, c)?;
-                                bridge::layout_set(
-                                    &endpoint,
-                                    &entry.tab,
-                                    bridge::BrowserLayoutMutation {
-                                        displays: &displays,
-                                        target: &entry.original.display,
-                                        expected: entry.applied,
-                                        cell: None,
-                                        restore: Some(&entry.original),
-                                    },
-                                    c,
-                                )
-                            })();
-                            if let Ok(actual) = result {
-                                let progress = actual.bounds != entry.applied;
-                                entry.applied = actual.bounds;
-                                (actual.matched, progress)
-                            } else {
-                                (false, false)
-                            }
-                        }
+                        UndoEntry::Browser(entry) => entry.restore(&displays, c),
                     };
                     let topology_verified = win::displays()
                         .is_ok_and(|current| same_display_topology(&displays, &current));
@@ -1268,16 +1309,20 @@ impl Windows {
                 }
                 remaining.reverse();
                 let count = remaining.len();
+                let unknown = remaining.iter().filter(|entry|
+                    matches!(entry, UndoEntry::Browser(entry) if entry.applied.is_none())).count();
                 batch.entries = remaining;
                 if count == 0 {
                     self.undo = None;
                 }
-                Ok(Outcome::new(
+                let mut outcome = Outcome::new(
                     c.check()
                         .err()
-                        .unwrap_or(layout_status(restored + changed, count)),
-                    format!("{restored} restored; {count} remaining"),
-                ))
+                        .unwrap_or(if unknown > 0 { Status::Partial } else { layout_status(restored + changed, count) }),
+                    format!("{restored} restored; {count} remaining; {unknown} unverified"),
+                );
+                if unknown > 0 { outcome = outcome.with_diagnostic(DiagnosticCode::LayoutOutcomeUnknown); }
+                Ok(outcome)
             }
             Action::Workflow { .. } => bail!("Workflow must run through action engine"),
         }
@@ -1615,7 +1660,7 @@ mod browser_partial_undo_tests {
         };
         let entry = BrowserUndo::from_change(tab.clone(), original.clone(), &change).unwrap();
         assert_eq!(entry.original.bounds, bounds);
-        assert_eq!(entry.applied, change.bounds);
+        assert_eq!(entry.applied, Some(change.bounds));
         assert!(!change.matched);
         let unchanged = bridge::BrowserLayoutChange { bounds, ..change };
         assert!(BrowserUndo::from_change(tab, original, &unchanged).is_none());
@@ -1994,5 +2039,28 @@ mod executable_identity_regressions {
         assert!(!matches_resolved(&w, Path::new(r"C:\install-b\example.exe"), false));
         assert!(!matches_resolved(&w, Path::new("example.exe"), false));
         assert!(!matches_resolved(&w, Path::new(r"C:\install-a\example.exe"), true));
+    }
+}
+
+#[cfg(test)]
+mod unknown_browser_undo_regressions {
+    use super::*;
+    #[test]
+    fn unknown_mutation_never_authorizes_arbitrary_observed_geometry() {
+        let original = bridge::BrowserLayoutSnapshot {
+            tab: TabId::default(), bounds: Rect { x: 0, y: 0, w: 800, h: 600 },
+            display:"monitor".into(), work:Rect { x:0,y:0,w:1920,h:1080 },
+        };
+        let expected = Rect { x: 200, ..original.bounds };
+        let other = bridge::BrowserLayoutSnapshot { bounds: Rect { x:400,..original.bounds }, ..original.clone() };
+        let mut unknown = BrowserUndo::unknown(original.tab.clone(), original.clone(), None);
+        assert!(!unknown.reconcile(&other));
+        assert!(unknown.applied.is_none());
+        let mut known = BrowserUndo::unknown(original.tab.clone(), original.clone(), Some(expected));
+        assert!(!known.reconcile(&other));
+        assert!(known.applied.is_none());
+        assert!(!known.reconcile(&bridge::BrowserLayoutSnapshot {bounds:expected,..original.clone()}));
+        assert_eq!(known.applied, Some(expected));
+        assert!(unknown.reconcile(&original));
     }
 }

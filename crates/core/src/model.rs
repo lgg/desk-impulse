@@ -313,6 +313,7 @@ pub enum DiagnosticCode {
     CommandFailed,
     CommandUnverified,
     LayoutFailed,
+    LayoutOutcomeUnknown,
     WorkflowFailed,
     WorkflowSkipped,
     WindowPlacementUnverified,
@@ -354,6 +355,7 @@ impl DiagnosticCode {
                 "Windows accepted command; process completion could not be verified"
             }
             Self::LayoutFailed => "Layout operation failed or was incomplete",
+            Self::LayoutOutcomeUnknown => "Layout effects unverified; Undo evidence retained, unverified windows will not be moved",
             Self::WorkflowFailed => "Workflow did not complete successfully",
             Self::WorkflowSkipped => "Workflow skipped; no step conditions matched",
             Self::WindowPlacementUnverified => {
